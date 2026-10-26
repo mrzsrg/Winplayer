@@ -1,0 +1,15 @@
+[package]
+name = "wp-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fontdue.workspace = true
+image.workspace = true
+log.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+wp-core.workspace = true

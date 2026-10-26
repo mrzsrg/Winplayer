@@ -1,0 +1,13 @@
+[package]
+name = "wp-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+lofty.workspace = true
+log.workspace = true
+rodio = { version = "0.18", features = ["symphonia-isomp4", "symphonia-aac"] }
+rfd = { workspace = true }

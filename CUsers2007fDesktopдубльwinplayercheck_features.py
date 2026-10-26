@@ -1,0 +1,12 @@
+# Check rodio 0.18 features
+print("Rodio 0.18.1 default features:")
+print("  flac, vorbis, wav, mp3")
+print()
+print("Rodio 0.18.1 additional features:")
+print("  symphonia-isomp4 => symphonia/isomp4 (MP4 demuxer)")
+print("  symphonia-aac => symphonia/aac (AAC codec)")
+print()
+print("M4A needs: symphonia-isomp4 + symphonia-aac")
+print()
+print("Rodio 0.22 adds mp4 to default:")
+print("  mp4 = [symphonia-isomp4, symphonia-aac]")

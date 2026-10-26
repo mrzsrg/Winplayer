@@ -1,0 +1,12 @@
+# Rust build artifacts
+target/
+*.pdb
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Project files
+line_count.txt
+powershell_out.txt
+nul

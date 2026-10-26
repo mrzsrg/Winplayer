@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wp-core",
+    "crates/wp-ui",
+    "crates/wp-platform",
+    "crates/wp-audio",
+    "crates/wp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["WINPLAYER"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+env_logger = "0.11"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+pollster = "1.0"
+wgpu = "30.0"
+winit = "0.30.12"
+wp-core = { path = "crates/wp-core" }
+wp-platform = { path = "crates/wp-platform" }
+wp-ui = { path = "crates/wp-ui" }
+wp-audio = { path = "crates/wp-audio" }
+cpal = "0.15"
+lofty = "0.8"
+rodio = "0.18"
+rfd = "0.15"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

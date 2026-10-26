@@ -1,0 +1,609 @@
+        if redraw {
+            for state in &self.states {
+                state.window.request_redraw();
+            }
+        }
+        let mut wake = self
+            .next_ticker
+            .min(self.next_spectrum)
+            .min(self.next_clock);
+        if let Some(deadline) = self.drop_deadline {
+            wake = wake.min(deadline);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let control = self.modifiers.control_key();
+                let shift = self.modifiers.shift_key();
+
+                // Escape ╨▒╨╛╨╗╤М╤И╨╡ ╨╜╨╡ ╨╖╨░╨║╤А╤Л╨▓╨░╨╡╤В ╨┐╤А╨╕╨╗╨╛╨╢╨╡╨╜╨╕╨╡: ╨▓╤Л╤Е╨╛╨┤ ╤В╨╛╨╗╤М╨║╨╛ ╨┐╨╛ Close.
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                    return;
+                }
+                if control
+                    && matches!(&event.logical_key, Key::Character(character) if character.eq_ignore_ascii_case("d"))
+                {
+                    self.toggle_double_size();
+                    return;
+                }
+
+                let kind = self
+                    .states
+                    .iter()
+                    .find(|state| state.window.id() == window_id)
+                    .map(|state| state.kind);
+
+                // ╨У╨╗╨╛╨▒╨░╨╗╤М╨╜╤Л╨╡ ╨│╨╛╤А╤П╤З╨╕╨╡ ╨║╨╗╨░╨▓╨╕╤И╨╕ Референс.
+                if !control {
+                    if let Key::Character(text) = &event.logical_key {
+                        let key = text.to_lowercase();
+                        match key.as_str() {
+                            "v" => {
+                                self.play_current();
+                                return;
+                            }
+                            "c" => {
+                                self.toggle_pause();
+                                return;
+                            }
+                            "x" => {
+                                self.stop_playback();
+                                return;
+                            }
+                            "z" => {
+                                self.previous_track();
+                                return;
+                            }
+                            "b" => {
+                                self.next_track();
+                                return;
+                            }
+                            "l" => {
+                                self.eject_file();
+                                return;
+                            }
+                            "s" => {
+                                self.toggle_shuffle();
+                                return;
+                            }
+                            "r" => {
+                                self.cycle_repeat();
+                                return;
+                            }
+                            "e" => {
+                                self.toggle_window(WindowKind::Equalizer);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if matches!(event.logical_key, Key::Named(NamedKey::Space)) {
+                    self.toggle_pause();
+                    return;
+                }
+
+                // ╨Ф╨╡╨╣╤Б╤В╨▓╨╕╤П ╨┐╨╗╨╡╨╣╨╗╨╕╤Б╤В╨░, ╤В╤А╨╡╨▒╤Г╤О╤Й╨╕╨╡ &mut self.
+                if kind == Some(WindowKind::Playlist) {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            let selected = self
+                                .states
+                                .iter()
+                                .find(|state| state.window.id() == window_id)
+                                .and_then(|state| {
+                                    state.renderer.playlist_selection().first().copied()
+                                });
+                            if let Some(index) = selected {
+                                self.open_entry(index, true);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::Delete) => {
+                            self.remove_selected();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let step = 0.02f32;
+                let key = event.logical_key.clone();
+                let playlist_rows = self.playlist.len();
+                let mut changed = false;
+                let mut seek_changed = false;
+                {
+                    let Some(state) = self.state_mut(window_id) else {
+                        return;
+                    };
+                    match state.kind {
+                        WindowKind::Main => match key {
+                            Key::Named(NamedKey::ArrowLeft) if shift => {
+                                state.renderer.nudge_balance(-step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowRight) if shift => {
+                                state.renderer.nudge_balance(step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                state.renderer.nudge_seek(-step);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                state.renderer.nudge_seek(step);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowUp) => {
+                                state.renderer.nudge_volume(step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                state.renderer.nudge_volume(-step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::PageUp) => {
+                                state.renderer.nudge_seek(0.1);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::PageDown) => {
+                                state.renderer.nudge_seek(-0.1);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                state.renderer.nudge_seek(-1.0);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::End) => {
+                                state.renderer.nudge_seek(1.0);
+                                seek_changed = true;
+                            }
+                            _ => {}
+                        },
+                        WindowKind::Equalizer => {
+                            let band = state.selected_band;
+                            match key {
+                                Key::Named(NamedKey::ArrowLeft) => {
+                                    state.selected_band = (band + 9) % EQ_BAND_COUNT;
+                                }
+                                Key::Named(NamedKey::ArrowRight) => {
+                                    state.selected_band = (band + 1) % EQ_BAND_COUNT;
+                                }
+                                Key::Named(NamedKey::ArrowUp) if shift => {
+                                    state.renderer.nudge_preamp(step);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::ArrowDown) if shift => {
+                                    state.renderer.nudge_preamp(-step);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::ArrowUp) => {
+                                    state.renderer.nudge_eq_band(band, step);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::ArrowDown) => {
+                                    state.renderer.nudge_eq_band(band, -step);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::Home) => {
+                                    state.renderer.nudge_eq_band(band, -1.0);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::End) => {
+                                    state.renderer.nudge_eq_band(band, 1.0);
+                                    changed = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        WindowKind::Playlist => {
+                            let rows = playlist_rows;
+                            let selected = state.renderer.playlist_selection().first().copied();
+                            match key {
+                                Key::Named(NamedKey::ArrowUp) => {
+                                    let next =
+                                        selected.map(|index| index.saturating_sub(1)).unwrap_or(0);
+                                    state.renderer.select_row(next);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::ArrowDown) => {
+                                    let next = selected
+                                        .map(|index| (index + 1).min(rows.saturating_sub(1)))
+                                        .unwrap_or(0);
+                                    state.renderer.select_row(next);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::PageUp) => {
+                                    state.renderer.scroll_rows(-(PL_VISIBLE_ROWS as i32));
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::PageDown) => {
+                                    state.renderer.scroll_rows(PL_VISIBLE_ROWS as i32);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::Home) => {
+                                    state.renderer.scroll_rows(-i32::MAX / 2);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::End) => {
+                                    state.renderer.scroll_rows(i32::MAX / 2);
+                                    changed = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    state.window.request_redraw();
+                }
+                if changed || seek_changed {
+                    self.sync_ui_to_audio(window_id, seek_changed);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (window_dragging, window_resizing) = self
+                    .state_mut(window_id)
+                    .map(|state| {
+                        state.cursor = position;
+                        (state.drag.is_some(), state.resize.is_some())
+                    })
+                    .unwrap_or((false, false));
+                if window_dragging {
+                    self.drag_window_move(window_id);
+                } else if window_resizing {
+                    self.resize_window_move(window_id);
+                } else {
+                    let mut redraw = false;
+                    let mut dragging_slider = false;
+                    if let Some(state) = self.state_mut(window_id) {
+                        let size = state.window.inner_size();
+                        let dpi = state.window.scale_factor();
+                        let in_corner = is_resize_zone(size, state.scale, dpi, position);
+                        if in_corner != state.resize_hover {
+                            state.resize_hover = in_corner;
+                            state.window.set_cursor(if in_corner {
+                                CursorIcon::NwseResize
+                            } else {
+                                CursorIcon::Default
+                            });
+                        }
+                        redraw = state.renderer.pointer_move(position);
+                        dragging_slider = state.renderer.is_dragging_slider();
+                    }
+                    // ╨У╤А╨╛╨╝╨║╨╛╤Б╤В╤М/╨▒╨░╨╗╨░╨╜╤Б/seek/EQ ╨┐╤А╨╕╨╝╨╡╨╜╤П╤О╤В╤Б╤П ╨╜╨░ ╨╗╨╡╤В╤Г.
+                    if dragging_slider {
+                        self.sync_ui_to_audio(window_id, false);
+                    }
+                    if redraw && let Some(state) = self.state_mut(window_id) {
+                        state.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(state) = self.state_mut(window_id)
+                    && state.drag.is_none()
+                    && state.resize.is_none()
+                {
+                    if state.resize_hover {
+                        state.resize_hover = false;
+                        state.window.set_cursor(CursorIcon::Default);
+                    }
+                    state.renderer.pointer_cancel();
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: button_state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if button_state == ElementState::Pressed {
+                    let Some(state) = self.state_mut(window_id) else {
+                        return;
+                    };
+                    let cursor = state.cursor;
+                    let size = state.window.inner_size();
+                    let dpi = state.window.scale_factor();
+                    let in_zone = is_resize_zone(size, state.scale, dpi, cursor);
+                    let is_down = state.renderer.pointer_down(cursor);
+                    if is_down {
+                        state.window.request_redraw();
+                    } else if in_zone {
+                        self.begin_window_resize(window_id);
+                    } else if state.renderer.is_titlebar(cursor) {
+                        self.begin_window_drag(window_id);
+                    }
+                } else {
+                    let dragging = self
+                        .state_mut(window_id)
+                        .is_some_and(|state| state.drag.is_some());
+                    let resizing = self
+                        .state_mut(window_id)
+                        .is_some_and(|state| state.resize.is_some());
+                    if dragging {
+                        self.end_window_drag(window_id);
+                        if let Some(state) = self.state_mut(window_id) {
+                            state.window.request_redraw();
+                        }
+                    } else if resizing {
+                        self.end_window_resize(window_id);
+                        if let Some(state) = self.state_mut(window_id) {
+                            state.window.request_redraw();
+                        }
+                    } else {
+                        let action = self
+                            .state_mut(window_id)
+                            .and_then(|state| state.renderer.pointer_up());
+                        if let Some(action) = action {
+                            self.handle_button_action(event_loop, window_id, action);
+                        }
+                        // ╨д╨╕╨║╤Б╨╕╤А╤Г╨╡╨╝ ╨┐╨╛╨╗╨╛╨╢╨╡╨╜╨╕╨╡ ╨┐╨╛╨╗╨╖╤Г╨╜╨║╨╛╨▓ ╨▓ ╨░╤Г╨┤╨╕╨╛╨┤╨▓╨╕╨╢╨║╨╡.
+                        self.sync_ui_to_audio(window_id, true);
+                        // ╨Ф╨▓╨╛╨╣╨╜╨╛╨╣ ╤Й╨╡╨╗╤З╨╛╨║ ╨┐╨╛ ╤Б╤В╤А╨╛╨║╨╡ ╨┐╨╗╨╡╨╣╨╗╨╕╤Б╤В╨░ ╨╖╨░╨┐╤Г╤Б╨║╨░╨╡╤В ╤В╤А╨╡╨║.
+                        let activation = self
+                            .state_mut(window_id)
+                            .and_then(|state| state.renderer.take_row_activation());
+                        if let Some(index) = activation {
+                            log::info!("Playlist: double-click on track index {index}");
+                            self.open_entry(index, true);
+                            if let Some(state) = self.state_mut(window_id) {
+                                state.window.request_redraw();
+                            }
+                        } else {
+                            // ╨Ю╨┤╨╕╨╜╨╛╤З╨╜╤Л╨╣ ╨║╨╗╨╕╨║ ╨┐╨╛ ╤Б╤В╤А╨╛╨║╨╡ ╨┐╨╗╨╡╨╣╨╗╨╕╤Б╤В╨░ ╨╜╨░╤З╨╕╨╜╨░╨╡╤В ╨▓╨╛╤Б╨┐╤А╨╛╨╕╨╖╨▓╨╡╨┤╨╡╨╜╨╕╨╡ ╤В╤А╨╡╨║╨░.
+                            let pl_index: Option<usize> = self
+                                .state_mut(window_id)
+                                .filter(|state| state.kind == WindowKind::Playlist)
+                                .and_then(|state| state.renderer.take_playlist_current());
+                            if let Some(index) = pl_index {
+                                log::info!("Playlist: single-click on track index {index}, starting playback");
+                                self.open_entry(index, true);
+                                if let Some(state) = self.state_mut(window_id) {
+                                    state.window.request_redraw();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, vertical) => vertical,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
+                };
+                if amount.abs() < 0.01 {
+                    return;
+                }
+                let kind = self
+                    .states
+                    .iter()
+                    .find(|state| state.window.id() == window_id)
+                    .map(|state| state.kind);
+                if kind == Some(WindowKind::Playlist)
+                    && let Some(state) = self.state_mut(window_id)
+                {
+                    let rows = if amount > 0.0 { -1 } else { 1 };
+                    state.renderer.scroll_rows(rows);
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                // Референс ╨┐╤А╨╕╨╜╨╕╨╝╨░╨╡╤В ╤Д╨░╨╣╨╗╤Л ╨╕ ╨┐╨░╨┐╨║╨╕; ╨┐╨░╨┐╨║╨╕ ╤А╨░╨╖╨▓╨╛╤А╨░╤З╨╕╨▓╨░╤О╤В╤Б╤П ╤А╨╡╨║╤Г╤А╤Б╨╕╨▓╨╜╨╛.
+                if is_audio_path(&path) || path.is_dir() {
+                    self.pending_drops.push(path);
+                    self.drop_deadline = Some(Instant::now() + DROP_DELAY);
+                    if let Some(state) = self.state_mut(window_id) {
+                        state.window.request_redraw();
+                    }
+                } else {
+                    log::warn!("Ignoring dropped file: {}", path.display());
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.pending_drops.clear();
+                self.drop_deadline = None;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(state) = self.state_mut(window_id) {
+                    let dpi = state.window.scale_factor();
+                    let [base_width, base_height] = state.kind.base_size();
+                    let scale_x = size.width as f64 / (base_width as f64 * dpi);
+                    let scale_y = size.height as f64 / (base_height as f64 * dpi);
+                    state.scale = ((scale_x + scale_y) / 2.0).clamp(SCALE_MIN, SCALE_MAX);
+                    state.renderer.resize(size);
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(state) = self.state_mut(window_id) else {
+                    return;
+                };
+                match state.renderer.render() {
+                    Ok(()) => {}
+                    Err(RenderError::Lost | RenderError::Outdated) => {
+                        state.renderer.resize(state.window.inner_size());
+                        state.window.request_redraw();
+                    }
+                    Err(error) => log::warn!("render error: {error:?}"),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+const EQ_BAND_COUNT: usize = 10;
+const PLAYLIST_SCALE: f64 = 0.78;
+
+fn window_layout(kind: WindowKind) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let [width, height] = kind.base_size();
+    match kind {
+        WindowKind::Main => (
+            LogicalPosition::new(10.0, 50.0),
+            LogicalSize::new(width as f64, height as f64),
+        ),
+        WindowKind::Equalizer => (
+            LogicalPosition::new(10.0, 390.0),
+            LogicalSize::new(width as f64, height as f64),
+        ),
+        WindowKind::Playlist => (
+            LogicalPosition::new(770.0, 10.0),
+            LogicalSize::new(
+                width as f64 * PLAYLIST_SCALE,
+                height as f64 * PLAYLIST_SCALE,
+            ),
+        ),
+    }
+}
+
+fn sprite_dir(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Main => "assets/sprites/main_window",
+        WindowKind::Equalizer => "assets/sprites/equalizer",
+        WindowKind::Playlist => "assets/sprites/playlist",
+    }
+}
+
+const SNAP_DISTANCE: i32 = 12;
+
+fn snap_candidates(
+    rect: [i32; 4],
+    target: [i32; 4],
+    best_x: &mut i32,
+    best_y: &mut i32,
+    distance_x: &mut i32,
+    distance_y: &mut i32,
+) {
+    let x_candidates = [
+        target[0] - rect[0],
+        target[2] - rect[2],
+        target[0] - rect[2],
+        target[2] - rect[0],
+        (target[0] + target[2]) / 2 - (rect[0] + rect[2]) / 2,
+    ];
+    let y_candidates = [
+        target[1] - rect[1],
+        target[3] - rect[3],
+        target[1] - rect[3],
+        target[3] - rect[1],
+        (target[1] + target[3]) / 2 - (rect[1] + rect[3]) / 2,
+    ];
+    for candidate in x_candidates {
+        let distance = candidate.abs();
+        if distance <= SNAP_DISTANCE && distance < *distance_x {
+            *best_x = candidate;
+            *distance_x = distance;
+        }
+    }
+    for candidate in y_candidates {
+        let distance = candidate.abs();
+        if distance <= SNAP_DISTANCE && distance < *distance_y {
+            *best_y = candidate;
+            *distance_y = distance;
+        }
+    }
+}
+
+/// ╨Я╨╛╨┐╨░╨┤╨░╨╜╨╕╨╡ ╨║╤Г╤А╤Б╨╛╤А╨░ ╨▓ ╨╖╨╛╨╜╤Г ╨▒╨╛╨╗╤В╨╕╨║╨░ (╨╜╨╕╨╢╨╜╨╕╨╣ ╨┐╤А╨░╨▓╤Л╨╣ ╤Г╨│╨╛╨╗).
+/// ╨а╨░╨╖╨╝╨╡╤А ╨╖╨╛╨╜╤Л ╨┐╨╛ ┬з5.1: max(16 * s * dpi_scale, 14) physical px.
+fn is_resize_zone(
+    size: PhysicalSize<u32>,
+    scale: f64,
+    dpi: f64,
+    position: PhysicalPosition<f64>,
+) -> bool {
+    let zone = (16.0 * scale * dpi).max(14.0);
+    position.x >= size.width as f64 - zone && position.y >= size.height as f64 - zone
+}
+
+fn create_state(event_loop: &ActiveEventLoop, kind: WindowKind) -> Result<WindowState> {
+    let (position, size) = window_layout(kind);
+    let attributes = Window::default_attributes()
+        .with_title(kind.title())
+        .with_inner_size(size)
+        .with_position(position)
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_visible(false);
+    let window = Arc::new(
+        event_loop
+            .create_window(attributes)
+            .with_context(|| format!("create {} window", kind.title()))?,
+    );
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let background = assets.join(kind.background_asset());
+    let sprites = assets.join(sprite_dir(kind));
+    let renderer = Renderer::new(
+        window.clone(),
+        kind,
+        &background,
+        &sprites,
+        window.inner_size(),
+    )?;
+    log::info!("{} ready: {}", kind.title(), background.display());
+    Ok(WindowState {
+        kind,
+        window,
+        renderer,
+        selected_band: 0,
+        cursor: PhysicalPosition::new(0.0, 0.0),
+        scale: 1.0,
+        drag: None,
+        resize: None,
+        resize_hover: false,
+    })
+}
+
+fn main() -> Result<()> {
+    // ╨Ы╨╛╨│╨╕╤А╨╛╨▓╨░╨╜╨╕╨╡ ╨▓ ╤Д╨░╨╣╨╗ winplayer.log ╨╕ ╨▓ ╨║╨╛╨╜╤Б╨╛╨╗╤М.
+    use std::io::Write;
+    // ╨Я╤Л╤В╨░╨╡╨╝╤Б╤П ╤Б╨╛╨╖╨┤╨░╤В╤М ╨╗╨╛╨│ ╤А╤П╨┤╨╛╨╝ ╤Б exe, ╨╕╨╜╨░╤З╨╡ тАФ ╨▓ temp.
+    let log_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("winplayer.log")))
+        .unwrap_or_else(|| std::env::temp_dir().join("winplayer.log"));
+    eprintln!("Log file path: {}", log_file.display());
+
+    // ╨Я╤А╨╛╨▒╤Г╨╡╨╝ ╤Б╨╛╨╖╨┤╨░╤В╤М ╨╗╨╛╨│╨│╨╡╤А, ╨┐╨╕╤И╤Г╤Й╨╕╨╣ ╨╕ ╨▓ ╤Д╨░╨╣╨╗, ╨╕ ╨▓ stdout.
+    let log_target = match std::fs::File::create(&log_file) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "=== winplayer started ===");
+            let _ = writeln!(file, "Log file: {}", log_file.display());
+            env_logger::Target::Pipe(Box::new(file))
+        }
+        Err(e) => {
+            eprintln!("Cannot create log file {log_file:?}: {e}, logging to stdout only");
+            env_logger::Target::Stdout
+        }
+    };
+
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("wp=info,wp_ui=info,wp_app=info"),
+    )
+    .target(log_target)
+    .init();
+
+    log::info!("=== winplayer started ===");
+    log::info!("Log file: {}", log_file.display());
+
+    let event_loop = EventLoop::new().context("create event loop")?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new();
+    event_loop.run_app(&mut app).context("run event loop")?;
+    Ok(())
+}

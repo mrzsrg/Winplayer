@@ -1,0 +1,3611 @@
+{
+  "schema": "winplayer-skin/1",
+  "design_scale": 4,
+  "windows": {
+    "main": {
+      "design_size": [
+        3008,
+        1300
+      ],
+      "base_size": [
+        752.0,
+        325.0
+      ],
+      "scale_range": [
+        0.5,
+        3.0
+      ],
+      "background": "background.main",
+      "resizable": true
+    },
+    "equalizer": {
+      "design_size": [
+        2987,
+        983
+      ],
+      "base_size": [
+        746.75,
+        245.75
+      ],
+      "scale_range": [
+        0.5,
+        3.0
+      ],
+      "background": "background.equalizer",
+      "resizable": true
+    },
+    "playlist": {
+      "design_size": [
+        2596,
+        2990
+      ],
+      "base_size": [
+        649.0,
+        747.5
+      ],
+      "scale_range": [
+        0.5,
+        3.0
+      ],
+      "background": "background.playlist",
+      "resizable": true
+    }
+  },
+  "backgrounds": {
+    "main": "background.main",
+    "equalizer": "background.equalizer",
+    "playlist": "background.playlist"
+  },
+  "elements": [
+    {
+      "id": "main.time.0",
+      "window": "main",
+      "type": "digit",
+      "role": "time_digit",
+      "group": "time",
+      "rect": [
+        217,
+        263,
+        100,
+        180
+      ],
+      "z": 1,
+      "sample_sprite": "sprite.main.main_digit_1",
+      "sample_visible": true,
+      "sample_digit": "1"
+    },
+    {
+      "id": "main.time.1",
+      "window": "main",
+      "type": "digit",
+      "role": "time_digit",
+      "group": "time",
+      "rect": [
+        403,
+        261,
+        100,
+        180
+      ],
+      "z": 2,
+      "sample_sprite": "sprite.main.main_digit_2",
+      "sample_visible": true,
+      "sample_digit": "2"
+    },
+    {
+      "id": "main.time.2",
+      "window": "main",
+      "type": "digit",
+      "role": "time_digit",
+      "group": "time",
+      "rect": [
+        526,
+        261,
+        100,
+        180
+      ],
+      "z": 3,
+      "sample_sprite": "sprite.main.main_digit_3",
+      "sample_visible": true,
+      "sample_digit": "3"
+    },
+    {
+      "id": "main.time.3",
+      "window": "main",
+      "type": "digit",
+      "role": "time_digit",
+      "group": "time",
+      "rect": [
+        708,
+        263,
+        100,
+        180
+      ],
+      "z": 4,
+      "sample_sprite": "sprite.main.main_digit_4",
+      "sample_visible": true,
+      "sample_digit": "4"
+    },
+    {
+      "id": "main.time.4",
+      "window": "main",
+      "type": "digit",
+      "role": "time_digit",
+      "group": "time",
+      "rect": [
+        823,
+        263,
+        100,
+        180
+      ],
+      "z": 5,
+      "sample_sprite": "sprite.main.main_digit_5",
+      "sample_visible": true,
+      "sample_digit": "5"
+    },
+    {
+      "id": "main.bitrate.0",
+      "window": "main",
+      "type": "digit",
+      "role": "bitrate_digit",
+      "group": "bitrate",
+      "rect": [
+        1246,
+        421,
+        40,
+        70
+      ],
+      "z": 29,
+      "sample_sprite": "sprite.main.kbps_digit_0",
+      "sample_visible": true,
+      "sample_digit": "0"
+    },
+    {
+      "id": "main.bitrate.1",
+      "window": "main",
+      "type": "digit",
+      "role": "bitrate_digit",
+      "group": "bitrate",
+      "rect": [
+        1202,
+        421,
+        40,
+        70
+      ],
+      "z": 30,
+      "sample_sprite": "sprite.main.kbps_digit_2",
+      "sample_visible": true,
+      "sample_digit": "2"
+    },
+    {
+      "id": "main.bitrate.2",
+      "window": "main",
+      "type": "digit",
+      "role": "bitrate_digit",
+      "group": "bitrate",
+      "rect": [
+        1157,
+        421,
+        40,
+        70
+      ],
+      "z": 31,
+      "sample_sprite": "sprite.main.kbps_digit_3",
+      "sample_visible": true,
+      "sample_digit": "3"
+    },
+    {
+      "id": "main.samplerate.0",
+      "window": "main",
+      "type": "digit",
+      "role": "samplerate_digit",
+      "group": "samplerate",
+      "rect": [
+        1685,
+        419,
+        40,
+        70
+      ],
+      "z": 32,
+      "sample_sprite": "sprite.main.kHz_digit_4",
+      "sample_visible": true,
+      "sample_digit": "4"
+    },
+    {
+      "id": "main.samplerate.1",
+      "window": "main",
+      "type": "digit",
+      "role": "samplerate_digit",
+      "group": "samplerate",
+      "rect": [
+        1640,
+        419,
+        40,
+        70
+      ],
+      "z": 33,
+      "sample_sprite": "sprite.main.kHz_digit_4",
+      "sample_visible": true,
+      "sample_digit": "4"
+    },
+    {
+      "id": "main.indicator_pause.6",
+      "window": "main",
+      "type": "indicator_pause",
+      "role": "indicator_pause",
+      "group": "indicator_pause",
+      "rect": [
+        88,
+        360,
+        84,
+        83
+      ],
+      "z": 6,
+      "sample_sprite": "layer.main.06",
+      "sample_visible": false,
+      "name": "main_ind_pause"
+    },
+    {
+      "id": "main.indicator_play.7",
+      "window": "main",
+      "type": "indicator_play",
+      "role": "indicator_play",
+      "group": "indicator_play",
+      "rect": [
+        88,
+        259,
+        86,
+        98
+      ],
+      "z": 7,
+      "sample_sprite": "layer.main.07",
+      "sample_visible": true,
+      "name": "main_ind_play"
+    },
+    {
+      "id": "main.slider.balance_track.8",
+      "window": "main",
+      "type": "slider",
+      "role": "balance_track",
+      "group": "balance_track",
+      "rect": [
+        2198,
+        1171,
+        380,
+        34
+      ],
+      "z": 8,
+      "sample_sprite": "layer.main.08",
+      "sample_visible": true,
+      "name": "main_slider_balance_track"
+    },
+    {
+      "id": "main.slider.balance_thumb.9",
+      "window": "main",
+      "type": "slider",
+      "role": "balance_thumb",
+      "group": "balance_thumb",
+      "rect": [
+        2358,
+        1156,
+        71,
+        69
+      ],
+      "z": 9,
+      "sample_sprite": "layer.main.09",
+      "sample_visible": true,
+      "name": "main_slider_balance_thumb"
+    },
+    {
+      "id": "main.slider.volume_track.10",
+      "window": "main",
+      "type": "slider",
+      "role": "volume_track",
+      "group": "volume_track",
+      "rect": [
+        2197,
+        1024,
+        381,
+        34
+      ],
+      "z": 10,
+      "sample_sprite": "layer.main.10",
+      "sample_visible": true,
+      "name": "main_slider_volume_track"
+    },
+    {
+      "id": "main.slider.volume_thumb.11",
+      "window": "main",
+      "type": "slider",
+      "role": "volume_thumb",
+      "group": "volume_thumb",
+      "rect": [
+        2354,
+        1008,
+        71,
+        69
+      ],
+      "z": 11,
+      "sample_sprite": "layer.main.11",
+      "sample_visible": true,
+      "name": "main_slider_volume_thumb"
+    },
+    {
+      "id": "main.slider.seek_track.12",
+      "window": "main",
+      "type": "slider",
+      "role": "seek_track",
+      "group": "seek_track",
+      "rect": [
+        110,
+        854,
+        1886,
+        41
+      ],
+      "z": 12,
+      "sample_sprite": "layer.main.12",
+      "sample_visible": true,
+      "name": "main_posbar_track"
+    },
+    {
+      "id": "main.slider.seek_thumb.13",
+      "window": "main",
+      "type": "slider",
+      "role": "seek_thumb",
+      "group": "seek_thumb",
+      "rect": [
+        1096,
+        832,
+        84,
+        84
+      ],
+      "z": 13,
+      "sample_sprite": "layer.main.13",
+      "sample_visible": true,
+      "name": "main_posbar_thumb"
+    },
+    {
+      "id": "main.spectrum.cell.0",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        594,
+        728,
+        57,
+        16
+      ],
+      "z": 14,
+      "sample_sprite": "layer.main.14",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.1",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        670,
+        679,
+        57,
+        16
+      ],
+      "z": 15,
+      "sample_sprite": "layer.main.15",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.2",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        670,
+        705,
+        57,
+        16
+      ],
+      "z": 16,
+      "sample_sprite": "layer.main.16",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.3",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        594,
+        679,
+        57,
+        16
+      ],
+      "z": 17,
+      "sample_sprite": "layer.main.17",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.4",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        518,
+        703,
+        57,
+        16
+      ],
+      "z": 18,
+      "sample_sprite": "layer.main.18",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.5",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        594,
+        703,
+        57,
+        16
+      ],
+      "z": 19,
+      "sample_sprite": "layer.main.19",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.6",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        518,
+        727,
+        57,
+        16
+      ],
+      "z": 20,
+      "sample_sprite": "layer.main.20",
+      "sample_visible": true
+    },
+    {
+      "id": "main.spectrum.cell.7",
+      "window": "main",
+      "type": "spectrum_cell",
+      "role": "spectrum_cell",
+      "group": "spectrum",
+      "rect": [
+        670,
+        728,
+        57,
+        16
+      ],
+      "z": 21,
+      "sample_sprite": "layer.main.21",
+      "sample_visible": true
+    },
+    {
+      "id": "main.channel_stereo.22",
+      "window": "main",
+      "type": "channel_stereo",
+      "role": "channel_stereo",
+      "group": "channel_stereo",
+      "rect": [
+        398,
+        495,
+        251,
+        69
+      ],
+      "z": 22,
+      "sample_sprite": "layer.main.22",
+      "sample_visible": true,
+      "name": "main_stereo"
+    },
+    {
+      "id": "main.channel_mono.23",
+      "window": "main",
+      "type": "channel_mono",
+      "role": "channel_mono",
+      "group": "channel_mono",
+      "rect": [
+        103,
+        496,
+        231,
+        71
+      ],
+      "z": 23,
+      "sample_sprite": "layer.main.23",
+      "sample_visible": false,
+      "name": "main_mono"
+    },
+    {
+      "id": "main.format_panel.24",
+      "window": "main",
+      "type": "format_panel",
+      "role": "format_panel",
+      "group": "format_panel",
+      "rect": [
+        674,
+        483,
+        224,
+        91
+      ],
+      "z": 24,
+      "sample_sprite": "layer.main.24",
+      "sample_visible": true,
+      "name": "audio_format_title",
+      "sample_text": "mp3",
+      "text_color": [
+        255,
+        143,
+        24
+      ],
+      "text_rect": [
+        728,
+        491,
+        150,
+        75
+      ]
+    },
+    {
+      "id": "main.button.setting",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        218,
+        16,
+        185,
+        119
+      ],
+      "z": 25,
+      "sample_sprite": "layer.main.25",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.25"
+        },
+        "hover": {
+          "sprite": "derived.main.layer_main_25.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.setting_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "setting"
+    },
+    {
+      "id": "main.vu_dial.26",
+      "window": "main",
+      "type": "vu_dial",
+      "role": "vu_dial",
+      "group": "vu_dial",
+      "rect": [
+        2162,
+        209,
+        648,
+        522
+      ],
+      "z": 26,
+      "sample_sprite": "layer.main.26",
+      "sample_visible": true,
+      "name": "vu_dial"
+    },
+    {
+      "id": "main.vu_needle.27",
+      "window": "main",
+      "type": "vu_needle",
+      "role": "vu_needle",
+      "group": "vu_needle",
+      "rect": [
+        2246,
+        386,
+        264,
+        296
+      ],
+      "z": 27,
+      "sample_sprite": "layer.main.27",
+      "sample_visible": true,
+      "name": "vu_needle"
+    },
+    {
+      "id": "main.vu_mechanism.28",
+      "window": "main",
+      "type": "vu_mechanism",
+      "role": "vu_mechanism",
+      "group": "vu_mechanism",
+      "rect": [
+        2229,
+        587,
+        504,
+        150
+      ],
+      "z": 28,
+      "sample_sprite": "layer.main.28",
+      "sample_visible": true,
+      "name": "vu_mechanism"
+    },
+    {
+      "id": "main.button.main_btn_close",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2808,
+        44,
+        76,
+        73
+      ],
+      "z": 34,
+      "sample_sprite": "layer.main.34",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.34"
+        },
+        "hover": {
+          "sprite": "derived.main.layer_main_34.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_close_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_close"
+    },
+    {
+      "id": "main.button.main_btn_eject",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1784,
+        1024,
+        212,
+        154
+      ],
+      "z": 35,
+      "sample_sprite": "layer.main.35",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.35"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_eject_hover"
+        },
+        "pressed": {
+          "sprite": "derived.main.layer_main_35.pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_eject"
+    },
+    {
+      "id": "main.button.main_btn_eq",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2873,
+        730,
+        93,
+        72
+      ],
+      "z": 36,
+      "sample_sprite": "layer.main.36",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.36"
+        },
+        "hover": {
+          "sprite": "derived.main.layer_main_36.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_eq_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_eq"
+    },
+    {
+      "id": "main.button.main_btn_minimize",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2697,
+        44,
+        74,
+        76
+      ],
+      "z": 37,
+      "sample_sprite": "layer.main.37",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.37"
+        },
+        "hover": {
+          "sprite": "derived.main.layer_main_37.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_minimize_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_minimize"
+    },
+    {
+      "id": "main.button.main_btn_next",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1427,
+        1022,
+        264,
+        156
+      ],
+      "z": 38,
+      "sample_sprite": "layer.main.38",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.38"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_next_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_next_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_next"
+    },
+    {
+      "id": "main.button.main_btn_pause",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        815,
+        1025,
+        243,
+        153
+      ],
+      "z": 39,
+      "sample_sprite": "layer.main.39",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.39"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_pause_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_pause_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_pause"
+    },
+    {
+      "id": "main.button.main_btn_playlist",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2768,
+        993,
+        125,
+        204
+      ],
+      "z": 41,
+      "sample_sprite": "layer.main.41",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.41"
+        },
+        "hover": {
+          "sprite": "derived.main.layer_main_41.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_playlist_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_playlist"
+    },
+    {
+      "id": "main.button.main_btn_prev",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        128,
+        1025,
+        268,
+        151
+      ],
+      "z": 42,
+      "sample_sprite": "layer.main.42",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.42"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_prev_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_prev_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_prev"
+    },
+    {
+      "id": "main.toggle.repeat",
+      "window": "main",
+      "type": "toggle",
+      "role": "toggle",
+      "group": "toggles",
+      "rect": [
+        1559,
+        617,
+        337,
+        86
+      ],
+      "z": 43,
+      "sample_sprite": "layer.main.43",
+      "sample_visible": true,
+      "states": {
+        "off": {
+          "sprite": "sprite.main.main_btn_repeat"
+        },
+        "on": {
+          "sprite": "layer.main.43"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_repeat_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_repeat_pressed"
+        }
+      },
+      "sample_state": "on",
+      "name": "main_btn_repeat"
+    },
+    {
+      "id": "main.toggle.shuffle",
+      "window": "main",
+      "type": "toggle",
+      "role": "toggle",
+      "group": "toggles",
+      "rect": [
+        1097,
+        615,
+        332,
+        86
+      ],
+      "z": 44,
+      "sample_sprite": "layer.main.44",
+      "sample_visible": true,
+      "states": {
+        "off": {
+          "sprite": "sprite.main.main_btn_shuffle"
+        },
+        "on": {
+          "sprite": "layer.main.44"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_shuffle_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_shuffle_pressed"
+        }
+      },
+      "sample_state": "on",
+      "name": "main_btn_shuffle"
+    },
+    {
+      "id": "main.button.main_btn_stop",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1115,
+        1026,
+        251,
+        152
+      ],
+      "z": 45,
+      "sample_sprite": "layer.main.45",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.main.45"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_stop_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_stop_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "main_btn_stop"
+    },
+    {
+      "id": "main.ticker.sample",
+      "window": "main",
+      "type": "ticker_dot",
+      "role": "ticker_dot",
+      "group": "ticker",
+      "rect": [
+        2006,
+        235,
+        5,
+        7
+      ],
+      "z": 46,
+      "sample_sprite": "layer.main.46",
+      "sample_visible": true
+    },
+    {
+      "id": "main.button.main_btn_play",
+      "window": "main",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        459,
+        1025,
+        298,
+        151
+      ],
+      "z": 40.5,
+      "sample_sprite": "sprite.main.main_btn_play_hover",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "sprite.main.main_btn_play"
+        },
+        "hover": {
+          "sprite": "sprite.main.main_btn_play_hover"
+        },
+        "pressed": {
+          "sprite": "sprite.main.main_btn_play_pressed"
+        }
+      },
+      "sample_state": "hover",
+      "name": "main_btn_play"
+    },
+    {
+      "id": "equalizer.button.eq_btn_auto",
+      "window": "equalizer",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        432,
+        204,
+        208,
+        80
+      ],
+      "z": 1,
+      "sample_sprite": "layer.equalizer.01",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.equalizer.01"
+        },
+        "hover": {
+          "sprite": "derived.equalizer.layer_equalizer_01.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.equalizer.eq_btn_auto_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "eq_btn_auto"
+    },
+    {
+      "id": "equalizer.button.eq_btn_on",
+      "window": "equalizer",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        134,
+        203,
+        192,
+        82
+      ],
+      "z": 2,
+      "sample_sprite": "layer.equalizer.02",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.equalizer.02"
+        },
+        "hover": {
+          "sprite": "derived.equalizer.layer_equalizer_02.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.equalizer.eq_btn_on_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "eq_btn_on"
+    },
+    {
+      "id": "equalizer.button.eq_btn_close",
+      "window": "equalizer",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2783,
+        40,
+        79,
+        75
+      ],
+      "z": 3,
+      "sample_sprite": "layer.equalizer.03",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.equalizer.03"
+        },
+        "hover": {
+          "sprite": "derived.equalizer.layer_equalizer_03.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.equalizer.eq_btn_close_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "eq_btn_close"
+    },
+    {
+      "id": "equalizer.slider.eq_preamp_track.4",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_preamp_track",
+      "group": "eq_preamp_track",
+      "rect": [
+        220,
+        388,
+        25,
+        407
+      ],
+      "z": 4,
+      "sample_sprite": "layer.equalizer.04",
+      "sample_visible": true,
+      "name": "eq_preamp_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.5",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        863,
+        389,
+        25,
+        407
+      ],
+      "z": 5,
+      "sample_sprite": "layer.equalizer.05",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.6",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        1078,
+        390,
+        25,
+        407
+      ],
+      "z": 6,
+      "sample_sprite": "layer.equalizer.06",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.7",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        1279,
+        388,
+        25,
+        407
+      ],
+      "z": 7,
+      "sample_sprite": "layer.equalizer.07",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.8",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        1470,
+        389,
+        25,
+        407
+      ],
+      "z": 8,
+      "sample_sprite": "layer.equalizer.08",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.9",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        1661,
+        389,
+        25,
+        407
+      ],
+      "z": 9,
+      "sample_sprite": "layer.equalizer.09",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.10",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        1855,
+        389,
+        25,
+        407
+      ],
+      "z": 10,
+      "sample_sprite": "layer.equalizer.10",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.11",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        2049,
+        389,
+        25,
+        407
+      ],
+      "z": 11,
+      "sample_sprite": "layer.equalizer.11",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.12",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        2245,
+        390,
+        25,
+        407
+      ],
+      "z": 12,
+      "sample_sprite": "layer.equalizer.12",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.13",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        2439,
+        389,
+        25,
+        407
+      ],
+      "z": 13,
+      "sample_sprite": "layer.equalizer.13",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.slider.eq_band_track.14",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_track",
+      "group": "eq_band_track",
+      "rect": [
+        2644,
+        389,
+        25,
+        407
+      ],
+      "z": 14,
+      "sample_sprite": "layer.equalizer.14",
+      "sample_visible": true,
+      "name": "eq_slider_track"
+    },
+    {
+      "id": "equalizer.button.eq_btn_presets",
+      "window": "equalizer",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2518,
+        201,
+        316,
+        84
+      ],
+      "z": 15,
+      "sample_sprite": "layer.equalizer.15",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.equalizer.15"
+        },
+        "hover": {
+          "sprite": "derived.equalizer.layer_equalizer_15.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.equalizer.eq_btn_presets_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "eq_btn_presets"
+    },
+    {
+      "id": "equalizer.button.eq_btn_minimize",
+      "window": "equalizer",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2675,
+        41,
+        75,
+        74
+      ],
+      "z": 16,
+      "sample_sprite": "layer.equalizer.16",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.equalizer.16"
+        },
+        "hover": {
+          "sprite": "derived.equalizer.layer_equalizer_16.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.equalizer.eq_btn_minimize_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "eq_btn_minimize"
+    },
+    {
+      "id": "equalizer.slider.eq_preamp_knob.17",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_preamp_knob",
+      "group": "eq_preamp_knob",
+      "rect": [
+        192,
+        365,
+        80,
+        82
+      ],
+      "z": 17,
+      "sample_sprite": "layer.equalizer.17",
+      "sample_visible": true,
+      "name": "eq_preamp_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.18",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        834,
+        372,
+        80,
+        82
+      ],
+      "z": 18,
+      "sample_sprite": "layer.equalizer.18",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.19",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        2412,
+        372,
+        80,
+        82
+      ],
+      "z": 19,
+      "sample_sprite": "layer.equalizer.19",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.20",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        2617,
+        373,
+        80,
+        82
+      ],
+      "z": 20,
+      "sample_sprite": "layer.equalizer.20",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.21",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        2216,
+        373,
+        80,
+        82
+      ],
+      "z": 21,
+      "sample_sprite": "layer.equalizer.21",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.22",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        2019,
+        376,
+        80,
+        82
+      ],
+      "z": 22,
+      "sample_sprite": "layer.equalizer.22",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.23",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        1827,
+        374,
+        80,
+        82
+      ],
+      "z": 23,
+      "sample_sprite": "layer.equalizer.23",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.24",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        1632,
+        373,
+        80,
+        82
+      ],
+      "z": 24,
+      "sample_sprite": "layer.equalizer.24",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.25",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        1441,
+        368,
+        80,
+        82
+      ],
+      "z": 25,
+      "sample_sprite": "layer.equalizer.25",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.26",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        1251,
+        372,
+        80,
+        82
+      ],
+      "z": 26,
+      "sample_sprite": "layer.equalizer.26",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "equalizer.slider.eq_band_knob.27",
+      "window": "equalizer",
+      "type": "slider",
+      "role": "eq_band_knob",
+      "group": "eq_band_knob",
+      "rect": [
+        1050,
+        372,
+        80,
+        82
+      ],
+      "z": 27,
+      "sample_sprite": "layer.equalizer.27",
+      "sample_visible": true,
+      "name": "eq_slider_knob"
+    },
+    {
+      "id": "playlist.scroll_thumb.1",
+      "window": "playlist",
+      "type": "scroll_thumb",
+      "role": "scroll_thumb",
+      "group": "scroll_thumb",
+      "rect": [
+        2477,
+        321,
+        58,
+        422
+      ],
+      "z": 1,
+      "sample_sprite": "layer.playlist.01",
+      "sample_visible": true,
+      "name": "pl_scroll_thumb"
+    },
+    {
+      "id": "playlist.button.pl_btn_shade",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2091,
+        60,
+        118,
+        100
+      ],
+      "z": 2,
+      "sample_sprite": "layer.playlist.02",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.02"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_02.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_shade_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_shade"
+    },
+    {
+      "id": "playlist.button.pl_btn_minimize",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1910,
+        61,
+        121,
+        98
+      ],
+      "z": 3,
+      "sample_sprite": "layer.playlist.03",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.03"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_03.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_minimize_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_minimize"
+    },
+    {
+      "id": "playlist.button.pl_btn_close",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2276,
+        59,
+        103,
+        102
+      ],
+      "z": 4,
+      "sample_sprite": "layer.playlist.04",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.04"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_04.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_close_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_close"
+    },
+    {
+      "id": "playlist.title_panel.5",
+      "window": "playlist",
+      "type": "title_panel",
+      "role": "title_panel",
+      "group": "title_panel",
+      "rect": [
+        95,
+        297,
+        2322,
+        262
+      ],
+      "z": 5,
+      "sample_sprite": "layer.playlist.05",
+      "sample_visible": true,
+      "name": "pl_title_logo"
+    },
+    {
+      "id": "playlist.selected_row.6",
+      "window": "playlist",
+      "type": "selected_row",
+      "role": "selected_row",
+      "group": "selected_row",
+      "rect": [
+        109,
+        333,
+        2291,
+        155
+      ],
+      "z": 6,
+      "sample_sprite": "layer.playlist.06",
+      "sample_visible": true,
+      "name": "pl_row_selected"
+    },
+    {
+      "id": "playlist.button.pl_btn_add",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        153,
+        2644,
+        207,
+        143
+      ],
+      "z": 7,
+      "sample_sprite": "layer.playlist.07",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.07"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_07.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_add_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_add"
+    },
+    {
+      "id": "playlist.button.pl_btn_rem",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        457,
+        2644,
+        211,
+        142
+      ],
+      "z": 8,
+      "sample_sprite": "layer.playlist.08",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.08"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_08.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_rem_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_rem"
+    },
+    {
+      "id": "playlist.button.pl_btn_sel",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        767,
+        2644,
+        208,
+        143
+      ],
+      "z": 9,
+      "sample_sprite": "layer.playlist.09",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.09"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_09.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_sel_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_sel"
+    },
+    {
+      "id": "playlist.button.pl_btn_misc",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1074,
+        2644,
+        212,
+        144
+      ],
+      "z": 10,
+      "sample_sprite": "layer.playlist.10",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.10"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_10.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_misc_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_misc"
+    },
+    {
+      "id": "playlist.button.pl_btn_mini_prev",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1457,
+        2766,
+        115,
+        104
+      ],
+      "z": 11,
+      "sample_sprite": "layer.playlist.11",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.11"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_11.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_mini_prev_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_mini_prev"
+    },
+    {
+      "id": "playlist.button.pl_btn_mini_play",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1598,
+        2766,
+        115,
+        103
+      ],
+      "z": 12,
+      "sample_sprite": "layer.playlist.12",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.12"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_12.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_mini_play_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_mini_play"
+    },
+    {
+      "id": "playlist.button.pl_btn_mini_pause",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1741,
+        2766,
+        113,
+        104
+      ],
+      "z": 13,
+      "sample_sprite": "layer.playlist.13",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.13"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_13.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_mini_pause_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_mini_pause"
+    },
+    {
+      "id": "playlist.button.pl_btn_mini_stop",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        1882,
+        2766,
+        115,
+        105
+      ],
+      "z": 14,
+      "sample_sprite": "layer.playlist.14",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.14"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_14.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_mini_stop_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_mini_stop"
+    },
+    {
+      "id": "playlist.button.pl_btn_mini_next",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2023,
+        2766,
+        113,
+        105
+      ],
+      "z": 15,
+      "sample_sprite": "layer.playlist.15",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.15"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_15.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_mini_next_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_mini_next"
+    },
+    {
+      "id": "playlist.button.pl_btn_listopts",
+      "window": "playlist",
+      "type": "button",
+      "role": "button",
+      "group": "buttons",
+      "rect": [
+        2256,
+        2626,
+        223,
+        224
+      ],
+      "z": 16,
+      "sample_sprite": "layer.playlist.16",
+      "sample_visible": true,
+      "states": {
+        "normal": {
+          "sprite": "layer.playlist.16"
+        },
+        "hover": {
+          "sprite": "derived.playlist.layer_playlist_16.hover"
+        },
+        "pressed": {
+          "sprite": "sprite.playlist.pl_btn_listopts_pressed"
+        }
+      },
+      "sample_state": "normal",
+      "name": "pl_btn_listopts"
+    },
+    {
+      "id": "playlist.time_panel.17",
+      "window": "playlist",
+      "type": "time_panel",
+      "role": "time_panel",
+      "group": "time_panel",
+      "rect": [
+        1423,
+        2600,
+        736,
+        120
+      ],
+      "z": 17,
+      "sample_sprite": "layer.playlist.17",
+      "sample_visible": true,
+      "name": "pl_time_panel"
+    }
+  ],
+  "groups": {
+    "main": {
+      "sliders": {
+        "volume": {
+          "track": "main.slider.volume_track.10",
+          "thumb": "main.slider.volume_thumb.11",
+          "orientation": "horizontal",
+          "track_rect": [
+            2197,
+            1024,
+            381,
+            34
+          ],
+          "thumb_rect": [
+            2354,
+            1008,
+            71,
+            69
+          ]
+        },
+        "balance": {
+          "track": "main.slider.balance_track.8",
+          "thumb": "main.slider.balance_thumb.9",
+          "orientation": "horizontal",
+          "track_rect": [
+            2198,
+            1171,
+            380,
+            34
+          ],
+          "thumb_rect": [
+            2358,
+            1156,
+            71,
+            69
+          ]
+        },
+        "seek": {
+          "track": "main.slider.seek_track.12",
+          "thumb": "main.slider.seek_thumb.13",
+          "orientation": "horizontal",
+          "track_rect": [
+            110,
+            854,
+            1886,
+            41
+          ],
+          "thumb_rect": [
+            1096,
+            832,
+            84,
+            84
+          ]
+        }
+      },
+      "time": {
+        "format": "H:MM:SS",
+        "cells": [
+          {
+            "id": "main.time.0",
+            "rect": [
+              217,
+              263,
+              100,
+              180
+            ],
+            "sprite": "sprite.main.main_digit_1",
+            "digit": "1",
+            "z": 1
+          },
+          {
+            "id": "main.time.1",
+            "rect": [
+              403,
+              261,
+              100,
+              180
+            ],
+            "sprite": "sprite.main.main_digit_2",
+            "digit": "2",
+            "z": 2
+          },
+          {
+            "id": "main.time.2",
+            "rect": [
+              526,
+              261,
+              100,
+              180
+            ],
+            "sprite": "sprite.main.main_digit_3",
+            "digit": "3",
+            "z": 3
+          },
+          {
+            "id": "main.time.3",
+            "rect": [
+              708,
+              263,
+              100,
+              180
+            ],
+            "sprite": "sprite.main.main_digit_4",
+            "digit": "4",
+            "z": 4
+          },
+          {
+            "id": "main.time.4",
+            "rect": [
+              823,
+              263,
+              100,
+              180
+            ],
+            "sprite": "sprite.main.main_digit_5",
+            "digit": "5",
+            "z": 5
+          }
+        ]
+      },
+      "bitrate": {
+        "cells": [
+          {
+            "id": "main.bitrate.2",
+            "rect": [
+              1157,
+              421,
+              40,
+              70
+            ],
+            "sprite": "sprite.main.kbps_digit_3",
+            "digit": "3",
+            "z": 31
+          },
+          {
+            "id": "main.bitrate.1",
+            "rect": [
+              1202,
+              421,
+              40,
+              70
+            ],
+            "sprite": "sprite.main.kbps_digit_2",
+            "digit": "2",
+            "z": 30
+          },
+          {
+            "id": "main.bitrate.0",
+            "rect": [
+              1246,
+              421,
+              40,
+              70
+            ],
+            "sprite": "sprite.main.kbps_digit_0",
+            "digit": "0",
+            "z": 29
+          }
+        ]
+      },
+      "samplerate": {
+        "cells": [
+          {
+            "id": "main.samplerate.1",
+            "rect": [
+              1640,
+              419,
+              40,
+              70
+            ],
+            "sprite": "sprite.main.kHz_digit_4",
+            "digit": "4",
+            "z": 33
+          },
+          {
+            "id": "main.samplerate.0",
+            "rect": [
+              1685,
+              419,
+              40,
+              70
+            ],
+            "sprite": "sprite.main.kHz_digit_4",
+            "digit": "4",
+            "z": 32
+          }
+        ]
+      },
+      "spectrum": {
+        "cols": 10,
+        "rows": 7,
+        "origin": [
+          138,
+          603
+        ],
+        "cell_size": [
+          57,
+          16
+        ],
+        "pitch": [
+          76,
+          25
+        ],
+        "sprite_lit": "sprite.main.main_spec_cell_lit",
+        "baseline_always_lit": true,
+        "sample_cells": [
+          {
+            "id": "main.spectrum.cell.0",
+            "rect": [
+              594,
+              728,
+              57,
+              16
+            ],
+            "sprite": "layer.main.14",
+            "z": 14
+          },
+          {
+            "id": "main.spectrum.cell.1",
+            "rect": [
+              670,
+              679,
+              57,
+              16
+            ],
+            "sprite": "layer.main.15",
+            "z": 15
+          },
+          {
+            "id": "main.spectrum.cell.2",
+            "rect": [
+              670,
+              705,
+              57,
+              16
+            ],
+            "sprite": "layer.main.16",
+            "z": 16
+          },
+          {
+            "id": "main.spectrum.cell.3",
+            "rect": [
+              594,
+              679,
+              57,
+              16
+            ],
+            "sprite": "layer.main.17",
+            "z": 17
+          },
+          {
+            "id": "main.spectrum.cell.4",
+            "rect": [
+              518,
+              703,
+              57,
+              16
+            ],
+            "sprite": "layer.main.18",
+            "z": 18
+          },
+          {
+            "id": "main.spectrum.cell.5",
+            "rect": [
+              594,
+              703,
+              57,
+              16
+            ],
+            "sprite": "layer.main.19",
+            "z": 19
+          },
+          {
+            "id": "main.spectrum.cell.6",
+            "rect": [
+              518,
+              727,
+              57,
+              16
+            ],
+            "sprite": "layer.main.20",
+            "z": 20
+          },
+          {
+            "id": "main.spectrum.cell.7",
+            "rect": [
+              670,
+              728,
+              57,
+              16
+            ],
+            "sprite": "layer.main.21",
+            "z": 21
+          }
+        ]
+      },
+      "ticker": {
+        "grid": "ticker_grid.json",
+        "cells": 20,
+        "cell_cols": 5,
+        "rows": 7,
+        "dot_size": [
+          5,
+          7
+        ],
+        "dot_on": "sprite.main.ticker_dot_on",
+        "scroll_cells_per_sec": 2.5,
+        "cell_advance_ms": 400,
+        "repeat_gap_cells": 3,
+        "sample_text": "Depeche Mode - Personal Jesus - 3:44",
+        "sample_dots": [
+          {
+            "id": "main.ticker.sample",
+            "rect": [
+              2006,
+              235,
+              5,
+              7
+            ],
+            "sprite": "layer.main.46"
+          }
+        ]
+      },
+      "vu": {
+        "dial": "vu_dial",
+        "needle": "vu_needle",
+        "mechanism": "vu_mechanism",
+        "pivot": [
+          2484.5,
+          690.0
+        ],
+        "db_range": [
+          -20,
+          5
+        ],
+        "angle_range": [
+          -45,
+          45
+        ],
+        "ballistics_ms": 300
+      }
+    },
+    "equalizer": {
+      "preamp": {
+        "track": "equalizer.slider.eq_preamp_track.4",
+        "knob": "equalizer.slider.eq_preamp_knob.17",
+        "orientation": "vertical",
+        "kind": "eq_preamp",
+        "track_rect": [
+          220,
+          388,
+          25,
+          407
+        ],
+        "knob_rect": [
+          192,
+          365,
+          80,
+          82
+        ]
+      },
+      "bands": [
+        {
+          "track": "equalizer.slider.eq_band_track.5",
+          "knob": "equalizer.slider.eq_band_knob.18",
+          "track_rect": [
+            863,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            834,
+            372,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.6",
+          "knob": "equalizer.slider.eq_band_knob.27",
+          "track_rect": [
+            1078,
+            390,
+            25,
+            407
+          ],
+          "knob_rect": [
+            1050,
+            372,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.7",
+          "knob": "equalizer.slider.eq_band_knob.26",
+          "track_rect": [
+            1279,
+            388,
+            25,
+            407
+          ],
+          "knob_rect": [
+            1251,
+            372,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.8",
+          "knob": "equalizer.slider.eq_band_knob.25",
+          "track_rect": [
+            1470,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            1441,
+            368,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.9",
+          "knob": "equalizer.slider.eq_band_knob.24",
+          "track_rect": [
+            1661,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            1632,
+            373,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.10",
+          "knob": "equalizer.slider.eq_band_knob.23",
+          "track_rect": [
+            1855,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            1827,
+            374,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.11",
+          "knob": "equalizer.slider.eq_band_knob.22",
+          "track_rect": [
+            2049,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            2019,
+            376,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.12",
+          "knob": "equalizer.slider.eq_band_knob.21",
+          "track_rect": [
+            2245,
+            390,
+            25,
+            407
+          ],
+          "knob_rect": [
+            2216,
+            373,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.13",
+          "knob": "equalizer.slider.eq_band_knob.19",
+          "track_rect": [
+            2439,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            2412,
+            372,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        },
+        {
+          "track": "equalizer.slider.eq_band_track.14",
+          "knob": "equalizer.slider.eq_band_knob.20",
+          "track_rect": [
+            2644,
+            389,
+            25,
+            407
+          ],
+          "knob_rect": [
+            2617,
+            373,
+            80,
+            82
+          ],
+          "orientation": "vertical",
+          "kind": "eq_band"
+        }
+      ]
+    }
+  },
+  "layers": [
+    {
+      "window": "main",
+      "name": "main_digit_1",
+      "sprite": "layer.main.01",
+      "rect": [
+        217,
+        263,
+        100,
+        180
+      ],
+      "z": 1
+    },
+    {
+      "window": "main",
+      "name": "main_digit_2",
+      "sprite": "layer.main.02",
+      "rect": [
+        403,
+        261,
+        100,
+        179
+      ],
+      "z": 2
+    },
+    {
+      "window": "main",
+      "name": "main_digit_3",
+      "sprite": "layer.main.03",
+      "rect": [
+        526,
+        261,
+        100,
+        180
+      ],
+      "z": 3
+    },
+    {
+      "window": "main",
+      "name": "main_digit_4",
+      "sprite": "layer.main.04",
+      "rect": [
+        708,
+        263,
+        100,
+        180
+      ],
+      "z": 4
+    },
+    {
+      "window": "main",
+      "name": "main_digit_5",
+      "sprite": "layer.main.05",
+      "rect": [
+        823,
+        263,
+        100,
+        180
+      ],
+      "z": 5
+    },
+    {
+      "window": "main",
+      "name": "main_ind_pause",
+      "sprite": "layer.main.06",
+      "rect": [
+        88,
+        360,
+        84,
+        83
+      ],
+      "z": 6
+    },
+    {
+      "window": "main",
+      "name": "main_ind_play",
+      "sprite": "layer.main.07",
+      "rect": [
+        88,
+        259,
+        86,
+        98
+      ],
+      "z": 7
+    },
+    {
+      "window": "main",
+      "name": "main_slider_balance_track",
+      "sprite": "layer.main.08",
+      "rect": [
+        2198,
+        1171,
+        380,
+        34
+      ],
+      "z": 8
+    },
+    {
+      "window": "main",
+      "name": "main_slider_balance_thumb",
+      "sprite": "layer.main.09",
+      "rect": [
+        2358,
+        1156,
+        71,
+        69
+      ],
+      "z": 9
+    },
+    {
+      "window": "main",
+      "name": "main_slider_volume_track",
+      "sprite": "layer.main.10",
+      "rect": [
+        2197,
+        1024,
+        381,
+        34
+      ],
+      "z": 10
+    },
+    {
+      "window": "main",
+      "name": "main_slider_volume_thumb",
+      "sprite": "layer.main.11",
+      "rect": [
+        2354,
+        1008,
+        71,
+        69
+      ],
+      "z": 11
+    },
+    {
+      "window": "main",
+      "name": "main_posbar_track",
+      "sprite": "layer.main.12",
+      "rect": [
+        110,
+        854,
+        1886,
+        41
+      ],
+      "z": 12
+    },
+    {
+      "window": "main",
+      "name": "main_posbar_thumb",
+      "sprite": "layer.main.13",
+      "rect": [
+        1096,
+        832,
+        84,
+        84
+      ],
+      "z": 13
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.14",
+      "rect": [
+        594,
+        728,
+        57,
+        16
+      ],
+      "z": 14
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.15",
+      "rect": [
+        670,
+        679,
+        57,
+        16
+      ],
+      "z": 15
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.16",
+      "rect": [
+        670,
+        705,
+        57,
+        16
+      ],
+      "z": 16
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.17",
+      "rect": [
+        594,
+        679,
+        57,
+        16
+      ],
+      "z": 17
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.18",
+      "rect": [
+        518,
+        703,
+        57,
+        16
+      ],
+      "z": 18
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.19",
+      "rect": [
+        594,
+        703,
+        57,
+        16
+      ],
+      "z": 19
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.20",
+      "rect": [
+        518,
+        727,
+        57,
+        16
+      ],
+      "z": 20
+    },
+    {
+      "window": "main",
+      "name": "main_spec_cell_lit",
+      "sprite": "layer.main.21",
+      "rect": [
+        670,
+        728,
+        57,
+        16
+      ],
+      "z": 21
+    },
+    {
+      "window": "main",
+      "name": "main_stereo",
+      "sprite": "layer.main.22",
+      "rect": [
+        398,
+        495,
+        251,
+        69
+      ],
+      "z": 22
+    },
+    {
+      "window": "main",
+      "name": "main_mono",
+      "sprite": "layer.main.23",
+      "rect": [
+        103,
+        496,
+        231,
+        71
+      ],
+      "z": 23
+    },
+    {
+      "window": "main",
+      "name": "audio_format_title",
+      "sprite": "layer.main.24",
+      "rect": [
+        674,
+        483,
+        224,
+        91
+      ],
+      "z": 24
+    },
+    {
+      "window": "main",
+      "name": "setting",
+      "sprite": "layer.main.25",
+      "rect": [
+        218,
+        16,
+        185,
+        119
+      ],
+      "z": 25
+    },
+    {
+      "window": "main",
+      "name": "vu_dial",
+      "sprite": "layer.main.26",
+      "rect": [
+        2162,
+        209,
+        648,
+        522
+      ],
+      "z": 26
+    },
+    {
+      "window": "main",
+      "name": "vu_needle",
+      "sprite": "layer.main.27",
+      "rect": [
+        2241,
+        414,
+        264,
+        296
+      ],
+      "z": 27
+    },
+    {
+      "window": "main",
+      "name": "vu_mechanism",
+      "sprite": "layer.main.28",
+      "rect": [
+        2229,
+        587,
+        504,
+        150
+      ],
+      "z": 28
+    },
+    {
+      "window": "main",
+      "name": "kbps_digit_0",
+      "sprite": "layer.main.29",
+      "rect": [
+        1246,
+        421,
+        40,
+        70
+      ],
+      "z": 29
+    },
+    {
+      "window": "main",
+      "name": "kbps_digit_2",
+      "sprite": "layer.main.30",
+      "rect": [
+        1202,
+        421,
+        40,
+        70
+      ],
+      "z": 30
+    },
+    {
+      "window": "main",
+      "name": "kbps_digit_3",
+      "sprite": "layer.main.31",
+      "rect": [
+        1157,
+        421,
+        40,
+        70
+      ],
+      "z": 31
+    },
+    {
+      "window": "main",
+      "name": "kHz_digit_4",
+      "sprite": "layer.main.32",
+      "rect": [
+        1685,
+        419,
+        40,
+        70
+      ],
+      "z": 32
+    },
+    {
+      "window": "main",
+      "name": "kHz_digit_4",
+      "sprite": "layer.main.33",
+      "rect": [
+        1640,
+        419,
+        40,
+        70
+      ],
+      "z": 33
+    },
+    {
+      "window": "main",
+      "name": "main_btn_close",
+      "sprite": "layer.main.34",
+      "rect": [
+        2808,
+        44,
+        76,
+        73
+      ],
+      "z": 34
+    },
+    {
+      "window": "main",
+      "name": "main_btn_eject",
+      "sprite": "layer.main.35",
+      "rect": [
+        1784,
+        1024,
+        212,
+        154
+      ],
+      "z": 35
+    },
+    {
+      "window": "main",
+      "name": "main_btn_eq",
+      "sprite": "layer.main.36",
+      "rect": [
+        2873,
+        730,
+        93,
+        72
+      ],
+      "z": 36
+    },
+    {
+      "window": "main",
+      "name": "main_btn_minimize",
+      "sprite": "layer.main.37",
+      "rect": [
+        2697,
+        44,
+        74,
+        76
+      ],
+      "z": 37
+    },
+    {
+      "window": "main",
+      "name": "main_btn_next",
+      "sprite": "layer.main.38",
+      "rect": [
+        1427,
+        1022,
+        264,
+        156
+      ],
+      "z": 38
+    },
+    {
+      "window": "main",
+      "name": "main_btn_pause",
+      "sprite": "layer.main.39",
+      "rect": [
+        815,
+        1025,
+        243,
+        153
+      ],
+      "z": 39
+    },
+    {
+      "window": "main",
+      "name": "main_btn_play_pressed",
+      "sprite": "layer.main.40",
+      "rect": [
+        459,
+        1027,
+        298,
+        153
+      ],
+      "z": 40
+    },
+    {
+      "window": "main",
+      "name": "main_btn_playlist",
+      "sprite": "layer.main.41",
+      "rect": [
+        2768,
+        993,
+        125,
+        204
+      ],
+      "z": 41
+    },
+    {
+      "window": "main",
+      "name": "main_btn_prev",
+      "sprite": "layer.main.42",
+      "rect": [
+        128,
+        1025,
+        268,
+        151
+      ],
+      "z": 42
+    },
+    {
+      "window": "main",
+      "name": "main_btn_repeat_pressed",
+      "sprite": "layer.main.43",
+      "rect": [
+        1559,
+        617,
+        337,
+        86
+      ],
+      "z": 43
+    },
+    {
+      "window": "main",
+      "name": "main_btn_shuffle_pressed",
+      "sprite": "layer.main.44",
+      "rect": [
+        1097,
+        615,
+        332,
+        86
+      ],
+      "z": 44
+    },
+    {
+      "window": "main",
+      "name": "main_btn_stop",
+      "sprite": "layer.main.45",
+      "rect": [
+        1115,
+        1026,
+        251,
+        152
+      ],
+      "z": 45
+    },
+    {
+      "window": "main",
+      "name": "ticker_dot_on",
+      "sprite": "layer.main.46",
+      "rect": [
+        2006,
+        235,
+        5,
+        7
+      ],
+      "z": 46
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_btn_auto",
+      "sprite": "layer.equalizer.01",
+      "rect": [
+        432,
+        204,
+        208,
+        80
+      ],
+      "z": 1
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_btn_on",
+      "sprite": "layer.equalizer.02",
+      "rect": [
+        134,
+        203,
+        192,
+        82
+      ],
+      "z": 2
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_btn_close",
+      "sprite": "layer.equalizer.03",
+      "rect": [
+        2783,
+        40,
+        79,
+        75
+      ],
+      "z": 3
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_preamp_track",
+      "sprite": "layer.equalizer.04",
+      "rect": [
+        220,
+        388,
+        25,
+        407
+      ],
+      "z": 4
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.05",
+      "rect": [
+        863,
+        389,
+        25,
+        407
+      ],
+      "z": 5
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.06",
+      "rect": [
+        1078,
+        390,
+        25,
+        407
+      ],
+      "z": 6
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.07",
+      "rect": [
+        1279,
+        388,
+        25,
+        407
+      ],
+      "z": 7
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.08",
+      "rect": [
+        1470,
+        389,
+        25,
+        407
+      ],
+      "z": 8
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.09",
+      "rect": [
+        1661,
+        389,
+        25,
+        407
+      ],
+      "z": 9
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.10",
+      "rect": [
+        1855,
+        389,
+        25,
+        407
+      ],
+      "z": 10
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.11",
+      "rect": [
+        2049,
+        389,
+        25,
+        407
+      ],
+      "z": 11
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.12",
+      "rect": [
+        2245,
+        390,
+        25,
+        407
+      ],
+      "z": 12
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.13",
+      "rect": [
+        2439,
+        389,
+        25,
+        407
+      ],
+      "z": 13
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_track",
+      "sprite": "layer.equalizer.14",
+      "rect": [
+        2644,
+        389,
+        25,
+        407
+      ],
+      "z": 14
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_btn_presets",
+      "sprite": "layer.equalizer.15",
+      "rect": [
+        2518,
+        201,
+        316,
+        84
+      ],
+      "z": 15
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_btn_minimize",
+      "sprite": "layer.equalizer.16",
+      "rect": [
+        2675,
+        41,
+        75,
+        74
+      ],
+      "z": 16
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_preamp_knob",
+      "sprite": "layer.equalizer.17",
+      "rect": [
+        192,
+        365,
+        80,
+        82
+      ],
+      "z": 17
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.18",
+      "rect": [
+        834,
+        372,
+        80,
+        82
+      ],
+      "z": 18
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.19",
+      "rect": [
+        2412,
+        372,
+        80,
+        82
+      ],
+      "z": 19
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.20",
+      "rect": [
+        2617,
+        373,
+        80,
+        82
+      ],
+      "z": 20
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.21",
+      "rect": [
+        2216,
+        373,
+        80,
+        82
+      ],
+      "z": 21
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.22",
+      "rect": [
+        2019,
+        376,
+        80,
+        82
+      ],
+      "z": 22
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.23",
+      "rect": [
+        1827,
+        374,
+        80,
+        82
+      ],
+      "z": 23
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.24",
+      "rect": [
+        1632,
+        373,
+        80,
+        82
+      ],
+      "z": 24
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.25",
+      "rect": [
+        1441,
+        368,
+        80,
+        82
+      ],
+      "z": 25
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.26",
+      "rect": [
+        1251,
+        372,
+        80,
+        82
+      ],
+      "z": 26
+    },
+    {
+      "window": "equalizer",
+      "name": "eq_slider_knob",
+      "sprite": "layer.equalizer.27",
+      "rect": [
+        1050,
+        372,
+        80,
+        82
+      ],
+      "z": 27
+    },
+    {
+      "window": "playlist",
+      "name": "pl_scroll_thumb",
+      "sprite": "layer.playlist.01",
+      "rect": [
+        2477,
+        321,
+        58,
+        422
+      ],
+      "z": 1
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_shade",
+      "sprite": "layer.playlist.02",
+      "rect": [
+        2091,
+        60,
+        118,
+        100
+      ],
+      "z": 2
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_minimize",
+      "sprite": "layer.playlist.03",
+      "rect": [
+        1910,
+        61,
+        121,
+        98
+      ],
+      "z": 3
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_close",
+      "sprite": "layer.playlist.04",
+      "rect": [
+        2276,
+        59,
+        103,
+        102
+      ],
+      "z": 4
+    },
+    {
+      "window": "playlist",
+      "name": "pl_title_logo",
+      "sprite": "layer.playlist.05",
+      "rect": [
+        95,
+        297,
+        2322,
+        262
+      ],
+      "z": 5
+    },
+    {
+      "window": "playlist",
+      "name": "pl_row_selected",
+      "sprite": "layer.playlist.06",
+      "rect": [
+        109,
+        333,
+        2291,
+        155
+      ],
+      "z": 6
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_add",
+      "sprite": "layer.playlist.07",
+      "rect": [
+        153,
+        2644,
+        207,
+        143
+      ],
+      "z": 7
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_rem",
+      "sprite": "layer.playlist.08",
+      "rect": [
+        457,
+        2644,
+        211,
+        142
+      ],
+      "z": 8
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_sel",
+      "sprite": "layer.playlist.09",
+      "rect": [
+        767,
+        2644,
+        208,
+        143
+      ],
+      "z": 9
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_misc",
+      "sprite": "layer.playlist.10",
+      "rect": [
+        1074,
+        2644,
+        212,
+        144
+      ],
+      "z": 10
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_mini_prev",
+      "sprite": "layer.playlist.11",
+      "rect": [
+        1457,
+        2766,
+        115,
+        104
+      ],
+      "z": 11
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_mini_play",
+      "sprite": "layer.playlist.12",
+      "rect": [
+        1598,
+        2766,
+        115,
+        103
+      ],
+      "z": 12
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_mini_pause",
+      "sprite": "layer.playlist.13",
+      "rect": [
+        1741,
+        2766,
+        113,
+        104
+      ],
+      "z": 13
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_mini_stop",
+      "sprite": "layer.playlist.14",
+      "rect": [
+        1882,
+        2766,
+        115,
+        105
+      ],
+      "z": 14
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_mini_next",
+      "sprite": "layer.playlist.15",
+      "rect": [
+        2023,
+        2766,
+        113,
+        105
+      ],
+      "z": 15
+    },
+    {
+      "window": "playlist",
+      "name": "pl_btn_listopts",
+      "sprite": "layer.playlist.16",
+      "rect": [
+        2256,
+        2626,
+        223,
+        224
+      ],
+      "z": 16
+    },
+    {
+      "window": "playlist",
+      "name": "pl_time_panel",
+      "sprite": "layer.playlist.17",
+      "rect": [
+        1423,
+        2600,
+        736,
+        120
+      ],
+      "z": 17
+    }
+  ],
+  "sample": {
+    "main": {
+      "time": "1:23:45",
+      "bitrate": "320",
+      "samplerate": "44",
+      "format": "mp3",
+      "channel": "stereo",
+      "transport": "play",
+      "shuffle": "on",
+      "repeat": "on"
+    }
+  }
+}
