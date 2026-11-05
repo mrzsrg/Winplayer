@@ -2914,6 +2914,7 @@ dependencies = [
  "lazy_static",
  "symphonia-bundle-mp3",
  "symphonia-codec-aac",
+ "symphonia-codec-alac",
  "symphonia-core",
  "symphonia-format-isomp4",
  "symphonia-metadata",
@@ -2938,6 +2939,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c263845aa86881416849c1729a54c7f55164f8b96111dba59de46849e73a790"
 dependencies = [
  "lazy_static",
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-alac"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8413fa754942ac16a73634c9dfd1500ed5c61430956b33728567f667fdd393ab"
+dependencies = [
  "log",
  "symphonia-core",
 ]
@@ -4051,10 +4062,10 @@ dependencies = [
  "log",
  "pollster 1.0.1",
  "rfd",
+ "wgpu",
  "winit",
  "wp-audio",
  "wp-core",
- "wp-platform",
  "wp-ui",
 ]
 
@@ -4068,14 +4079,12 @@ dependencies = [
  "log",
  "rfd",
  "rodio",
+ "symphonia",
+ "wp-core",
 ]
 
 [[package]]
 name = "wp-core"
-version = "0.1.0"
-
-[[package]]
-name = "wp-platform"
 version = "0.1.0"
 
 [[package]]

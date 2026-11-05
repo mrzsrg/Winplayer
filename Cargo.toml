@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/wp-core",
     "crates/wp-ui",
-    "crates/wp-platform",
     "crates/wp-audio",
     "crates/wp-app",
 ]
@@ -24,7 +23,6 @@ pollster = "1.0"
 wgpu = "30.0"
 winit = "0.30.12"
 wp-core = { path = "crates/wp-core" }
-wp-platform = { path = "crates/wp-platform" }
 wp-ui = { path = "crates/wp-ui" }
 wp-audio = { path = "crates/wp-audio" }
 cpal = "0.15"

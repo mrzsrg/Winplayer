@@ -1,13 +1,25 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use fontdue::{Font, FontSettings};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::Window;
-use wp_core::WindowKind;
+use wp_core::{DESIGN_SCALE, PL_VISIBLE_ROWS, WindowKind};
+
+/// Общий GPU-контекст: один Instance, один Adapter, один Device и одна Queue
+/// на все окна приложения. Создаётся один раз при старте, чтобы не дублировать
+/// дорогую инициализацию WGPU (поиск адаптера, создание устройства,
+/// компиляцию шейдеров) для каждого окна.
+#[derive(Clone)]
+pub struct GpuContext {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
 
 const SHADER: &str = r#"
 struct VertexOutput {
@@ -41,7 +53,13 @@ var background_sampler: sampler;
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(background, background_sampler, input.uv);
+    // Straight alpha (цвет в прозрачных пикселях может быть ненулевым,
+    // например белый) некорректно compositing'ится на прозрачной поверхности.
+    // Переводим в premultiplied alpha: в углах с A=0 цвет становится (0,0,0,0).
+    // WGSL не позволяет присваивать swizzle (color.rgb), поэтому собираем vec4 вручную.
+    var color = textureSample(background, background_sampler, input.uv);
+    color = vec4<f32>(color.r * color.a, color.g * color.a, color.b * color.a, color.a);
+    return color;
 }
 "#;
 
@@ -89,20 +107,44 @@ fn fs_sprite(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-const VU_DIAL_RECT: [f32; 4] = [2162.0, 209.0, 648.0, 522.0];
-const VU_NEEDLE_RECT: [f32; 4] = [2246.0, 386.0, 264.0, 296.0];
-const VU_MECHANISM_RECT: [f32; 4] = [2229.0, 587.0, 504.0, 150.0];
-const VU_PIVOT: [f32; 2] = [2484.5, 690.0];
-/// Полный ход стрелки VU: от −20 дБ (покой) до +5 дБ.
+/// Геометрия двух VU-приборов в новом главном окне.
+const VU_LEFT: VuSpec = VuSpec {
+    dial: [129.0, 166.0, 648.0, 522.0],
+    needle: [208.0, 377.0, 264.0, 296.0],
+    mechanism: [195.0, 543.0, 504.0, 150.0],
+    // Центр кольца стрелки в её спрайте — точка вращения.
+    pivot: [452.0, 653.0],
+    dial_name: "vu_dial_left_channel",
+    needle_name: "vu_needle_left_channel",
+    mechanism_name: "vu_mechanism_left_channel",
+};
+const VU_RIGHT: VuSpec = VuSpec {
+    dial: [893.0, 166.0, 648.0, 522.0],
+    needle: [963.0, 376.0, 264.0, 296.0],
+    mechanism: [953.0, 543.0, 504.0, 150.0],
+    pivot: [1207.0, 652.0],
+    dial_name: "vu_dial_right_channel",
+    needle_name: "vu_needle_right_channel",
+    mechanism_name: "vu_mechanism_right_channel",
+};
+/// Полный ход стрелки VU (от левого упора до правого).
 const VU_SWEEP_RADIANS: f32 = 82.0 * std::f32::consts::PI / 180.0;
-const PLAY_INDICATOR_RECT: [f32; 4] = [88.0, 259.0, 86.0, 98.0];
-const PAUSE_INDICATOR_RECT: [f32; 4] = [88.0, 360.0, 84.0, 83.0];
-const MONO_INDICATOR_RECT: [f32; 4] = [103.0, 496.0, 231.0, 71.0];
-const STEREO_INDICATOR_RECT: [f32; 4] = [398.0, 495.0, 251.0, 69.0];
-/// Панель формата в главном окне (пустая в фоне).
-const FORMAT_PANEL_RECT: [f32; 4] = [674.0, 483.0, 224.0, 91.0];
-const TICKER_CELLS: usize = 20;
+const PLAY_INDICATOR_RECT: [f32; 4] = [2219.0, 390.0, 52.0, 61.0];
+const PAUSE_INDICATOR_RECT: [f32; 4] = [2295.0, 388.0, 65.0, 62.0];
+/// Индикаторы каналов на ЖК-дисплее: координаты и размеры совпадают с bbox
+/// слоёв `main_mono`/`main_stereo` в PSD (2441,390 / 2440,417), поэтому
+/// спрайты ложатся ровно на погашенные надписи фона.
+const MONO_INDICATOR_RECT: [f32; 4] = [2441.0, 390.0, 97.0, 23.0];
+const STEREO_INDICATOR_RECT: [f32; 4] = [2440.0, 417.0, 112.0, 28.0];
+/// Панель формата в главном окне (bbox слоя `audio_format_title` в PSD).
+const FORMAT_PANEL_RECT: [f32; 4] = [2388.0, 462.0, 224.0, 91.0];
+const TICKER_CELLS: usize = 26;
 const TICKER_CELL_COLS: usize = 5;
+const TICKER_ORIGIN_X: f32 = 1671.0;
+const TICKER_CHAR_PITCH: f32 = 47.0;
+const TICKER_COL_PITCH: f32 = 8.0;
+const TICKER_ORIGIN_Y: f32 = 188.0;
+const TICKER_ROW_PITCH: f32 = 9.0;
 const TICKER_DOT_W: f32 = 5.0;
 const TICKER_DOT_H: f32 = 7.0;
 const MAX_TICKER_VERTICES: usize = TICKER_CELLS * TICKER_CELL_COLS * 7 * 6;
@@ -111,7 +153,6 @@ const MAX_SPRITE_VERTICES: usize = 640 * 6;
 /// Строка плейлиста.
 const PL_ROW_RECT: [f32; 4] = [109.0, 333.0, 2291.0, 155.0];
 /// Высота одной строки плейлиста (высота области для одной строки).
-const PL_VISIBLE_ROWS: usize = 14;
 const PL_TITLE_LEFT: f32 = 170.0;
 const PL_TITLE_RIGHT: f32 = 2210.0;
 const PL_TIME_RIGHT: f32 = 2360.0;
@@ -119,184 +160,151 @@ const PL_TIME_PANEL: [f32; 4] = [1423.0, 2600.0, 736.0, 120.0];
 const PL_ROW_FONT: f32 = 62.0;
 const PL_TIME_FONT: f32 = 58.0;
 const PL_TOTAL_FONT: f32 = 64.0;
+/// Базовая высота макета плейлиста (design-единицы, высота playlist.psd).
+const PL_BASE_HEIGHT: f32 = 2981.0;
+/// Граница неподвижной шапки: ниже неё фон можно растягивать по вертикали.
+const PL_BACKGROUND_TOP: f32 = 500.0;
+/// Нижняя граница списка треков: ниже начинается неподвижный блок кнопок.
+const PL_LIST_BOTTOM: f32 = 2538.0;
 const FORMAT_FONT: f32 = 56.0;
 /// Цвет текста из скина.
 const TEXT_COLOR: [u8; 4] = [250, 137, 3, 255];
 const TEXT_COLOR_SELECTED: [u8; 4] = [255, 226, 170, 255];
 
 const TIME_CELLS: [[f32; 4]; 5] = [
-    [217.0, 263.0, 100.0, 180.0],
-    [403.0, 261.0, 100.0, 179.0],
-    [526.0, 261.0, 100.0, 180.0],
-    [708.0, 263.0, 100.0, 180.0],
-    [823.0, 263.0, 100.0, 180.0],
+    [2158.0, 287.0, 40.0, 70.0],
+    [2236.0, 287.0, 40.0, 70.0],
+    [2284.0, 287.0, 40.0, 70.0],
+    [2357.0, 286.0, 40.0, 71.0],
+    [2406.0, 286.0, 40.0, 69.0],
 ];
 const BITRATE_CELLS: [[f32; 4]; 3] = [
-    [1157.0, 421.0, 40.0, 70.0],
-    [1202.0, 421.0, 40.0, 70.0],
-    [1246.0, 421.0, 40.0, 70.0],
+    [1872.0, 289.0, 40.0, 69.0],
+    [1916.0, 289.0, 40.0, 69.0],
+    [1960.0, 289.0, 40.0, 70.0],
 ];
-const SAMPLE_RATE_CELLS: [[f32; 4]; 2] = [[1640.0, 419.0, 40.0, 70.0], [1685.0, 419.0, 40.0, 70.0]];
-const SPECTRUM_COLS: usize = 10;
+const SAMPLE_RATE_CELLS: [[f32; 4]; 2] = [[2639.0, 287.0, 40.0, 70.0], [2683.0, 287.0, 40.0, 70.0]];
+/// Ячейки индикатора «VOL LVL» на ЖК-дисплее: десятки и единицы уровня 0..10.
+/// Координаты взяты из PSD (слои `vol_digit_1`/`vol_digit_0`), поэтому цифры
+/// попадают точно в погашенные сегменты, нарисованные на фоне.
+const VOL_LEVEL_CELLS: [[f32; 4]; 2] = [[1680.0, 286.0, 40.0, 70.0], [1724.0, 287.0, 40.0, 70.0]];
+/// X-координаты девяти тёмно-бордовых прямоугольников шкалы баланса на
+/// ЖК-дисплее. Спрайт `balance_lvl` (36x9, bbox в PSD — 1892,481) по размеру
+/// совпадает с прямоугольником, поэтому он рисуется ровно поверх каждого из
+/// них: центр шкалы — пятый прямоугольник, по 4 шага в каждую сторону.
+const BALANCE_LEVEL_X: [f32; 9] = [
+    1720.0, 1763.0, 1806.0, 1849.0, 1892.0, 1935.0, 1979.0, 2022.0, 2065.0,
+];
+/// Верхняя граница шкалы баланса в design-единицах (bbox слоя `balance_lvl`).
+const BALANCE_LEVEL_Y: f32 = 481.0;
+const BALANCE_LEVEL_SIZE: [f32; 2] = [36.0, 9.0];
+/// Размер «лампочки» подсветки активной кнопки (спрайт `backlighting_on`).
+const BACKLIGHT_SIZE: f32 = 30.0;
+const SPECTRUM_COLS: usize = 16;
 const SPECTRUM_ROWS: usize = 7;
-const EQ_BAND_COUNT: usize = 10;
-const SPECTRUM_ORIGIN: [f32; 2] = [138.0, 603.0];
+const SPECTRUM_ORIGIN: [f32; 2] = [1677.0, 577.0];
 const SPECTRUM_CELL: [f32; 2] = [57.0, 16.0];
 const SPECTRUM_PITCH: [f32; 2] = [76.0, 25.0];
 const SPECTRUM_FFT_SIZE: usize = 2048;
 const SPECTRUM_DB_MIN: f32 = -60.0;
 const SPECTRUM_DB_MAX: f32 = 0.0;
-const SPECTRUM_DECAY: f32 = 0.5;
+
 const SPECTRUM_DECAY_FACTOR: f32 = 0.85;
-/// IIR smoothing attack: быстрое следование вверх.
-/// Чем ниже коэффициент, тем быстрее стрелка откликается на рост сигнала.
-const VU_ATTACK: f32 = 0.1;
-/// IIR smoothing release: падение стрелки. Чем выше коэффициент, тем медленнее.
-const VU_RELEASE: f32 = 0.5;
-#[derive(Clone, Copy)]
-struct SliderSpec {
-    track: [f32; 4],
-    thumb_size: [f32; 2],
-    thumb_y: f32,
-    track_name: &'static str,
-    thumb_name: &'static str,
-    fill: bool,
-    fill_from_center: bool,
+/// Позиция покоя VU-стрелки: между отметками -20 и 0 на шкале.
+/// Без сигнала стрелка стоит в левой части шкалы (вблизи -20).
+const VU_REST: f32 = 0.0;
+/// IIR smoothing attack (при возрастании сигнала): быстрое следование вверх,
+/// чтобы стрелка чётко реагировала на удары и пики громкости.
+const VU_ATTACK: f32 = 0.3;
+/// IIR smoothing release (при убывании сигнала): быстрый спад стрелки влево
+/// при затихающем сигнале, реалистичный для обычного VU-прибора.
+const VU_RELEASE: f32 = 0.05;
+
+/// Сглаживание положения стрелки VU по IIR-фильтру.
+fn smooth_vu(previous: f32, raw: f32) -> f32 {
+    let raw = raw.clamp(0.0, 1.0);
+    if raw >= previous {
+        // Атака: быстро следует за ростом сигнала (реагирует на удары).
+        previous * (1.0 - VU_ATTACK) + raw * VU_ATTACK
+    } else {
+        // Релиз: быстрое падение влево к позиции покоя.
+        previous * VU_RELEASE + raw * (1.0 - VU_RELEASE)
+    }
 }
 
-const SEEK_SLIDER: SliderSpec = SliderSpec {
-    track: [110.0, 854.0, 1886.0, 41.0],
-    thumb_size: [84.0, 84.0],
-    thumb_y: 832.0,
-    track_name: "main_posbar_track",
-    thumb_name: "main_posbar_thumb",
-    fill: true,
-    fill_from_center: false,
-};
-const VOLUME_SLIDER: SliderSpec = SliderSpec {
-    track: [2197.0, 1024.0, 381.0, 34.0],
-    thumb_size: [71.0, 69.0],
-    thumb_y: 1008.0,
-    track_name: "main_slider_volume_track",
-    thumb_name: "main_slider_volume_thumb",
-    fill: true,
-    fill_from_center: false,
-};
-const BALANCE_SLIDER: SliderSpec = SliderSpec {
-    track: [2198.0, 1171.0, 380.0, 34.0],
-    thumb_size: [71.0, 69.0],
-    thumb_y: 1156.0,
-    track_name: "main_slider_balance_track",
-    thumb_name: "main_slider_balance_thumb",
-    fill: true,
-    fill_from_center: true,
-};
-
 #[derive(Clone, Copy)]
-struct VerticalKnobSpec {
-    track: [f32; 4],
-    knob_size: [f32; 2],
-    track_name: &'static str,
-    knob_name: &'static str,
+struct VuSpec {
+    dial: [f32; 4],
+    needle: [f32; 4],
+    mechanism: [f32; 4],
+    pivot: [f32; 2],
+    dial_name: &'static str,
+    needle_name: &'static str,
+    mechanism_name: &'static str,
 }
 
-const EQ_KNOB_SIZE: [f32; 2] = [80.0, 82.0];
-const EQ_PREAMP: VerticalKnobSpec = VerticalKnobSpec {
-    track: [220.0, 388.0, 25.0, 407.0],
-    knob_size: EQ_KNOB_SIZE,
-    track_name: "eq_preamp_track",
-    knob_name: "eq_preamp_knob",
-};
-const EQ_BANDS: [VerticalKnobSpec; EQ_BAND_COUNT] = [
-    VerticalKnobSpec {
-        track: [863.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [1078.0, 390.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [1279.0, 388.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [1470.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [1661.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [1855.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [2049.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [2245.0, 390.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [2439.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-    VerticalKnobSpec {
-        track: [2644.0, 389.0, 25.0, 407.0],
-        knob_size: EQ_KNOB_SIZE,
-        track_name: "eq_slider_track",
-        knob_name: "eq_slider_knob",
-    },
-];
-const PL_SCROLL_TRACK: [f32; 4] = [2454.0, 285.0, 116.0, 2253.0];
-const PL_SCROLL_THUMB_SIZE: [f32; 2] = [58.0, 422.0];
+/// Базовая дорожка скролла из PSD: X, верх, ширина, высота.
+/// Для плейлиста фактическая высота считается от текущей высоты макета
+/// (дорожка тянется вместе с областью треков), см. `scroll_track_rect`.
+const PL_SCROLL_TRACK: [f32; 4] = [2536.0, 281.0, 19.0, 682.0];
+/// Ширина бегунка: чуть шире дорожки, иначе тонкую полоску не видно.
+const PL_SCROLL_THUMB_WIDTH: f32 = 26.0;
+/// Минимальная высота бегунка, чтобы при очень длинном списке он
+/// не превращался в точку.
+const PL_SCROLL_THUMB_MIN_HEIGHT: f32 = 72.0;
+/// Высота скруглённых кромок бегунка (радиус капсулы = половина ширины):
+/// кромки рисуются без растяжения, иначе капсула «плывёт» при длинном списке.
+const PL_SCROLL_THUMB_CAP: f32 = PL_SCROLL_THUMB_WIDTH * 0.5;
+/// Отступ нижнего конца дорожки от неподвижного нижнего блока.
+const PL_SCROLL_TRACK_GAP: f32 = 20.0;
+/// Зона захвата бегунка шире самой дорожки (по краям), чтобы в него
+/// было легко попасть мышью. В design-единицах (4 px на 1 px окна).
+const PL_SCROLL_HIT_PADDING: f32 = 40.0;
+/// Пределы высоты макета плейлиста при растягивании окна нижней гранью:
+/// ниже минимума не помещаются шапка, строка трека и блок кнопок.
+const PL_MIN_HEIGHT: f32 = 1100.0;
+const PL_MAX_HEIGHT: f32 = 12000.0;
 const RESIZE_CORNER_SIZE: f32 = 112.0;
+
+/// Цвет названия трека на этикетке кассеты.
+const KASSETTE_TITLE_COLOR: [u8; 4] = [22, 48, 196, 255];
+/// Скорость вращения катушек (радиан в секунду). Приёмная крутится быстрее.
+const KASSETTE_LEFT_WHEEL_SPEED: f32 = 1.35;
+const KASSETTE_RIGHT_WHEEL_SPEED: f32 = 2.15;
+const TAU: f32 = std::f32::consts::TAU;
+/// Доля ширины/высоты кассеты для пропорциональной раскладки (fallback,
+/// когда рядом со спрайтами нет layout.txt).
+const KASSETTE_WHEEL_CENTER_X: [f32; 2] = [0.2935, 0.6975];
+const KASSETTE_WHEEL_CENTER_Y: f32 = 0.4575;
+const KASSETTE_WHEEL_SIZE: f32 = 0.2114;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonAction {
-    Minimize,
     Close,
     Play,
     Pause,
+    TogglePlayPause,
     Stop,
+    StopEject,
     Previous,
     Next,
     Eject,
-    Shuffle,
-    Repeat,
-    ToggleEqualizer,
     TogglePlaylist,
-    EqOn,
-    EqAuto,
-    EqPresets,
+    ToggleKassette,
+    ToggleShuffle,
+    VolumeUp,
+    VolumeDown,
+    BalanceLeft,
+    BalanceRight,
+    BassUp,
+    BassDown,
+    TrebleUp,
+    TrebleDown,
     PlAdd,
     PlRemove,
     PlSelect,
     PlMisc,
-    PlShade,
     PlListOptions,
-    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,225 +323,193 @@ struct ButtonSpec {
     action: ButtonAction,
 }
 
-const MAIN_BUTTONS: [ButtonSpec; 13] = [
+const MAIN_BUTTONS: [ButtonSpec; 16] = [
+    // Верхняя панель: кассетный режим, плейлист, случайный порядок и закрытие.
     ButtonSpec {
-        rect: [128.0, 1025.0, 268.0, 151.0],
-        normal: "main_btn_prev",
-        hover: "main_btn_prev_hover",
-        pressed: "main_btn_prev_pressed",
-        action: ButtonAction::Previous,
+        rect: [103.0, 1034.0, 50.0, 50.0],
+        normal: "kassette_button",
+        hover: "kassette_button",
+        pressed: "kassette_button_pressed",
+        action: ButtonAction::ToggleKassette,
     },
     ButtonSpec {
-        rect: [459.0, 1025.0, 298.0, 151.0],
-        normal: "main_btn_play",
-        hover: "main_btn_play_hover",
-        pressed: "main_btn_play_pressed",
-        action: ButtonAction::Play,
-    },
-    ButtonSpec {
-        rect: [815.0, 1025.0, 243.0, 153.0],
-        normal: "main_btn_pause",
-        hover: "main_btn_pause_hover",
-        pressed: "main_btn_pause_pressed",
-        action: ButtonAction::Pause,
-    },
-    ButtonSpec {
-        rect: [1115.0, 1026.0, 251.0, 152.0],
-        normal: "main_btn_stop",
-        hover: "main_btn_stop_hover",
-        pressed: "main_btn_stop_pressed",
-        action: ButtonAction::Stop,
-    },
-    ButtonSpec {
-        rect: [1427.0, 1022.0, 264.0, 156.0],
-        normal: "main_btn_next",
-        hover: "main_btn_next_hover",
-        pressed: "main_btn_next_pressed",
-        action: ButtonAction::Next,
-    },
-    ButtonSpec {
-        rect: [1784.0, 1024.0, 212.0, 154.0],
-        normal: "main_btn_eject",
-        hover: "main_btn_eject_hover",
-        pressed: "main_btn_eject_hover_pressed",
-        action: ButtonAction::Eject,
-    },
-    ButtonSpec {
-        rect: [1097.0, 615.0, 332.0, 86.0],
-        normal: "main_btn_shuffle",
-        hover: "main_btn_shuffle_hover",
-        pressed: "main_btn_shuffle_pressed",
-        action: ButtonAction::Shuffle,
-    },
-    ButtonSpec {
-        rect: [1559.0, 617.0, 337.0, 86.0],
-        normal: "main_btn_repeat",
-        hover: "main_btn_repeat_hover",
-        pressed: "main_btn_repeat_pressed",
-        action: ButtonAction::Repeat,
-    },
-    ButtonSpec {
-        rect: [2873.0, 730.0, 93.0, 72.0],
-        normal: "main_btn_eq",
-        hover: "main_btn_eq",
-        pressed: "main_btn_eq_pressed",
-        action: ButtonAction::ToggleEqualizer,
-    },
-    ButtonSpec {
-        rect: [2768.0, 993.0, 125.0, 204.0],
-        normal: "main_btn_playlist",
-        hover: "main_btn_playlist",
-        pressed: "main_btn_playlist_pressed",
+        rect: [103.0, 909.0, 50.0, 50.0],
+        normal: "playlist_button",
+        hover: "playlist_button",
+        pressed: "playlist_button_pressed",
         action: ButtonAction::TogglePlaylist,
     },
     ButtonSpec {
-        rect: [2697.0, 44.0, 74.0, 76.0],
-        normal: "main_btn_minimize",
-        hover: "main_btn_minimize",
-        pressed: "main_btn_minimize_pressed",
-        action: ButtonAction::Minimize,
+        rect: [229.0, 1034.0, 50.0, 50.0],
+        normal: "random_button",
+        hover: "random_button",
+        pressed: "random_button_pressed",
+        action: ButtonAction::ToggleShuffle,
     },
     ButtonSpec {
-        rect: [2808.0, 44.0, 76.0, 73.0],
+        rect: [2916.0, 38.0, 41.0, 40.0],
         normal: "main_btn_close",
         hover: "main_btn_close",
         pressed: "main_btn_close_pressed",
         action: ButtonAction::Close,
     },
+    // Транспорт: четыре круглые кнопки 131×131 по нижнему краю.
     ButtonSpec {
-        rect: [218.0, 16.0, 185.0, 119.0],
-        normal: "setting",
-        hover: "setting",
-        pressed: "setting_pressed",
-        action: ButtonAction::Settings,
+        rect: [2038.0, 910.0, 131.0, 131.0],
+        normal: "main_btn_prev",
+        hover: "main_btn_prev",
+        pressed: "main_btn_prev_pressed",
+        action: ButtonAction::Previous,
+    },
+    ButtonSpec {
+        rect: [2272.0, 910.0, 131.0, 131.0],
+        normal: "main_btn_play_pause",
+        hover: "main_btn_play_pause",
+        pressed: "main_btn_play_pause_pressed",
+        action: ButtonAction::TogglePlayPause,
+    },
+    ButtonSpec {
+        rect: [2506.0, 910.0, 131.0, 131.0],
+        normal: "main_btn_next",
+        hover: "main_btn_next",
+        pressed: "main_btn_next_pressed",
+        action: ButtonAction::Next,
+    },
+    ButtonSpec {
+        rect: [2740.0, 910.0, 131.0, 131.0],
+        normal: "main_btn_stop_eject",
+        hover: "main_btn_stop_eject",
+        pressed: "main_btn_stop_eject_pressed",
+        action: ButtonAction::StopEject,
+    },
+    // Баланс.
+    ButtonSpec {
+        rect: [462.0, 929.0, 90.0, 90.0],
+        normal: "main_btn_balance_left",
+        hover: "main_btn_balance_left",
+        pressed: "main_btn_balance_left_pressed",
+        action: ButtonAction::BalanceLeft,
+    },
+    ButtonSpec {
+        rect: [652.0, 930.0, 90.0, 90.0],
+        normal: "main_btn_balance_right",
+        hover: "main_btn_balance_right",
+        pressed: "main_btn_balance_right_pressed",
+        action: ButtonAction::BalanceRight,
+    },
+    // Громкость.
+    ButtonSpec {
+        rect: [918.0, 933.0, 89.0, 90.0],
+        normal: "main_btn_volume_down",
+        hover: "main_btn_volume_down",
+        pressed: "main_btn_volume_down_pressed",
+        action: ButtonAction::VolumeDown,
+    },
+    ButtonSpec {
+        rect: [1108.0, 933.0, 90.0, 91.0],
+        normal: "main_btn_volume_up",
+        hover: "main_btn_volume_up",
+        pressed: "main_btn_volume_up_pressed",
+        action: ButtonAction::VolumeUp,
+    },
+    // Тембр: бас.
+    ButtonSpec {
+        rect: [1459.0, 847.0, 79.0, 80.0],
+        normal: "main_btn_bass_up",
+        hover: "main_btn_bass_up",
+        pressed: "main_btn_bass_up_pressed",
+        action: ButtonAction::BassUp,
+    },
+    ButtonSpec {
+        rect: [1459.0, 1023.0, 78.0, 79.0],
+        normal: "main_btn_bass_down",
+        hover: "main_btn_bass_down",
+        pressed: "main_btn_bass_down_pressed",
+        action: ButtonAction::BassDown,
+    },
+    // Тембр: высокие.
+    ButtonSpec {
+        rect: [1713.0, 847.0, 79.0, 80.0],
+        normal: "main_btn_treble_up",
+        hover: "main_btn_treble_up",
+        pressed: "main_btn_treble_up_pressed",
+        action: ButtonAction::TrebleUp,
+    },
+    ButtonSpec {
+        rect: [1713.0, 1023.0, 79.0, 80.0],
+        normal: "main_btn_treble_down",
+        hover: "main_btn_treble_down",
+        pressed: "main_btn_treble_down_pressed",
+        action: ButtonAction::TrebleDown,
     },
 ];
 
-const EQ_BUTTONS: [ButtonSpec; 5] = [
+const PLAYLIST_BUTTONS: [ButtonSpec; 10] = [
     ButtonSpec {
-        rect: [134.0, 203.0, 192.0, 82.0],
-        normal: "eq_btn_on_off",
-        hover: "eq_btn_on",
-        pressed: "eq_btn_on_pressed",
-        action: ButtonAction::EqOn,
-    },
-    ButtonSpec {
-        rect: [432.0, 204.0, 208.0, 80.0],
-        normal: "eq_btn_auto_off",
-        hover: "eq_btn_auto",
-        pressed: "eq_btn_auto_pressed",
-        action: ButtonAction::EqAuto,
-    },
-    ButtonSpec {
-        rect: [2518.0, 201.0, 316.0, 84.0],
-        normal: "eq_btn_presets_off",
-        hover: "eq_btn_presets",
-        pressed: "eq_btn_presets_pressed",
-        action: ButtonAction::EqPresets,
-    },
-    ButtonSpec {
-        rect: [2675.0, 41.0, 75.0, 74.0],
-        normal: "eq_btn_minimize",
-        hover: "eq_btn_minimize",
-        pressed: "eq_btn_minimize_pressed",
-        action: ButtonAction::Minimize,
-    },
-    ButtonSpec {
-        rect: [2783.0, 40.0, 79.0, 75.0],
-        normal: "eq_btn_close",
-        hover: "eq_btn_close",
-        pressed: "eq_btn_close_pressed",
-        action: ButtonAction::Close,
-    },
-];
-
-const PLAYLIST_BUTTONS: [ButtonSpec; 13] = [
-    ButtonSpec {
-        rect: [153.0, 2644.0, 207.0, 143.0],
+        rect: [191.0, 2613.0, 131.0, 131.0],
         normal: "pl_btn_add",
         hover: "pl_btn_add",
         pressed: "pl_btn_add_pressed",
         action: ButtonAction::PlAdd,
     },
     ButtonSpec {
-        rect: [457.0, 2644.0, 211.0, 142.0],
+        rect: [500.0, 2613.0, 131.0, 131.0],
         normal: "pl_btn_rem",
         hover: "pl_btn_rem",
         pressed: "pl_btn_rem_pressed",
         action: ButtonAction::PlRemove,
     },
     ButtonSpec {
-        rect: [767.0, 2644.0, 208.0, 143.0],
+        rect: [807.0, 2616.0, 131.0, 131.0],
         normal: "pl_btn_sel",
         hover: "pl_btn_sel",
         pressed: "pl_btn_sel_pressed",
         action: ButtonAction::PlSelect,
     },
     ButtonSpec {
-        rect: [1074.0, 2644.0, 212.0, 144.0],
+        rect: [1116.0, 2614.0, 131.0, 131.0],
         normal: "pl_btn_misc",
         hover: "pl_btn_misc",
         pressed: "pl_btn_misc_pressed",
         action: ButtonAction::PlMisc,
     },
     ButtonSpec {
-        rect: [2091.0, 60.0, 118.0, 100.0],
-        normal: "pl_btn_shade",
-        hover: "pl_btn_shade",
-        pressed: "pl_btn_shade_pressed",
-        action: ButtonAction::PlShade,
-    },
-    ButtonSpec {
-        rect: [1910.0, 61.0, 121.0, 98.0],
-        normal: "pl_btn_minimize",
-        hover: "pl_btn_minimize",
-        pressed: "pl_btn_minimize_pressed",
-        action: ButtonAction::Minimize,
-    },
-    ButtonSpec {
-        rect: [2276.0, 59.0, 103.0, 102.0],
+        rect: [2512.0, 37.0, 41.0, 40.0],
         normal: "pl_btn_close",
         hover: "pl_btn_close",
         pressed: "pl_btn_close_pressed",
         action: ButtonAction::Close,
     },
     ButtonSpec {
-        rect: [1457.0, 2766.0, 115.0, 104.0],
+        rect: [1435.0, 2751.0, 90.0, 90.0],
         normal: "pl_btn_mini_prev",
         hover: "pl_btn_mini_prev",
         pressed: "pl_btn_mini_prev_pressed",
         action: ButtonAction::Previous,
     },
     ButtonSpec {
-        rect: [1598.0, 2766.0, 115.0, 103.0],
-        normal: "pl_btn_mini_play",
-        hover: "pl_btn_mini_play",
-        pressed: "pl_btn_mini_play_pressed",
-        action: ButtonAction::Play,
+        rect: [1644.0, 2751.0, 90.0, 90.0],
+        normal: "pl_btn_mini_play_pause",
+        hover: "pl_btn_mini_play_pause",
+        pressed: "pl_btn_mini_play_pause_pressed",
+        action: ButtonAction::TogglePlayPause,
     },
     ButtonSpec {
-        rect: [1741.0, 2766.0, 113.0, 104.0],
-        normal: "pl_btn_mini_pause",
-        hover: "pl_btn_mini_pause",
-        pressed: "pl_btn_mini_pause_pressed",
-        action: ButtonAction::Pause,
-    },
-    ButtonSpec {
-        rect: [1882.0, 2766.0, 115.0, 105.0],
-        normal: "pl_btn_mini_stop",
-        hover: "pl_btn_mini_stop",
-        pressed: "pl_btn_mini_stop_pressed",
-        action: ButtonAction::Stop,
-    },
-    ButtonSpec {
-        rect: [2023.0, 2766.0, 113.0, 105.0],
+        rect: [1852.0, 2751.0, 90.0, 90.0],
         normal: "pl_btn_mini_next",
         hover: "pl_btn_mini_next",
         pressed: "pl_btn_mini_next_pressed",
         action: ButtonAction::Next,
     },
     ButtonSpec {
-        rect: [2256.0, 2626.0, 223.0, 224.0],
+        rect: [2060.0, 2751.0, 90.0, 90.0],
+        normal: "pl_btn_mini_stop",
+        hover: "pl_btn_mini_stop",
+        pressed: "pl_btn_mini_stop_pressed",
+        action: ButtonAction::Stop,
+    },
+    ButtonSpec {
+        rect: [2294.0, 2614.0, 131.0, 131.0],
         normal: "pl_btn_listopts",
         hover: "pl_btn_listopts",
         pressed: "pl_btn_listopts_pressed",
@@ -542,42 +518,21 @@ const PLAYLIST_BUTTONS: [ButtonSpec; 13] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SliderKind {
-    Seek,
-    Volume,
-    Balance,
-}
-
-impl SliderKind {
-    fn spec(self) -> &'static SliderSpec {
-        match self {
-            Self::Seek => &SEEK_SLIDER,
-            Self::Volume => &VOLUME_SLIDER,
-            Self::Balance => &BALANCE_SLIDER,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum DragTarget {
-    Slider(SliderKind),
-    EqPreamp,
-    EqBand(usize),
     PlaylistScroll,
     PlaylistRow { from: usize },
 }
-const TICKER_COL_X: [f32; 100] = [
-    989.0, 997.0, 1005.0, 1014.0, 1022.0, 1041.0, 1049.0, 1057.0, 1066.0, 1074.0, 1092.0, 1101.0,
-    1109.0, 1118.0, 1126.0, 1145.0, 1153.0, 1161.0, 1170.0, 1178.0, 1196.0, 1204.0, 1213.0, 1221.0,
-    1230.0, 1248.0, 1256.0, 1264.0, 1273.0, 1281.0, 1300.0, 1308.0, 1317.0, 1325.0, 1333.0, 1352.0,
-    1360.0, 1369.0, 1377.0, 1385.0, 1403.0, 1412.0, 1420.0, 1428.0, 1437.0, 1455.0, 1464.0, 1472.0,
-    1480.0, 1489.0, 1508.0, 1516.0, 1524.0, 1532.0, 1541.0, 1559.0, 1568.0, 1576.0, 1584.0, 1593.0,
-    1611.0, 1619.0, 1627.0, 1636.0, 1644.0, 1663.0, 1671.0, 1679.0, 1688.0, 1696.0, 1715.0, 1723.0,
-    1731.0, 1739.0, 1748.0, 1767.0, 1775.0, 1783.0, 1791.0, 1800.0, 1817.0, 1825.0, 1834.0, 1842.0,
-    1850.0, 1869.0, 1877.0, 1885.0, 1894.0, 1902.0, 1921.0, 1929.0, 1937.0, 1946.0, 1954.0, 1973.0,
-    1981.0, 1989.0, 1998.0, 2006.0,
-];
-const TICKER_ROW_Y: [f32; 7] = [235.0, 246.0, 256.0, 267.0, 278.0, 288.0, 299.0];
+/// Координата X колонки точечной бегущей строки.
+fn ticker_col_x(column: usize) -> f32 {
+    let cell = column / TICKER_CELL_COLS;
+    let col = column % TICKER_CELL_COLS;
+    TICKER_ORIGIN_X + cell as f32 * TICKER_CHAR_PITCH + col as f32 * TICKER_COL_PITCH
+}
+
+/// Координата Y строки точечной бегущей строки.
+fn ticker_row_y(row: usize) -> f32 {
+    TICKER_ORIGIN_Y + row as f32 * TICKER_ROW_PITCH
+}
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -640,8 +595,8 @@ impl Ticker {
                     if vertices.len() + 6 > MAX_TICKER_VERTICES {
                         break 'cells;
                     }
-                    let x = TICKER_COL_X[cell * TICKER_CELL_COLS + col];
-                    let y = TICKER_ROW_Y[row];
+                    let x = ticker_col_x(cell * TICKER_CELL_COLS + col);
+                    let y = ticker_row_y(row);
                     push_quad(&mut vertices, x, y, design);
                 }
             }
@@ -652,6 +607,9 @@ impl Ticker {
 struct SpriteTexture {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    /// Реальный размер текстуры в пикселях — нужно для сохранения пропорций
+    /// спрайта при рендере (чтобы круглые кнопки не превращались в овалы).
+    size: [u32; 2],
 }
 
 struct SpriteDraw {
@@ -686,10 +644,11 @@ struct DisplayState {
     seek: f32,
     volume: f32,
     balance: f32,
-    preamp: f32,
-    bands: [f32; EQ_BAND_COUNT],
+    bass_db: f32,
+    treble_db: f32,
     scroll: f32,
-    vu: f32,
+    vu_left: f32,
+    vu_right: f32,
 }
 
 impl DisplayState {
@@ -705,10 +664,11 @@ impl DisplayState {
             seek: 0.0,
             volume: 0.7,
             balance: 0.5,
-            preamp: 0.5,
-            bands: [0.5; EQ_BAND_COUNT],
+            bass_db: 0.0,
+            treble_db: 0.0,
             scroll: 0.0,
-            vu: 0.0,
+            vu_left: 0.0,
+            vu_right: 0.0,
         }
     }
 
@@ -724,13 +684,48 @@ impl DisplayState {
             (seconds % 10) as u8,
         ]
     }
+
+    /// Уровень громкости для индикатора «VOL LVL»: 0..10.
+    ///
+    /// Один шаг регулятора (0.1) — ровно одна цифра индикатора, поэтому
+    /// минимум показывает «0», а максимум — «10».
+    fn volume_level(&self) -> u8 {
+        let level = (self.volume.clamp(0.0, 1.0) * 10.0).round() as i32;
+        level.clamp(0, 10) as u8
+    }
+}
+
+/// Индекс риски шкалы баланса для значения 0..1.
+///
+/// Шкала состоит из девяти рисок: 0 — крайняя левая, 4 — центр, 8 — правая.
+/// Баланс всегда притягивается к ближайшей риске, поэтому спрайт бегунка
+/// никогда не встаёт между прямоугольниками фона.
+fn balance_level_index(balance: f32) -> usize {
+    let balance = balance.clamp(0.0, 1.0);
+    let index = (balance * 8.0).round() as usize;
+    index.min(BALANCE_LEVEL_X.len() - 1)
+}
+
+/// Новая громкость после шага `delta`, притянутая к сетке из 10 ступеней.
+///
+/// Округление перед прибавлением шага убирает накопление погрешности float:
+/// одиночное нажатие всегда даёт ровно один разряд индикатора «VOL LVL».
+fn stepped_volume(volume: f32, delta: f32) -> f32 {
+    let level = ((volume * 10.0).round() + delta * 10.0).clamp(0.0, 10.0);
+    level / 10.0
+}
+
+/// Новый баланс после шага `delta`, притянутый к сетке из 9 рисок.
+fn stepped_balance(balance: f32, delta: f32) -> f32 {
+    let step = ((balance * 8.0).round() + delta * 8.0).clamp(0.0, 8.0);
+    step / 8.0
 }
 
 fn button_specs(kind: WindowKind) -> &'static [ButtonSpec] {
     match kind {
         WindowKind::Main => &MAIN_BUTTONS,
-        WindowKind::Equalizer => &EQ_BUTTONS,
         WindowKind::Playlist => &PLAYLIST_BUTTONS,
+        WindowKind::Kassette => &[],
     }
 }
 
@@ -739,16 +734,6 @@ fn point_in_rect(rect: [f32; 4], point: [f32; 2]) -> bool {
         && point[0] <= rect[0] + rect[2]
         && point[1] >= rect[1]
         && point[1] <= rect[1] + rect[3]
-}
-
-fn eq_hit_rect(spec: &VerticalKnobSpec) -> [f32; 4] {
-    let x = spec.track[0] + ((spec.track[2] - spec.knob_size[0]) * 0.5).floor();
-    [x, spec.track[1], spec.knob_size[0], spec.track[3]]
-}
-
-fn vertical_value(spec: &VerticalKnobSpec, y: f32) -> f32 {
-    let span = (spec.track[3] - spec.knob_size[1]).max(1.0);
-    (1.0 - (y - spec.track[1] - spec.knob_size[1] * 0.5) / span).clamp(0.0, 1.0)
 }
 
 fn three_digits(value: u16) -> [u8; 3] {
@@ -770,6 +755,14 @@ enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+/// Ширина строки в пикселях при заданном размере шрифта.
+fn measure_text(font: &Font, text: &str, font_px: f32) -> f32 {
+    let font_px = font_px.max(1.0);
+    text.chars()
+        .map(|character| font.metrics(character, font_px).advance_width)
+        .sum()
 }
 
 fn format_duration(secs: f64) -> String {
@@ -973,7 +966,7 @@ fn spectrum_bands(
         let normalized =
             ((db - SPECTRUM_DB_MIN) / (SPECTRUM_DB_MAX - SPECTRUM_DB_MIN)).clamp(0.0, 1.0);
         let target = normalized * SPECTRUM_ROWS as f32;
-        // Мгновенная атака, плавный спад (multiplicative decay factor как в Референс).
+        // Мгновенная атака, плавный спад (multiplicative decay factor как в референсном плеере).
         *band = if target >= previous[column] {
             target
         } else {
@@ -1219,6 +1212,44 @@ fn push_sprite_rotated(
     });
 }
 
+fn push_vu(
+    draws: &mut Vec<SpriteDraw>,
+    vertices: &mut Vec<[f32; 4]>,
+    sprites: &HashMap<String, SpriteTexture>,
+    design: [f32; 2],
+    spec: &VuSpec,
+    value: f32,
+) {
+    push_sprite(
+        draws,
+        vertices,
+        sprites,
+        design,
+        spec.dial_name.to_owned(),
+        spec.dial,
+    );
+    push_sprite_rotated(
+        draws,
+        vertices,
+        sprites,
+        design,
+        spec.needle_name.to_owned(),
+        spec.needle,
+        spec.pivot,
+        // value ∈ [0..1], прибавляем VU_REST, чтобы при отсутствии
+        // сигнала стрелка держалась чуть ниже «20».
+        (value + VU_REST).clamp(0.0, 1.0) * VU_SWEEP_RADIANS,
+    );
+    push_sprite(
+        draws,
+        vertices,
+        sprites,
+        design,
+        spec.mechanism_name.to_owned(),
+        spec.mechanism,
+    );
+}
+
 fn push_sprite_uv(
     draws: &mut Vec<SpriteDraw>,
     vertices: &mut Vec<[f32; 4]>,
@@ -1259,126 +1290,386 @@ fn push_sprite(
     );
 }
 
-fn push_slider(
+/// Рисует спрайт вертикальными срезами: `cap` design-единиц сверху и снизу
+/// берутся из текстуры 1:1, середина растягивается.
+///
+/// Нужно для «капсульных» элементов (бегунок скролла): при простом растяжении
+/// скругления превращались бы в эллипсы и ползунок «плыл» при длинном списке.
+/// Если элемент ниже двух кромок, спрайт рисуется целиком.
+fn push_sprite_vslice(
     draws: &mut Vec<SpriteDraw>,
     vertices: &mut Vec<[f32; 4]>,
     sprites: &HashMap<String, SpriteTexture>,
     design: [f32; 2],
-    spec: &SliderSpec,
-    value: f32,
+    name: String,
+    rect: [f32; 4],
+    cap: f32,
 ) {
-    let value = value.clamp(0.0, 1.0);
-    let track = spec.track;
-    let thumb_size = spec.thumb_size;
-    let span = (track[2] - thumb_size[0]).max(1.0);
-    let thumb_x = track[0] + (value * span).round();
-    let thumb_rect = [thumb_x, spec.thumb_y, thumb_size[0], thumb_size[1]];
-
-    if spec.fill {
-        let thumb_center = thumb_x + thumb_size[0] * 0.5;
-        if spec.fill_from_center {
-            let center = track[0] + track[2] * 0.5;
-            let left = thumb_center
-                .min(center)
-                .clamp(track[0], track[0] + track[2]);
-            let right = thumb_center
-                .max(center)
-                .clamp(track[0], track[0] + track[2]);
-            if right - left >= 1.0 {
-                push_sprite_uv(
-                    draws,
-                    vertices,
-                    sprites,
-                    design,
-                    spec.track_name.to_owned(),
-                    [left, track[1], right - left, track[3]],
-                    [
-                        (left - track[0]) / track[2],
-                        0.0,
-                        (right - track[0]) / track[2],
-                        1.0,
-                    ],
-                );
-            }
-        } else {
-            let limit = (thumb_center - track[0]).clamp(0.0, track[2]);
-            let fraction = limit / track[2];
-            if fraction > 0.0 {
-                let fill = [track[0], track[1], track[2] * fraction, track[3]];
-                push_sprite_uv(
-                    draws,
-                    vertices,
-                    sprites,
-                    design,
-                    spec.track_name.to_owned(),
-                    fill,
-                    [0.0, 0.0, fraction, 1.0],
-                );
-            }
-        }
-    } else {
-        push_sprite(
-            draws,
-            vertices,
-            sprites,
-            design,
-            spec.track_name.to_owned(),
-            track,
-        );
+    let Some(texture) = sprites.get(&name) else {
+        return;
+    };
+    let tex_height = texture.size[1].max(1) as f32;
+    let cap = cap.max(0.0).min(tex_height * 0.5);
+    if cap <= 0.0 || rect[3] <= cap * 2.0 {
+        push_sprite(draws, vertices, sprites, design, name, rect);
+        return;
     }
-
-    push_sprite(
+    let v = cap / tex_height;
+    push_sprite_uv(
         draws,
         vertices,
         sprites,
         design,
-        spec.thumb_name.to_owned(),
-        thumb_rect,
+        name.clone(),
+        [rect[0], rect[1], rect[2], cap],
+        [0.0, 0.0, 1.0, v],
+    );
+    push_sprite_uv(
+        draws,
+        vertices,
+        sprites,
+        design,
+        name.clone(),
+        [rect[0], rect[1] + cap, rect[2], rect[3] - cap * 2.0],
+        [0.0, v, 1.0, 1.0 - v],
+    );
+    push_sprite_uv(
+        draws,
+        vertices,
+        sprites,
+        design,
+        name,
+        [rect[0], rect[1] + rect[3] - cap, rect[2], cap],
+        [0.0, 1.0 - v, 1.0, 1.0],
     );
 }
 
-fn push_vertical_knob(
-    draws: &mut Vec<SpriteDraw>,
-    vertices: &mut Vec<[f32; 4]>,
-    sprites: &HashMap<String, SpriteTexture>,
-    design: [f32; 2],
-    spec: &VerticalKnobSpec,
-    value: f32,
-) {
-    let value = value.clamp(0.0, 1.0);
-    let track = spec.track;
-    let knob_size = spec.knob_size;
-    let span = (track[3] - knob_size[1]).max(1.0);
-    let knob_y = track[1] + ((1.0 - value) * span).round();
-    let knob_x = track[0] + ((track[2] - knob_size[0]) * 0.5).floor();
-    let center = track[1] + track[3] * 0.5;
-    let knob_center = knob_y + knob_size[1] * 0.5;
-    let fill_top = knob_center.min(center).clamp(track[1], track[1] + track[3]);
-    let fill_bottom = knob_center.max(center).clamp(track[1], track[1] + track[3]);
-    if fill_bottom - fill_top >= 1.0 {
-        push_sprite_uv(
-            draws,
-            vertices,
-            sprites,
-            design,
-            spec.track_name.to_owned(),
-            [track[0], fill_top, track[2], fill_bottom - fill_top],
-            [
-                0.0,
-                (fill_top - track[1]) / track[3],
-                1.0,
-                (fill_bottom - track[1]) / track[3],
-            ],
-        );
+// ── Кассеты (минималистичный режим) ────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct KassetteTitle {
+    texture: String,
+    path: PathBuf,
+    draw_rect: [f32; 4],
+    text_rect: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+struct KassetteSpec {
+    name: String,
+    canvas: [f32; 2],
+    shell: String,
+    shell_path: PathBuf,
+    wheel_1: String,
+    wheel_1_path: PathBuf,
+    wheel_1_rect: [f32; 4],
+    wheel_2: String,
+    wheel_2_path: PathBuf,
+    wheel_2_rect: [f32; 4],
+    title: Option<KassetteTitle>,
+}
+
+struct KassetteState {
+    specs: Vec<KassetteSpec>,
+    current: usize,
+    angle_1: f32,
+    angle_2: f32,
+    title: String,
+    rng: u64,
+}
+
+impl KassetteState {
+    fn new(specs: Vec<KassetteSpec>) -> Option<Self> {
+        if specs.is_empty() {
+            return None;
+        }
+        let mut rng = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
+        let current = (next_random(&mut rng) as usize) % specs.len();
+        Some(Self {
+            specs,
+            current,
+            angle_1: 0.0,
+            angle_2: 0.0,
+            title: String::new(),
+            rng,
+        })
     }
-    push_sprite(
-        draws,
-        vertices,
-        sprites,
-        design,
-        spec.knob_name.to_owned(),
-        [knob_x, knob_y, knob_size[0], knob_size[1]],
-    );
+
+    fn current_spec(&self) -> Option<&KassetteSpec> {
+        self.specs.get(self.current)
+    }
+
+    /// Выбирает другую кассету (визуализация меняется при смене трека).
+    fn randomize(&mut self) -> bool {
+        if self.specs.len() < 2 {
+            return false;
+        }
+        let mut index = self.current;
+        for _ in 0..8 {
+            index = (next_random(&mut self.rng) as usize) % self.specs.len();
+            if index != self.current {
+                break;
+            }
+        }
+        if index == self.current {
+            index = (self.current + 1) % self.specs.len();
+        }
+        self.current = index;
+        self.angle_1 = 0.0;
+        self.angle_2 = 0.0;
+        true
+    }
+}
+
+fn next_random(seed: &mut u64) -> u64 {
+    let mut value = *seed;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *seed = value;
+    value
+}
+
+#[derive(Default)]
+struct KassetteLayout {
+    canvas: Option<[f32; 2]>,
+    wheel_1: Option<[f32; 4]>,
+    wheel_2: Option<[f32; 4]>,
+    title_sprite: Option<String>,
+    title_rect: Option<[f32; 4]>,
+    title_draw: Option<[f32; 4]>,
+}
+
+fn parse_numbers<const N: usize>(value: &str) -> Option<[f32; N]> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    if parts.len() != N {
+        return None;
+    }
+    let mut values = [0.0f32; N];
+    for (slot, part) in values.iter_mut().zip(parts) {
+        *slot = part.parse::<f32>().ok()?;
+    }
+    Some(values)
+}
+
+fn parse_canvas(value: &str) -> Option<[f32; 2]> {
+    let (width, height) = value.split_once('x').or_else(|| value.split_once('X'))?;
+    Some([width.trim().parse().ok()?, height.trim().parse().ok()?])
+}
+
+/// Читает layout.txt рядом со спрайтами кассеты (см. README в папке).
+fn read_kassette_layout(path: &Path) -> KassetteLayout {
+    let mut layout = KassetteLayout::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return layout;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.split('#').next().unwrap_or(value).trim();
+        match key {
+            "canvas" => layout.canvas = parse_canvas(value),
+            "wheel_1" => layout.wheel_1 = parse_numbers::<4>(value),
+            "wheel_2" => layout.wheel_2 = parse_numbers::<4>(value),
+            "title_sprite" if !value.is_empty() => {
+                layout.title_sprite = Some(value.to_owned());
+            }
+            "title_rect" => layout.title_rect = parse_numbers::<4>(value),
+            "title_draw" => layout.title_draw = parse_numbers::<4>(value),
+            _ => {}
+        }
+    }
+    layout
+}
+
+fn png_paths(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn kassette_shell_path(folder: &Path, name: &str) -> Option<PathBuf> {
+    let direct = folder.join(format!("{name}.png"));
+    if direct.exists() {
+        return Some(direct);
+    }
+    png_paths(folder).into_iter().find(|path| {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        !stem.starts_with("wheel_") && !stem.starts_with("title_")
+    })
+}
+
+fn kassette_title_path(folder: &Path, layout: &KassetteLayout) -> Option<PathBuf> {
+    if let Some(name) = &layout.title_sprite {
+        let path = folder.join(name);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    png_paths(folder).into_iter().find(|path| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.starts_with("title_"))
+    })
+}
+
+/// Границы непрозрачных пикселей — область этикетки на полном спрайте.
+fn alpha_bounding_box(image: &image::RgbaImage) -> Option<[f32; 4]> {
+    let (width, height) = image.dimensions();
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] <= 8 {
+            continue;
+        }
+        found = true;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    found.then_some([
+        min_x as f32,
+        min_y as f32,
+        (max_x + 1 - min_x) as f32,
+        (max_y + 1 - min_y) as f32,
+    ])
+}
+
+/// Сканирует папку кассет: каждая подпапка — отдельный скин.
+///
+/// Достаточно положить `kassette_N.png`, `wheel_1.png`, `wheel_2.png` и
+/// (необязательно) `title_N.png`. Точные координаты берутся из `layout.txt`,
+/// который генерирует `tools/build_kassette_layouts.py`; без него работает
+/// пропорциональная раскладка.
+fn discover_kassettes(dir: &Path) -> Result<Vec<KassetteSpec>> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read kassette directory {}", dir.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    let mut specs = Vec::new();
+    for folder in folders {
+        let name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("kassette")
+            .to_owned();
+        let Some(shell_path) = kassette_shell_path(&folder, &name) else {
+            log::warn!("kassette {name}: shell png not found, skipped");
+            continue;
+        };
+        let Ok((canvas_width, canvas_height)) = image::image_dimensions(&shell_path) else {
+            log::warn!("kassette {name}: cannot read shell size, skipped");
+            continue;
+        };
+        let wheel_1_path = folder.join("wheel_1.png");
+        let wheel_2_path = folder.join("wheel_2.png");
+        if !wheel_1_path.exists() || !wheel_2_path.exists() {
+            log::warn!("kassette {name}: wheel_1/wheel_2 png missing, skipped");
+            continue;
+        }
+        let layout = read_kassette_layout(&folder.join("layout.txt"));
+        let canvas = layout
+            .canvas
+            .unwrap_or([canvas_width as f32, canvas_height as f32]);
+        let default_size = canvas[0] * KASSETTE_WHEEL_SIZE;
+        let default_y = canvas[1] * KASSETTE_WHEEL_CENTER_Y - default_size * 0.5;
+        let wheel_1_rect = layout.wheel_1.unwrap_or([
+            canvas[0] * KASSETTE_WHEEL_CENTER_X[0] - default_size * 0.5,
+            default_y,
+            default_size,
+            default_size,
+        ]);
+        let wheel_2_rect = layout.wheel_2.unwrap_or([
+            canvas[0] * KASSETTE_WHEEL_CENTER_X[1] - default_size * 0.5,
+            default_y,
+            default_size,
+            default_size,
+        ]);
+
+        let index = specs.len();
+        let texture = |suffix: &str| format!("kassette_{index}_{suffix}");
+        let title = kassette_title_path(&folder, &layout).and_then(|path| {
+            let image = match image::open(&path) {
+                Ok(image) => image.to_rgba8(),
+                Err(error) => {
+                    log::warn!("kassette {name}: title {}: {error}", path.display());
+                    return None;
+                }
+            };
+            let (title_width, title_height) = image.dimensions();
+            let full_canvas = (title_width as f32, title_height as f32) == (canvas[0], canvas[1]);
+            let (draw_rect, text_rect) = match (layout.title_draw, layout.title_rect) {
+                (Some(draw), Some(text)) => (draw, text),
+                _ if full_canvas => {
+                    let bbox =
+                        alpha_bounding_box(&image).unwrap_or([0.0, 0.0, canvas[0], canvas[1]]);
+                    ([0.0, 0.0, canvas[0], canvas[1]], bbox)
+                }
+                _ => {
+                    let x = ((canvas[0] - title_width as f32) * 0.5).max(0.0);
+                    let y = canvas[1] * 0.09;
+                    let rect = [x, y, title_width as f32, title_height as f32];
+                    (rect, rect)
+                }
+            };
+            Some(KassetteTitle {
+                texture: texture("title"),
+                path,
+                draw_rect,
+                text_rect,
+            })
+        });
+
+        specs.push(KassetteSpec {
+            name: name.clone(),
+            canvas,
+            shell: texture("shell"),
+            shell_path,
+            wheel_1: texture("wheel_1"),
+            wheel_1_path,
+            wheel_1_rect,
+            wheel_2: texture("wheel_2"),
+            wheel_2_path,
+            wheel_2_rect,
+            title,
+        });
+        log::info!("kassette skin loaded: {name} ({}x{})", canvas[0], canvas[1]);
+    }
+    if specs.is_empty() {
+        log::warn!("no kassette skins found in {}", dir.display());
+    }
+    Ok(specs)
 }
 
 fn load_sprite_texture(
@@ -1448,6 +1739,7 @@ fn load_sprite_texture(
     Ok(SpriteTexture {
         _texture: texture,
         bind_group,
+        size: [width, height],
     })
 }
 
@@ -1471,26 +1763,40 @@ fn build_mip_chain(mut image: image::RgbaImage) -> Vec<image::RgbaImage> {
     mips
 }
 
-fn load_ui_font() -> Option<Font> {
+fn load_font(candidates: &[&str], label: &str) -> Option<Font> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
-    let candidates = [
-        "bahnschrift.ttf",
-        "segoeui.ttf",
-        "arial.ttf",
-        "tahoma.ttf",
-        "verdana.ttf",
-    ];
     for name in candidates {
         let path = Path::new(&windir).join("Fonts").join(name);
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
         {
-            log::info!("text font: {}", path.display());
+            log::info!("{label} font: {}", path.display());
             return Some(font);
         }
     }
-    log::warn!("no TTF font found, text overlay disabled");
+    log::warn!("no {label} TTF font found");
     None
+}
+
+fn load_ui_font() -> Option<Font> {
+    load_font(
+        &[
+            "bahnschrift.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
+            "tahoma.ttf",
+            "verdana.ttf",
+        ],
+        "text",
+    )
+}
+
+/// Курсивный шрифт для названия трека на этикетке кассеты.
+fn load_italic_font() -> Option<Font> {
+    load_font(
+        &["segoeuii.ttf", "ariali.ttf", "calibrii.ttf", "timesi.ttf"],
+        "italic",
+    )
 }
 
 fn create_text_layer(
@@ -1551,13 +1857,13 @@ pub struct Renderer {
     kind: WindowKind,
     buttons: &'static [ButtonSpec],
     pressed_button: Option<usize>,
+    /// Кнопка под курсором: её «лампочка» (`backlighting_on`) подсвечивается.
+    hovered_button: Option<usize>,
     drag: Option<DragTarget>,
+    /// Смещение курсора внутри бегунка скролла в момент захвата
+    /// (design-единицы): бегунок не «прыгает» под курсор, а тянется за ним.
+    scroll_grab: f32,
     playback: PlaybackState,
-    shuffle: bool,
-    repeat: bool,
-    eq_on: bool,
-    eq_auto: bool,
-    eq_presets: bool,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1580,6 +1886,7 @@ pub struct Renderer {
 
     // Текстовый слой (TTF) поверх спрайтов.
     font: Option<Font>,
+    italic_font: Option<Font>,
     text_pipeline: wgpu::RenderPipeline,
     text_buffer: wgpu::Buffer,
     text_vertices: u32,
@@ -1599,43 +1906,38 @@ pub struct Renderer {
     /// Готовое перемещение строки: (откуда, куда). Забирает приложение.
     row_move: Option<(usize, usize)>,
     seek_dirty: bool,
-    /// Флаг: EQ/preamp значения изменились через UI, нужно синхронизировать с аудио.
-    pending_sync: bool,
-    /// Время последней синхронизации EQ с аудио (защита от фризов при частом тике).
-    last_eq_sync: Instant,
+    /// Включён ли случайный порядок воспроизведения (кнопка RANDOM).
+    shuffle: bool,
+    /// Открыт ли плейлист и включён ли кассетный режим: по этим флагам
+    /// подсвечиваются кнопки PLAYLIST и KASSETTE главного окна.
+    playlist_visible: bool,
+    kassette_mode: bool,
+    /// Скины кассет и текущее состояние минималистичного окна.
+    kassette: Option<KassetteState>,
 }
 
 impl Renderer {
     pub fn new(
+        gpu: &GpuContext,
         window: Arc<Window>,
         kind: WindowKind,
         background_path: &Path,
         sprite_dir: &Path,
         size: PhysicalSize<u32>,
     ) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance
+        log::info!("Renderer::new({}) starting...", kind.title());
+        let surface = gpu
+            .instance
             .create_surface(window)
             .context("create wgpu surface")?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .context("request wgpu adapter")?;
+        log::info!("Renderer::new({}) surface created", kind.title());
+        log::info!("Renderer::new({}) adapter obtained", kind.title());
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("WINPLAYER device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .context("request wgpu device")?;
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
 
-        let capabilities = surface.get_capabilities(&adapter);
+        log::info!("Renderer::new({}) capabilities obtained", kind.title());
+        let capabilities = surface.get_capabilities(&gpu.adapter);
         let format = capabilities
             .formats
             .iter()
@@ -1650,6 +1952,21 @@ impl Renderer {
         } else {
             capabilities.present_modes[0]
         };
+        // Шейдер фона уже переводит цвет в premultiplied alpha
+        // (color.rgb *= color.a), поэтому поверхность должна использовать
+        // Premultiplied, иначе прозрачные пиксели compositing'атся неверно.
+        let alpha_mode = capabilities
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|mode| *mode == wgpu::CompositeAlphaMode::PreMultiplied)
+            .unwrap_or(capabilities.alpha_modes[0]);
+        log::info!(
+            "window {} surface alpha_mode: {:?} (available: {:?})",
+            kind.title(),
+            alpha_mode,
+            capabilities.alpha_modes
+        );
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -1657,15 +1974,25 @@ impl Renderer {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode,
-            alpha_mode: capabilities.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        log::info!(
+            "Renderer::new({}) surface configured, loading background",
+            kind.title()
+        );
 
-        let image = image::open(background_path)
-            .with_context(|| format!("open background {}", background_path.display()))?
-            .to_rgba8();
+        // У кассеты нет общего фона: оболочка рисуется спрайтом поверх
+        // катушек, поэтому фон делаем прозрачным.
+        let image = if kind == WindowKind::Kassette {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]))
+        } else {
+            image::open(background_path)
+                .with_context(|| format!("open background {}", background_path.display()))?
+                .to_rgba8()
+        };
         let (width, height) = image.dimensions();
         let mips = build_mip_chain(image);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1786,6 +2113,10 @@ impl Renderer {
             cache: None,
         });
 
+        log::info!(
+            "Renderer::new({}) background shader & pipeline created",
+            kind.title()
+        );
         let ticker_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ticker shader"),
             source: wgpu::ShaderSource::Wgsl(TICKER_SHADER.into()),
@@ -1973,6 +2304,9 @@ impl Renderer {
         }
         queue.write_buffer(&text_buffer, 0, &text_data);
         let font = load_ui_font();
+        log::info!("Renderer::new({}) UI font loaded", kind.title());
+        let italic_font = load_italic_font();
+        log::info!("Renderer::new({}) italic font loaded", kind.title());
         let text_layer = create_text_layer(
             &device,
             &sprite_bind_group_layout,
@@ -1980,7 +2314,38 @@ impl Renderer {
             size.width,
             size.height,
         );
+        log::info!(
+            "Renderer::new({}) text layer created, loading sprites",
+            kind.title()
+        );
         let mut sprites = HashMap::new();
+        if kind == WindowKind::Playlist {
+            // Фон плейлиста рисуем через sprite-пайплайн тремя вертикальными
+            // срезами, чтобы растягивать только область со списком треков.
+            let background_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("playlist background sprite bind group"),
+                layout: &sprite_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let bg_size = [texture.width(), texture.height()];
+            sprites.insert(
+                "pl_background".to_owned(),
+                SpriteTexture {
+                    _texture: texture,
+                    bind_group: background_bind_group,
+                    size: bg_size,
+                },
+            );
+        }
         let sprite_names: &[&str] = match kind {
             WindowKind::Main => &[
                 "main_digit_0",
@@ -2014,30 +2379,35 @@ impl Renderer {
                 "kHz_digit_8",
                 "kHz_digit_9",
                 "main_spec_cell_lit",
-                "main_posbar_track",
-                "main_posbar_thumb",
-                "main_slider_volume_track",
-                "main_slider_volume_thumb",
-                "main_slider_balance_track",
-                "main_slider_balance_thumb",
-                "vu_dial",
-                "vu_needle",
-                "vu_mechanism",
+                "vu_dial_left_channel",
+                "vu_needle_left_channel",
+                "vu_mechanism_left_channel",
+                "vu_dial_right_channel",
+                "vu_needle_right_channel",
+                "vu_mechanism_right_channel",
                 "main_ind_play",
                 "main_ind_pause",
                 "main_mono",
                 "main_stereo",
+                "backlighting_on",
+                "balance_lvl",
+                "vol_digit_0",
+                "vol_digit_1",
+                "vol_digit_2",
+                "vol_digit_3",
+                "vol_digit_4",
+                "vol_digit_5",
+                "vol_digit_6",
+                "vol_digit_7",
+                "vol_digit_8",
+                "vol_digit_9",
             ],
-            WindowKind::Equalizer => &[
-                "eq_preamp_track",
-                "eq_preamp_knob",
-                "eq_slider_track",
-                "eq_slider_knob",
-            ],
-            WindowKind::Playlist => &["pl_scroll_thumb"],
+            WindowKind::Playlist => &["pl_scroll_thumb", "pl_scroll_handle", "backlighting_on"],
+            WindowKind::Kassette => &[],
         };
         for name in sprite_names {
             let path = sprite_dir.join(format!("{name}.png"));
+            log::info!("Renderer::new({}) loading sprite {}", kind.title(), name);
             let texture = load_sprite_texture(
                 &device,
                 &queue,
@@ -2046,7 +2416,12 @@ impl Renderer {
                 &path,
             )?;
             sprites.insert((*name).to_owned(), texture);
+            log::info!("Renderer::new({}) sprite {} loaded", kind.title(), name);
         }
+        log::info!(
+            "Renderer::new({}) sprite names loaded, loading button sprites",
+            kind.title()
+        );
         for button in button_specs(kind) {
             for name in [button.normal, button.hover, button.pressed] {
                 if sprites.contains_key(name) {
@@ -2056,6 +2431,11 @@ impl Renderer {
                 if !path.exists() {
                     continue;
                 }
+                log::info!(
+                    "Renderer::new({}) loading button sprite {}",
+                    kind.title(),
+                    name
+                );
                 let texture = load_sprite_texture(
                     &device,
                     &queue,
@@ -2063,25 +2443,70 @@ impl Renderer {
                     &sprite_sampler,
                     &path,
                 )?;
+                log::info!(
+                    "Renderer::new({}) button sprite {} loaded",
+                    kind.title(),
+                    name
+                );
                 sprites.insert(name.to_owned(), texture);
             }
         }
+        log::info!(
+            "Renderer::new({}) button sprites loaded, kassette={}",
+            kind.title(),
+            kind == WindowKind::Kassette
+        );
 
+        // Все скины кассет загружаются заранее, чтобы смена трека (и скина)
+        // не вызывала подвисание на декодировании больших PNG.
+        log::info!("Renderer::new({}) discovering kassettes", kind.title());
+        let kassette = if kind == WindowKind::Kassette {
+            let specs = discover_kassettes(sprite_dir)?;
+            for spec in &specs {
+                let mut load = |name: &str, path: &Path| -> Result<()> {
+                    let texture = load_sprite_texture(
+                        &device,
+                        &queue,
+                        &sprite_bind_group_layout,
+                        &sprite_sampler,
+                        path,
+                    )?;
+                    sprites.insert(name.to_owned(), texture);
+                    Ok(())
+                };
+                load(&spec.shell, &spec.shell_path)?;
+                load(&spec.wheel_1, &spec.wheel_1_path)?;
+                load(&spec.wheel_2, &spec.wheel_2_path)?;
+                if let Some(title) = &spec.title {
+                    load(&title.texture, &title.path)?;
+                }
+            }
+            KassetteState::new(specs)
+        } else {
+            None
+        };
+
+        log::info!(
+            "Renderer::new({}) about to create ticker_buffer",
+            kind.title()
+        );
         let ticker_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ticker vertices"),
             size: (MAX_TICKER_VERTICES * 8) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        log::info!("Renderer::new({}) ticker_buffer created", kind.title());
         let ticker = if kind == WindowKind::Main {
             Some(Ticker::new("", 3))
         } else {
             None
         };
+        log::info!("Renderer::new({}) ticker variable set", kind.title());
 
         log::info!(
             "renderer ready: adapter={:?}, format={:?}, surface={}x{}",
-            adapter.get_info().name,
+            gpu.adapter.get_info().name,
             format,
             config.width,
             config.height
@@ -2091,13 +2516,10 @@ impl Renderer {
             kind,
             buttons: button_specs(kind),
             pressed_button: None,
+            hovered_button: None,
             drag: None,
+            scroll_grab: 0.0,
             playback: PlaybackState::Stopped,
-            shuffle: false,
-            repeat: false,
-            eq_on: true,
-            eq_auto: false,
-            eq_presets: false,
             surface,
             device,
             queue,
@@ -2105,7 +2527,10 @@ impl Renderer {
             pipeline,
             bind_group,
             size,
-            design_size: kind.design_size(),
+            design_size: kassette
+                .as_ref()
+                .and_then(|state| state.current_spec().map(|spec| spec.canvas))
+                .unwrap_or_else(|| kind.design_size()),
             sprite_pipeline,
             sprite_buffer,
             _sprite_sampler: sprite_sampler,
@@ -2118,6 +2543,7 @@ impl Renderer {
             ticker_vertices: 0,
             ticker,
             font,
+            italic_font,
             text_pipeline,
             text_buffer,
             text_vertices: 6,
@@ -2133,9 +2559,13 @@ impl Renderer {
             playlist_drop: None,
             row_move: None,
             seek_dirty: false,
-            pending_sync: false,
-            last_eq_sync: Instant::now(),
+            kassette,
+            shuffle: false,
+            playlist_visible: false,
+            kassette_mode: false,
         };
+        renderer.refresh_design_size();
+        renderer.clamp_playlist_scroll();
         renderer.rebuild_ticker();
         renderer.rebuild_sprites();
         renderer.rebuild_text();
@@ -2147,6 +2577,8 @@ impl Renderer {
             return;
         }
         self.size = size;
+        self.refresh_design_size();
+        self.clamp_playlist_scroll();
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
@@ -2165,12 +2597,63 @@ impl Renderer {
     pub fn set_scale(&mut self, _scale: f64) {
         // Дизайн-координаты не зависят от размера окна: масштаб применяется
         // при преобразовании координат в NDC в push_sprite/push_quad.
-        // Умножение design_size на scale сдвигало все спрайты (кнопки
-        // плейлиста уезжали за пределы окна).
-        self.design_size = self.kind.design_size();
+        // Умножать design_size на scale нельзя — спрайты сдвигаются
+        // (кнопки плейлиста уезжают за пределы окна).
+        self.refresh_design_size();
+        self.clamp_playlist_scroll();
         self.rebuild_ticker();
         self.rebuild_sprites();
         self.rebuild_text();
+    }
+
+    /// Логический размер окна кассеты для текущего скина (canvas / 4).
+    pub fn kassette_base_size(&self) -> Option<[f32; 2]> {
+        let state = self.kassette.as_ref()?;
+        let canvas = state.current_spec()?.canvas;
+        Some([canvas[0] / DESIGN_SCALE, canvas[1] / DESIGN_SCALE])
+    }
+
+    /// Имя папки текущего скина кассеты (например, `kassette_2`).
+    pub fn kassette_skin_name(&self) -> Option<&str> {
+        let state = self.kassette.as_ref()?;
+        Some(state.current_spec()?.name.as_str())
+    }
+
+    /// Название трека на этикетке. При смене трека выбирается случайный скин.
+    /// Возвращает true, если скин изменился (нужно подогнать размер окна).
+    pub fn set_kassette_title(&mut self, title: &str) -> bool {
+        let (changed_skin, canvas) = {
+            let Some(state) = self.kassette.as_mut() else {
+                return false;
+            };
+            if state.title == title {
+                return false;
+            }
+            state.title.clear();
+            state.title.push_str(title);
+            let changed = state.randomize();
+            (changed, state.current_spec().map(|spec| spec.canvas))
+        };
+        if let Some(canvas) = canvas {
+            self.design_size = canvas;
+        }
+        self.text_dirty = true;
+        self.rebuild_sprites();
+        self.rebuild_text();
+        changed_skin
+    }
+
+    /// Прокручивает катушки (только во время воспроизведения).
+    pub fn advance_kassette(&mut self, dt_secs: f32, spinning: bool) {
+        let Some(state) = self.kassette.as_mut() else {
+            return;
+        };
+        if !spinning || state.specs.is_empty() {
+            return;
+        }
+        state.angle_1 = (state.angle_1 + dt_secs * KASSETTE_LEFT_WHEEL_SPEED) % TAU;
+        state.angle_2 = (state.angle_2 + dt_secs * KASSETTE_RIGHT_WHEEL_SPEED) % TAU;
+        self.rebuild_sprites();
     }
 
     pub fn advance_ticker(&mut self) {
@@ -2198,13 +2681,10 @@ impl Renderer {
         if self.kind != WindowKind::Main {
             return;
         }
-        // Не перетираем значение, пока пользователь тащит ползунок.
-        if self.drag != Some(DragTarget::Slider(SliderKind::Seek)) {
-            if dur_secs > 0.0 {
-                self.display.seek = (pos_secs / dur_secs).clamp(0.0, 1.0) as f32;
-            } else {
-                self.display.seek = 0.0;
-            }
+        if dur_secs > 0.0 {
+            self.display.seek = (pos_secs / dur_secs).clamp(0.0, 1.0) as f32;
+        } else {
+            self.display.seek = 0.0;
         }
         self.display.time_seconds = pos_secs as u32;
         self.rebuild_sprites();
@@ -2215,39 +2695,18 @@ impl Renderer {
         if self.kind != WindowKind::Main {
             return;
         }
-        if self.drag != Some(DragTarget::Slider(SliderKind::Volume)) {
-            self.display.volume = volume.clamp(0.0, 1.0) as f32;
-        }
-        if self.drag != Some(DragTarget::Slider(SliderKind::Balance)) {
-            self.display.balance = (balance * 0.5 + 0.5).clamp(0.0, 1.0) as f32;
-        }
+        self.display.volume = volume.clamp(0.0, 1.0) as f32;
+        self.display.balance = (balance * 0.5 + 0.5).clamp(0.0, 1.0) as f32;
         self.rebuild_sprites();
     }
 
-    /// Помечает, что значения EQ/preamp изменились через UI и требуют синхронизации с аудио.
-    pub fn request_sync(&mut self) {
-        self.pending_sync = true;
-    }
-
-    /// Забирает флаг pending_sync и возвращает true, если синхронизация нужна.
-    pub fn take_pending_sync(&mut self) -> bool {
-        let flag = self.pending_sync;
-        self.pending_sync = false;
-        flag
-    }
-
-    /// Забирает флаг pending_sync с ограничением частоты (защита от фризов аудиопотока).
-    /// Возвращает true только если с последней синхронизации EQ прошло не менее `min_interval`.
-    pub fn take_pending_sync_throttled(&mut self, min_interval: std::time::Duration) -> bool {
-        if !self.pending_sync {
-            return false;
+    /// Синхронизирует тембр (бас/высокие) из аудиодвижка.
+    pub fn set_tone_from_audio(&mut self, bass_db: f64, treble_db: f64) {
+        if self.kind != WindowKind::Main {
+            return;
         }
-        if self.last_eq_sync.elapsed() < min_interval {
-            return false;
-        }
-        self.pending_sync = false;
-        self.last_eq_sync = std::time::Instant::now();
-        true
+        self.display.bass_db = bass_db as f32;
+        self.display.treble_db = treble_db as f32;
     }
 
     /// Информация о текущем треке: формат, битрейт, частота, каналы.
@@ -2294,38 +2753,40 @@ impl Renderer {
         self.playback = state;
         if state == PlaybackState::Stopped {
             self.display.spectrum = [0.0; SPECTRUM_COLS];
-            self.display.vu = 0.0;
+            self.display.vu_left = 0.0;
+            self.display.vu_right = 0.0;
         }
         self.rebuild_sprites();
     }
 
-    pub fn update_audio_spectrum(&mut self, samples: &[f32], vu: f32) {
+    pub fn update_audio_spectrum(&mut self, samples: &[f32], vu_left: f32, vu_right: f32) {
         if self.kind != WindowKind::Main {
             return;
         }
         if self.playback != PlaybackState::Playing {
-            if self.display.spectrum.iter().any(|value| *value > 0.0) || self.display.vu != 0.0 {
+            // В режиме STOP/PAUSE стрелки плавно падают к позиции покоя.
+            self.display.vu_left = (self.display.vu_left * VU_RELEASE).max(VU_REST);
+            self.display.vu_right = (self.display.vu_right * VU_RELEASE).max(VU_REST);
+            if self.display.spectrum.iter().any(|value| *value > 0.0) {
                 self.display.spectrum = [0.0; SPECTRUM_COLS];
-                self.display.vu = 0.0;
-                self.rebuild_sprites();
             }
+            self.rebuild_sprites();
             return;
         }
         if samples.is_empty() {
+            // Сэмплов нет — стрелки к позиции покоя.
+            self.display.vu_left = (self.display.vu_left * VU_RELEASE).max(VU_REST);
+            self.display.vu_right = (self.display.vu_right * VU_RELEASE).max(VU_REST);
             self.display.spectrum = [0.0; SPECTRUM_COLS];
-            self.display.vu = 0.0;
             self.rebuild_sprites();
             return;
         }
         self.display.spectrum =
             spectrum_bands(samples, self.display.sample_rate_hz, &self.display.spectrum);
-        // IIR smoothing: attack (быстро вверх), release (медленно вниз).
-        let vu = vu.clamp(0.0, 1.0);
-        self.display.vu = if vu >= self.display.vu {
-            self.display.vu * VU_ATTACK + vu * (1.0 - VU_ATTACK)
-        } else {
-            self.display.vu * VU_RELEASE + vu * (1.0 - VU_RELEASE)
-        };
+        // IIR smoothing: attack (быстро вверх — на каждый удар/пик громкости),
+        // release (быстрый спад влево при затихающем сигнале).
+        self.display.vu_left = smooth_vu(self.display.vu_left, vu_left);
+        self.display.vu_right = smooth_vu(self.display.vu_right, vu_right);
         self.rebuild_sprites();
     }
 
@@ -2354,58 +2815,14 @@ impl Renderer {
         self.display.balance
     }
 
-    /// Preamp в нормализованном виде (0..1).
-    pub fn preamp_normalized(&self) -> f32 {
-        self.display.preamp
+    /// Текущее усиление баса в дБ (−12..+12).
+    pub fn bass_db(&self) -> f32 {
+        self.display.bass_db
     }
 
-    /// Полоса эквалайзера в нормализованном виде (0..1).
-    pub fn eq_band_normalized(&self, band: usize) -> f32 {
-        self.display.bands.get(band).copied().unwrap_or(0.5)
-    }
-
-    pub fn eq_bands_normalized(&self) -> [f32; EQ_BAND_COUNT] {
-        self.display.bands
-    }
-
-    pub fn eq_on(&self) -> bool {
-        self.eq_on
-    }
-
-    /// Перетаскивается ли сейчас ползунок (громкость/баланс/seek/EQ).
-    pub fn is_dragging_slider(&self) -> bool {
-        matches!(
-            self.drag,
-            Some(DragTarget::Slider(_)) | Some(DragTarget::EqBand(_)) | Some(DragTarget::EqPreamp)
-        )
-    }
-
-    /// Устанавливает значения полос эквалайзера в дБ (−12..+12).
-    pub fn set_eq_bands_db(&mut self, gains: &[f32; EQ_BAND_COUNT]) {
-        if self.kind != WindowKind::Equalizer {
-            return;
-        }
-        for (value, gain) in self.display.bands.iter_mut().zip(gains.iter()) {
-            *value = ((gain.clamp(-12.0, 12.0) / 12.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-        }
-        self.rebuild_sprites();
-    }
-
-    /// Устанавливает preamp в дБ (−12..+12).
-    pub fn set_preamp_db(&mut self, gain: f32) {
-        if self.kind != WindowKind::Equalizer {
-            return;
-        }
-        self.display.preamp = ((gain.clamp(-12.0, 12.0) / 12.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-        self.rebuild_sprites();
-    }
-
-    /// Устанавливает состояние кнопки EQ ON.
-    pub fn set_eq_on(&mut self, on: bool) {
-        if self.kind == WindowKind::Equalizer && self.eq_on != on {
-            self.eq_on = on;
-            self.rebuild_sprites();
-        }
+    /// Текущее усиление высоких в дБ (−12..+12).
+    pub fn treble_db(&self) -> f32 {
+        self.display.treble_db
     }
 
     pub fn nudge_seek(&mut self, delta: f32) {
@@ -2414,34 +2831,64 @@ impl Renderer {
         self.rebuild_sprites();
     }
 
+    /// Меняет громкость на `delta` (0.1 = одна цифра индикатора).
+    ///
+    /// Значение притягивается к сетке из 10 ступеней, чтобы одиночное нажатие
+    /// всегда давало ровно один шаг индикатора, а не «полшага» из-за
+    /// накопления погрешности float.
     pub fn nudge_volume(&mut self, delta: f32) {
-        self.display.volume = (self.display.volume + delta).clamp(0.0, 1.0);
+        self.display.volume = stepped_volume(self.display.volume, delta);
         self.rebuild_sprites();
     }
 
+    /// Меняет баланс на `delta` (0.125 = одна риска шкалы из девяти).
     pub fn nudge_balance(&mut self, delta: f32) {
-        self.display.balance = (self.display.balance + delta).clamp(0.0, 1.0);
+        self.display.balance = stepped_balance(self.display.balance, delta);
         self.rebuild_sprites();
     }
 
-    pub fn nudge_eq_band(&mut self, band: usize, delta: f32) {
-        if let Some(value) = self.display.bands.get_mut(band) {
-            *value = (*value + delta).clamp(0.0, 1.0);
-            self.rebuild_sprites();
+    /// Меняет бас на `delta` дБ в диапазоне ±12 дБ.
+    pub fn nudge_bass(&mut self, delta: f32) {
+        self.display.bass_db = (self.display.bass_db + delta).clamp(-12.0, 12.0);
+    }
+
+    /// Меняет высокие на `delta` дБ в диапазоне ±12 дБ.
+    pub fn nudge_treble(&mut self, delta: f32) {
+        self.display.treble_db = (self.display.treble_db + delta).clamp(-12.0, 12.0);
+    }
+
+    /// Включает/выключает подсветку кнопки RANDOM (случайный порядок).
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if self.shuffle == shuffle {
+            return;
         }
-    }
-
-    pub fn nudge_preamp(&mut self, delta: f32) {
-        self.display.preamp = (self.display.preamp + delta).clamp(0.0, 1.0);
+        self.shuffle = shuffle;
         self.rebuild_sprites();
     }
 
-    /// Прокрутка плейлиста на `delta` строк.
+    /// Подсветка кнопки PLAYLIST в главном окне, пока список открыт.
+    pub fn set_playlist_visible(&mut self, visible: bool) {
+        if self.playlist_visible == visible {
+            return;
+        }
+        self.playlist_visible = visible;
+        self.rebuild_sprites();
+    }
+
+    /// Подсветка кнопки KASSETTE, пока включён кассетный режим.
+    pub fn set_kassette_mode(&mut self, active: bool) {
+        if self.kassette_mode == active {
+            return;
+        }
+        self.kassette_mode = active;
+        self.rebuild_sprites();
+    }
+
     pub fn scroll_rows(&mut self, delta: i32) {
         if self.kind != WindowKind::Playlist {
             return;
         }
-        let max_scroll = self.playlist_rows.len().saturating_sub(PL_VISIBLE_ROWS) as i32;
+        let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows()) as i32;
         let next = (self.playlist_scroll as i32 + delta).clamp(0, max_scroll) as usize;
         if next != self.playlist_scroll {
             self.playlist_scroll = next;
@@ -2453,7 +2900,7 @@ impl Renderer {
 
     /// Прокрутка плейлиста в процентах (для клавиатуры/колеса).
     pub fn nudge_scroll(&mut self, delta: f32) {
-        let max_scroll = self.playlist_rows.len().saturating_sub(PL_VISIBLE_ROWS) as f32;
+        let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows()) as f32;
         if max_scroll <= 0.0 {
             return;
         }
@@ -2464,7 +2911,7 @@ impl Renderer {
     }
 
     fn sync_scroll_value(&mut self) {
-        let max_scroll = self.playlist_rows.len().saturating_sub(PL_VISIBLE_ROWS);
+        let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows());
         self.display.scroll = if max_scroll == 0 {
             0.0
         } else {
@@ -2485,7 +2932,7 @@ impl Renderer {
         self.playlist_rows = rows;
         self.playlist_current = current;
         self.playlist_total_secs = total_secs;
-        let max_scroll = self.playlist_rows.len().saturating_sub(PL_VISIBLE_ROWS);
+        let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows());
         if self.playlist_scroll > max_scroll {
             self.playlist_scroll = max_scroll;
         }
@@ -2561,10 +3008,11 @@ impl Renderer {
     }
 
     fn ensure_row_visible(&mut self, index: usize) {
+        let rows = self.visible_rows();
         if index < self.playlist_scroll {
             self.playlist_scroll = index;
-        } else if index >= self.playlist_scroll + PL_VISIBLE_ROWS {
-            self.playlist_scroll = index + 1 - PL_VISIBLE_ROWS;
+        } else if index >= self.playlist_scroll + rows {
+            self.playlist_scroll = index + 1 - rows;
         }
         self.sync_scroll_value();
     }
@@ -2573,8 +3021,9 @@ impl Renderer {
         let point = self.design_point(position);
         let limit = match self.kind {
             WindowKind::Main => 145.0,
-            WindowKind::Equalizer => 125.0,
             WindowKind::Playlist => 170.0,
+            // Всё окно кассеты можно тянуть (кроме зоны ресайза).
+            WindowKind::Kassette => f32::INFINITY,
         };
         point[1] < limit
     }
@@ -2587,14 +3036,10 @@ impl Renderer {
 
     fn button_active(&self, button: &ButtonSpec) -> bool {
         match button.action {
+            // Мини-транспорт плейлиста подсвечивается по текущему состоянию.
             ButtonAction::Play => self.playback == PlaybackState::Playing,
             ButtonAction::Pause => self.playback == PlaybackState::Paused,
             ButtonAction::Stop => self.playback == PlaybackState::Stopped,
-            ButtonAction::Shuffle => self.shuffle,
-            ButtonAction::Repeat => self.repeat,
-            ButtonAction::EqOn => self.eq_on,
-            ButtonAction::EqAuto => self.eq_auto,
-            ButtonAction::EqPresets => self.eq_presets,
             _ => false,
         }
     }
@@ -2610,6 +3055,30 @@ impl Renderer {
         }
     }
 
+    /// Горит ли «лампочка» (`backlighting_on`) под кнопкой.
+    ///
+    /// Подсветка показывает активность кнопки: наведение и нажатие мыши, а
+    /// также устойчивые состояния — включённый RANDOM, открытый плейлист,
+    /// кассетный режим и идущее воспроизведение.
+    fn button_lit(&self, index: usize) -> bool {
+        let Some(button) = self.buttons.get(index) else {
+            return false;
+        };
+        if self.pressed_button == Some(index) || self.hovered_button == Some(index) {
+            return true;
+        }
+        match button.action {
+            ButtonAction::Play | ButtonAction::TogglePlayPause => {
+                self.playback == PlaybackState::Playing
+            }
+            ButtonAction::Pause => self.playback == PlaybackState::Paused,
+            ButtonAction::ToggleShuffle => self.shuffle,
+            ButtonAction::TogglePlaylist => self.playlist_visible,
+            ButtonAction::ToggleKassette => self.kassette_mode,
+            _ => false,
+        }
+    }
+
     pub fn play(&mut self) {
         self.set_playback(PlaybackState::Playing);
     }
@@ -2622,57 +3091,134 @@ impl Renderer {
         self.set_playback(PlaybackState::Stopped);
     }
 
-    pub fn toggle_shuffle(&mut self) {
-        if self.kind == WindowKind::Main {
-            self.shuffle = !self.shuffle;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn set_shuffle(&mut self, on: bool) {
-        if self.kind == WindowKind::Main && self.shuffle != on {
-            self.shuffle = on;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn toggle_repeat(&mut self) {
-        if self.kind == WindowKind::Main {
-            self.repeat = !self.repeat;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn set_repeat(&mut self, on: bool) {
-        if self.kind == WindowKind::Main && self.repeat != on {
-            self.repeat = on;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn toggle_eq_on(&mut self) {
-        if self.kind == WindowKind::Equalizer {
-            self.eq_on = !self.eq_on;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn toggle_eq_auto(&mut self) {
-        if self.kind == WindowKind::Equalizer {
-            self.eq_auto = !self.eq_auto;
-            self.rebuild_sprites();
-        }
-    }
-
-    pub fn toggle_eq_presets(&mut self) {
-        if self.kind == WindowKind::Equalizer {
-            self.eq_presets = !self.eq_presets;
-            self.rebuild_sprites();
-        }
-    }
-
     pub fn playback_state(&self) -> PlaybackState {
         self.playback
+    }
+
+    /// Design-размер окна.
+    ///
+    /// Для главного окна и кассеты — фиксированное полотно PSD. Для плейлиста
+    /// высота макета следует за пропорциями окна: ширина окна неизменна, а
+    /// высоту пользователь меняет нижней гранью. Благодаря этому масштаб по X
+    /// и по Y совпадает, и кнопки/шрифты не расплющиваются в овалы при
+    /// растягивании, а растущая высота уходит в список треков (см. `playlist_dy`).
+    fn refresh_design_size(&mut self) {
+        let base = self
+            .kassette
+            .as_ref()
+            .and_then(|state| state.current_spec().map(|spec| spec.canvas))
+            .unwrap_or_else(|| self.kind.design_size());
+        self.design_size = base;
+        if self.kind != WindowKind::Playlist {
+            return;
+        }
+        let width = self.size.width.max(1) as f32;
+        let height = self.size.height.max(1) as f32;
+        self.design_size = [
+            base[0],
+            (base[0] * height / width).clamp(PL_MIN_HEIGHT, PL_MAX_HEIGHT),
+        ];
+    }
+
+    /// Сдвиг нижнего блока плейлиста относительно базового макета.
+    fn playlist_dy(&self) -> f32 {
+        self.design_size[1] - PL_BASE_HEIGHT
+    }
+
+    /// Верхняя граница неподвижного нижнего блока (кнопки, время).
+    fn playlist_footer_top(&self) -> f32 {
+        PL_LIST_BOTTOM + self.playlist_dy()
+    }
+
+    /// Сколько строк треков полностью помещается между шапкой и нижним блоком.
+    fn visible_rows(&self) -> usize {
+        if self.kind != WindowKind::Playlist {
+            return PL_VISIBLE_ROWS;
+        }
+        let area = (self.playlist_footer_top() - PL_ROW_RECT[1]).max(PL_ROW_RECT[3]);
+        ((area / PL_ROW_RECT[3]).floor() as usize).max(1)
+    }
+
+    /// Сдвигает элемент нижнего блока вместе с ним; шапка и список остаются на месте.
+    fn layout_rect(&self, rect: [f32; 4]) -> [f32; 4] {
+        if self.kind == WindowKind::Playlist && rect[1] >= PL_LIST_BOTTOM {
+            [rect[0], rect[1] + self.playlist_dy(), rect[2], rect[3]]
+        } else {
+            rect
+        }
+    }
+
+    /// Положение спрайта `balance_lvl` на шкале баланса в ЖК-дисплее.
+    ///
+    /// Баланс хранится как 0..1 (0.5 — центр), шкала состоит из 9 рисок,
+    /// поэтому бегунок всегда стоит строго на одной из них: индекс 0 —
+    /// крайний левый, 4 — центр, 8 — крайний правый.
+    fn balance_level_rect(&self) -> [f32; 4] {
+        let index = balance_level_index(self.display.balance);
+        [
+            BALANCE_LEVEL_X[index],
+            BALANCE_LEVEL_Y,
+            BALANCE_LEVEL_SIZE[0],
+            BALANCE_LEVEL_SIZE[1],
+        ]
+    }
+
+    /// Дорожка скролла: начинается под шапкой и тянется до нижнего блока,
+    /// т.е. на всю область треков (раньше она обрывалась на 963 design-единице
+    /// и бегунок «не доезжал» до конца списка).
+    fn scroll_track_rect(&self) -> [f32; 4] {
+        if self.kind != WindowKind::Playlist {
+            return PL_SCROLL_TRACK;
+        }
+        let top = PL_SCROLL_TRACK[1];
+        let bottom =
+            (self.playlist_footer_top() - PL_SCROLL_TRACK_GAP).max(top + PL_ROW_RECT[3]);
+        [
+            PL_SCROLL_TRACK[0],
+            top,
+            PL_SCROLL_TRACK[2],
+            bottom - top,
+        ]
+    }
+
+    /// Геометрия бегунка скролла в design-координатах.
+    ///
+    /// Высота пропорциональна доле видимых строк, положение — текущей
+    /// прокрутке, поэтому бегунок соответствует тому, что показано в списке
+    /// (раньше он был фиксированного размера 58×422 и прыгал по короткому
+    /// отрезку дорожки). Если прокручивать нечего, бегунка нет — остаётся
+    /// только жёлоб.
+    fn scroll_thumb_rect(&self) -> Option<[f32; 4]> {
+        let total = self.playlist_rows.len();
+        let visible = self.visible_rows().min(total);
+        if total <= visible || total == 0 {
+            return None;
+        }
+        let track = self.scroll_track_rect();
+        let ratio = (visible as f32 / total as f32).clamp(0.0, 1.0);
+        // Кромки (по PL_SCROLL_THUMB_CAP сверху и снизу) не должны
+        // наезжать друг на друга даже при очень длинном списке.
+        let min_height = PL_SCROLL_THUMB_MIN_HEIGHT
+            .max(PL_SCROLL_THUMB_CAP * 2.0)
+            .min(track[3]);
+        let height = (track[3] * ratio).clamp(min_height, track[3]);
+        let span = (track[3] - height).max(0.0);
+        let y = track[1] + (self.display.scroll.clamp(0.0, 1.0) * span).round();
+        let width = PL_SCROLL_THUMB_WIDTH.max(track[2]);
+        let x = track[0] + (track[2] - width) * 0.5;
+        Some([x, y, width, height])
+    }
+
+    /// После изменения высоты окна список не должен «уезжать» за нижнюю границу.
+    fn clamp_playlist_scroll(&mut self) {
+        if self.kind != WindowKind::Playlist {
+            return;
+        }
+        let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows());
+        if self.playlist_scroll > max_scroll {
+            self.playlist_scroll = max_scroll;
+        }
+        self.sync_scroll_value();
     }
 
     fn design_point(&self, position: PhysicalPosition<f64>) -> [f32; 2] {
@@ -2689,40 +3235,27 @@ impl Renderer {
     fn button_at(&self, point: [f32; 2]) -> Option<usize> {
         self.buttons
             .iter()
-            .position(|button| point_in_rect(button.rect, point))
+            .position(|button| point_in_rect(self.layout_rect(button.rect), point))
     }
 
     fn control_at(&self, point: [f32; 2]) -> Option<DragTarget> {
-        match self.kind {
-            WindowKind::Main => {
-                for kind in [SliderKind::Seek, SliderKind::Volume, SliderKind::Balance] {
-                    let spec = kind.spec();
-                    let hit = [
-                        spec.track[0],
-                        spec.thumb_y,
-                        spec.track[2],
-                        spec.thumb_size[1],
-                    ];
-                    if point_in_rect(hit, point) {
-                        return Some(DragTarget::Slider(kind));
-                    }
-                }
-            }
-            WindowKind::Equalizer => {
-                for (index, spec) in EQ_BANDS.iter().enumerate() {
-                    if point_in_rect(eq_hit_rect(spec), point) {
-                        return Some(DragTarget::EqBand(index));
-                    }
-                }
-                if point_in_rect(eq_hit_rect(&EQ_PREAMP), point) {
-                    return Some(DragTarget::EqPreamp);
-                }
-            }
-            WindowKind::Playlist => {
-                if point_in_rect(PL_SCROLL_TRACK, point) {
-                    return Some(DragTarget::PlaylistScroll);
-                }
-            }
+        if self.kind != WindowKind::Playlist {
+            return None;
+        }
+        // Прокручивать нечего — бегунка нет, и зона скролла не перехватывает
+        // клики, чтобы они доходили до списка/фона.
+        self.scroll_thumb_rect()?;
+        // Зона захвата скролла шире самой дорожки: 19 design-единиц — это
+        // меньше 5 px окна, попасть в такую полоску мышью нереально.
+        let track = self.scroll_track_rect();
+        let hit = [
+            track[0] - PL_SCROLL_HIT_PADDING,
+            track[1],
+            track[2] + PL_SCROLL_HIT_PADDING * 2.0,
+            track[3],
+        ];
+        if point_in_rect(hit, point) {
+            return Some(DragTarget::PlaylistScroll);
         }
         None
     }
@@ -2733,37 +3266,18 @@ impl Renderer {
         };
         let point = self.design_point(position);
         match target {
-            DragTarget::Slider(kind) => {
-                let spec = kind.spec();
-                let span = (spec.track[2] - spec.thumb_size[0]).max(1.0);
-                let value =
-                    ((point[0] - spec.track[0] - spec.thumb_size[0] * 0.5) / span).clamp(0.0, 1.0);
-                match kind {
-                    SliderKind::Seek => {
-                        self.display.seek = value;
-                        self.seek_dirty = true;
-                    }
-                    SliderKind::Volume => self.display.volume = value,
-                    SliderKind::Balance => self.display.balance = value,
-                }
-            }
-            DragTarget::EqPreamp => {
-                self.display.preamp = vertical_value(&EQ_PREAMP, point[1]);
-                self.request_sync();
-            }
-            DragTarget::EqBand(index) => {
-                if let Some(spec) = EQ_BANDS.get(index) {
-                    self.display.bands[index] = vertical_value(spec, point[1]);
-                    self.request_sync();
-                }
-            }
             DragTarget::PlaylistScroll => {
-                let span = (PL_SCROLL_TRACK[3] - PL_SCROLL_THUMB_SIZE[1]).max(1.0);
-                let value = ((point[1] - PL_SCROLL_TRACK[1] - PL_SCROLL_THUMB_SIZE[1] * 0.5)
-                    / span)
-                    .clamp(0.0, 1.0);
+                let Some(thumb) = self.scroll_thumb_rect() else {
+                    return;
+                };
+                let track = self.scroll_track_rect();
+                let span = (track[3] - thumb[3]).max(1.0);
+                // Бегунок тянется за курсором с сохранением точки захвата,
+                // поэтому он не «прыгает» под мышь при начале перетаскивания.
+                let value =
+                    ((point[1] - self.scroll_grab - track[1]) / span).clamp(0.0, 1.0);
                 self.display.scroll = value;
-                let max_scroll = self.playlist_rows.len().saturating_sub(PL_VISIBLE_ROWS);
+                let max_scroll = self.playlist_rows.len().saturating_sub(self.visible_rows());
                 let next = (value * max_scroll as f32).round() as usize;
                 if next != self.playlist_scroll {
                     self.playlist_scroll = next;
@@ -2774,11 +3288,11 @@ impl Renderer {
                 let target = self.row_index_for_drag(point);
                 if target != self.playlist_drop {
                     self.playlist_drop = target;
-                    if let Some(index) = target {
-                        if self.playlist_selected != [index] {
-                            self.playlist_selected = vec![index];
-                            self.rebuild_text();
-                        }
+                    if let Some(index) = target
+                        && self.playlist_selected != [index]
+                    {
+                        self.playlist_selected = vec![index];
+                        self.rebuild_text();
                     }
                 }
             }
@@ -2790,17 +3304,18 @@ impl Renderer {
         if self.kind != WindowKind::Playlist || self.playlist_rows.is_empty() {
             return None;
         }
+        let rows = self.visible_rows();
         let area = [
             PL_ROW_RECT[0],
             PL_ROW_RECT[1],
             PL_ROW_RECT[2],
-            PL_ROW_RECT[3] * PL_VISIBLE_ROWS as f32,
+            PL_ROW_RECT[3] * rows as f32,
         ];
         if !point_in_rect(area, point) {
             return None;
         }
         let visible = ((point[1] - PL_ROW_RECT[1]) / PL_ROW_RECT[3]).floor() as usize;
-        if visible >= PL_VISIBLE_ROWS {
+        if visible >= rows {
             return None;
         }
         let index = self.playlist_scroll + visible;
@@ -2815,12 +3330,13 @@ impl Renderer {
         if point[0] < PL_ROW_RECT[0] || point[0] > PL_ROW_RECT[0] + PL_ROW_RECT[2] {
             return None;
         }
+        let rows = self.visible_rows();
         let top = PL_ROW_RECT[1];
-        let bottom = top + PL_ROW_RECT[3] * PL_VISIBLE_ROWS as f32;
+        let bottom = top + PL_ROW_RECT[3] * rows as f32;
         let visible = if point[1] < top {
             0
         } else if point[1] >= bottom {
-            PL_VISIBLE_ROWS - 1
+            rows - 1
         } else {
             ((point[1] - top) / PL_ROW_RECT[3]).floor() as usize
         };
@@ -2836,6 +3352,7 @@ impl Renderer {
         let point = self.design_point(position);
         if let Some(index) = self.button_at(point) {
             self.pressed_button = Some(index);
+            self.hovered_button = Some(index);
             self.rebuild_sprites();
             return true;
         }
@@ -2854,6 +3371,18 @@ impl Renderer {
             self.rebuild_text();
         }
         if let Some(target) = self.control_at(point) {
+            if matches!(target, DragTarget::PlaylistScroll)
+                && let Some(thumb) = self.scroll_thumb_rect()
+            {
+                // Запоминаем, за какую точку бегунка взялись (или центрируем
+                // его, если кликнули по дорожке мимо бегунка).
+                let inside = point[1] >= thumb[1] && point[1] <= thumb[1] + thumb[3];
+                self.scroll_grab = if inside {
+                    point[1] - thumb[1]
+                } else {
+                    thumb[3] * 0.5
+                };
+            }
             self.drag = Some(target);
             self.update_drag(position);
             self.rebuild_sprites();
@@ -2868,8 +3397,24 @@ impl Renderer {
             self.rebuild_sprites();
             true
         } else {
-            false
+            // Пересчитываем кнопку под курсором: её «лампочка» загорается при
+            // наведении, поэтому смена кнопки требует перерисовки.
+            let hovered = self.button_at(self.design_point(position));
+            if hovered != self.hovered_button {
+                self.hovered_button = hovered;
+                self.rebuild_sprites();
+                true
+            } else {
+                false
+            }
         }
+    }
+
+    /// Действие кнопки, которая сейчас нажата (нужно для автоповтора:
+    /// удержание VOL/BALANCE/BASS/TREBLE продолжает менять значение).
+    pub fn pressed_action(&self) -> Option<ButtonAction> {
+        self.pressed_button
+            .and_then(|index| self.buttons.get(index).map(|button| button.action))
     }
 
     pub fn pointer_up(&mut self) -> Option<ButtonAction> {
@@ -2892,7 +3437,12 @@ impl Renderer {
                 self.rebuild_sprites();
                 self.rebuild_text();
             }
-            Some(_) => self.rebuild_sprites(),
+            Some(DragTarget::PlaylistScroll) => {
+                // После отпускания бегунок встаёт точно по прокрученным строкам,
+                // чтобы его положение совпадало с первой видимой строкой.
+                self.sync_scroll_value();
+                self.rebuild_sprites();
+            }
             None if action.is_some() => self.rebuild_sprites(),
             None => {}
         }
@@ -2901,13 +3451,14 @@ impl Renderer {
 
     pub fn pointer_cancel(&mut self) {
         let pressed = self.pressed_button.take().is_some();
+        let hovered = self.hovered_button.take().is_some();
         let dragged = self.drag.take();
         if let Some(DragTarget::PlaylistRow { from }) = dragged {
             self.playlist_selected = vec![from];
             self.playlist_drop = None;
             self.rebuild_text();
         }
-        if pressed || dragged.is_some() {
+        if pressed || hovered || dragged.is_some() {
             self.rebuild_sprites();
         }
     }
@@ -2953,6 +3504,37 @@ impl Renderer {
                         *cell,
                     );
                 }
+                // Уровень громкости 1..10 на индикаторе «VOL LVL»: старший
+                // разряд показываем только для десятки, иначе он остаётся
+                // погашенным, как на настоящем семисегментном индикаторе.
+                let volume_level = self.display.volume_level();
+                if volume_level >= 10 {
+                    push_sprite(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        format!("vol_digit_{}", volume_level / 10),
+                        VOL_LEVEL_CELLS[0],
+                    );
+                }
+                push_sprite(
+                    &mut draws,
+                    &mut vertices,
+                    &self.sprites,
+                    self.design_size,
+                    format!("vol_digit_{}", volume_level % 10),
+                    VOL_LEVEL_CELLS[1],
+                );
+                // Баланс: спрайт `balance_lvl` едет по шкале ЖК-дисплея.
+                push_sprite(
+                    &mut draws,
+                    &mut vertices,
+                    &self.sprites,
+                    self.design_size,
+                    "balance_lvl".to_owned(),
+                    self.balance_level_rect(),
+                );
                 for (column, height) in self.display.spectrum.iter().enumerate() {
                     let height = (*height).round().clamp(0.0, SPECTRUM_ROWS as f32) as usize;
                     for row in 0..height {
@@ -2969,55 +3551,21 @@ impl Renderer {
                         );
                     }
                 }
-                push_slider(
+                push_vu(
                     &mut draws,
                     &mut vertices,
                     &self.sprites,
                     self.design_size,
-                    &SEEK_SLIDER,
-                    self.display.seek,
+                    &VU_LEFT,
+                    self.display.vu_left,
                 );
-                push_slider(
+                push_vu(
                     &mut draws,
                     &mut vertices,
                     &self.sprites,
                     self.design_size,
-                    &VOLUME_SLIDER,
-                    self.display.volume,
-                );
-                push_slider(
-                    &mut draws,
-                    &mut vertices,
-                    &self.sprites,
-                    self.design_size,
-                    &BALANCE_SLIDER,
-                    self.display.balance,
-                );
-                push_sprite(
-                    &mut draws,
-                    &mut vertices,
-                    &self.sprites,
-                    self.design_size,
-                    "vu_dial".to_owned(),
-                    VU_DIAL_RECT,
-                );
-                push_sprite_rotated(
-                    &mut draws,
-                    &mut vertices,
-                    &self.sprites,
-                    self.design_size,
-                    "vu_needle".to_owned(),
-                    VU_NEEDLE_RECT,
-                    VU_PIVOT,
-                    self.display.vu.clamp(0.0, 1.0) * VU_SWEEP_RADIANS,
-                );
-                push_sprite(
-                    &mut draws,
-                    &mut vertices,
-                    &self.sprites,
-                    self.design_size,
-                    "vu_mechanism".to_owned(),
-                    VU_MECHANISM_RECT,
+                    &VU_RIGHT,
+                    self.display.vu_right,
                 );
                 match self.playback {
                     PlaybackState::Playing => push_sprite(
@@ -3059,58 +3607,189 @@ impl Renderer {
                     );
                 }
             }
-            WindowKind::Equalizer => {
-                push_vertical_knob(
+            WindowKind::Playlist => {
+                // Нет подсветки строки через спрайт pl_row_selected
+                // Выбор строки учитывается только при отрисовке текста
+                // Три вертикальных среза фона: шапка и низ фиксированы, а
+                // середина (область треков) растягивается вместе с окном.
+                let base_width = WindowKind::Playlist.design_size()[0];
+                let base_height = PL_BASE_HEIGHT;
+                let footer_top = self.playlist_footer_top();
+                let middle_height = (footer_top - PL_BACKGROUND_TOP).max(1.0);
+                push_sprite_uv(
                     &mut draws,
                     &mut vertices,
                     &self.sprites,
                     self.design_size,
-                    &EQ_PREAMP,
-                    self.display.preamp,
+                    "pl_background".to_owned(),
+                    [0.0, 0.0, base_width, PL_BACKGROUND_TOP],
+                    [0.0, 0.0, 1.0, PL_BACKGROUND_TOP / base_height],
                 );
-                for (spec, value) in EQ_BANDS.iter().zip(self.display.bands.iter()) {
-                    push_vertical_knob(
-                        &mut draws,
-                        &mut vertices,
-                        &self.sprites,
-                        self.design_size,
-                        spec,
-                        *value,
-                    );
-                }
-            }
-            WindowKind::Playlist => {
-                // Нет подсветки строки через спрайт pl_row_selected
-                // Выбор строки учитывается только при отрисовке текста
-                let thumb_x = PL_SCROLL_TRACK[0]
-                    + ((PL_SCROLL_TRACK[2] - PL_SCROLL_THUMB_SIZE[0]) * 0.5).floor();
-                let span = (PL_SCROLL_TRACK[3] - PL_SCROLL_THUMB_SIZE[1]).max(1.0);
-                let thumb_y = PL_SCROLL_TRACK[1] + (self.display.scroll * span).round();
+                push_sprite_uv(
+                    &mut draws,
+                    &mut vertices,
+                    &self.sprites,
+                    self.design_size,
+                    "pl_background".to_owned(),
+                    [0.0, PL_BACKGROUND_TOP, base_width, middle_height],
+                    [
+                        0.0,
+                        PL_BACKGROUND_TOP / base_height,
+                        1.0,
+                        PL_LIST_BOTTOM / base_height,
+                    ],
+                );
+                push_sprite_uv(
+                    &mut draws,
+                    &mut vertices,
+                    &self.sprites,
+                    self.design_size,
+                    "pl_background".to_owned(),
+                    [0.0, footer_top, base_width, base_height - PL_LIST_BOTTOM],
+                    [0.0, PL_LIST_BOTTOM / base_height, 1.0, 1.0],
+                );
+
+                // Жёлоб скролла: тянется от шапки до нижнего блока, поэтому при
+                // изменении высоты окна он растягивается, а бегунок едет по нему.
+                let track = self.scroll_track_rect();
                 push_sprite(
                     &mut draws,
                     &mut vertices,
                     &self.sprites,
                     self.design_size,
                     "pl_scroll_thumb".to_owned(),
-                    [
-                        thumb_x,
-                        thumb_y,
-                        PL_SCROLL_THUMB_SIZE[0],
-                        PL_SCROLL_THUMB_SIZE[1],
-                    ],
+                    track,
                 );
+                // Бегунок — отдельный спрайт-«капсула»: кромки не растягиваются,
+                // так что скругления остаются круглыми при любой длине списка.
+                if let Some(thumb) = self.scroll_thumb_rect() {
+                    push_sprite_vslice(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "pl_scroll_handle".to_owned(),
+                        thumb,
+                        PL_SCROLL_THUMB_CAP,
+                    );
+                }
+            }
+            WindowKind::Kassette => {
+                if let Some(state) = self.kassette.as_ref()
+                    && let Some(spec) = state.current_spec()
+                {
+                    let wheel_1_pivot = [
+                        spec.wheel_1_rect[0] + spec.wheel_1_rect[2] * 0.5,
+                        spec.wheel_1_rect[1] + spec.wheel_1_rect[3] * 0.5,
+                    ];
+                    let wheel_2_pivot = [
+                        spec.wheel_2_rect[0] + spec.wheel_2_rect[2] * 0.5,
+                        spec.wheel_2_rect[1] + spec.wheel_2_rect[3] * 0.5,
+                    ];
+                    // Катушки лежат ПОД оболочкой: она перекрывает их,
+                    // остаются видны только окна.
+                    push_sprite_rotated(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        spec.wheel_2.clone(),
+                        spec.wheel_2_rect,
+                        wheel_2_pivot,
+                        state.angle_2,
+                    );
+                    push_sprite_rotated(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        spec.wheel_1.clone(),
+                        spec.wheel_1_rect,
+                        wheel_1_pivot,
+                        state.angle_1,
+                    );
+                    push_sprite(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        spec.shell.clone(),
+                        [0.0, 0.0, spec.canvas[0], spec.canvas[1]],
+                    );
+                    if let Some(title) = &spec.title {
+                        push_sprite(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            title.texture.clone(),
+                            title.draw_rect,
+                        );
+                    }
+                }
             }
         }
         for index in 0..self.buttons.len() {
             let button = self.buttons[index];
+            let rect = self.layout_rect(button.rect);
+            // «Лампочка» подсветки лежит ПОД кнопкой: свечение видно через
+            // отверстие в её центре, поэтому спрайт рисуется до кнопки.
+            if self.button_lit(index) {
+                let glow = [
+                    rect[0] + (rect[2] - BACKLIGHT_SIZE) * 0.5,
+                    rect[1] + (rect[3] - BACKLIGHT_SIZE) * 0.5,
+                    BACKLIGHT_SIZE,
+                    BACKLIGHT_SIZE,
+                ];
+                push_sprite(
+                    &mut draws,
+                    &mut vertices,
+                    &self.sprites,
+                    self.design_size,
+                    "backlighting_on".to_owned(),
+                    glow,
+                );
+            }
             if let Some(name) = self.button_texture(index) {
+                // Рисуем спрайт кнопки, отцентрированный внутри зоны rect на
+                // фоне. rect задаёт зону кнопки (из PSD), спрайт рисуется по
+                // центру этой зоны с натуральным размером — без растяжения в
+                // овал и без привязки к левому верхнему углу.
+                let draw_rect = if let Some(sprite) = self.sprites.get(name) {
+                    let [tw, th] = sprite.size;
+                    if tw > 0 && th > 0 {
+                        let tex_aspect = tw as f32 / th as f32;
+                        let rect_aspect = rect[2] / rect[3];
+                        if (tex_aspect - rect_aspect).abs() > 0.001 {
+                            if tex_aspect > rect_aspect {
+                                // Спрайт шире зоны — ограничиваем по ширине,
+                                // центрируем по высоте.
+                                let h = rect[2] / tex_aspect;
+                                let y = rect[1] + (rect[3] - h) * 0.5;
+                                [rect[0], y, rect[2], h]
+                            } else {
+                                // Спрайт выше зоны — ограничиваем по высоте,
+                                // центрируем по ширине.
+                                let w = rect[3] * tex_aspect;
+                                let x = rect[0] + (rect[2] - w) * 0.5;
+                                [x, rect[1], w, rect[3]]
+                            }
+                        } else {
+                            rect
+                        }
+                    } else {
+                        rect
+                    }
+                } else {
+                    rect
+                };
                 push_sprite(
                     &mut draws,
                     &mut vertices,
                     &self.sprites,
                     self.design_size,
                     name.to_owned(),
-                    button.rect,
+                    draw_rect,
                 );
             }
         }
@@ -3151,37 +3830,40 @@ impl Renderer {
         let height = self.text_layer.height;
         self.text_layer.pixels.fill(0);
         self.text_dirty = false;
+        let playlist_visible_rows = self.visible_rows();
+        let playlist_time_panel = self.layout_rect(PL_TIME_PANEL);
         let Some(font) = self.font.as_ref() else {
             return;
         };
         let sy = height.max(1) as f32 / self.design_size[1];
+        let sx = width.max(1) as f32 / self.design_size[0];
         let pixels = &mut self.text_layer.pixels;
-        let mut draw =
-            |text: &str, rect: [f32; 4], font_design: f32, align: TextAlign, color: [u8; 4]| {
-                let rect = [
-                    rect[0] * (width.max(1) as f32 / self.design_size[0]),
-                    rect[1] * sy,
-                    rect[2] * (width.max(1) as f32 / self.design_size[0]),
-                    rect[3] * sy,
-                ];
-                draw_text_block(
-                    pixels,
-                    width,
-                    height,
-                    font,
-                    text,
-                    rect,
-                    (font_design * sy).max(1.0),
-                    align,
-                    color,
-                    Some(rect),
-                );
-            };
+        let mut draw = |font: &Font,
+                        text: &str,
+                        rect: [f32; 4],
+                        font_design: f32,
+                        align: TextAlign,
+                        color: [u8; 4]| {
+            let rect = [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy];
+            draw_text_block(
+                pixels,
+                width,
+                height,
+                font,
+                text,
+                rect,
+                (font_design * sy).max(1.0),
+                align,
+                color,
+                Some(rect),
+            );
+        };
 
         match self.kind {
             WindowKind::Main => {
                 if !self.display.format.is_empty() {
                     draw(
+                        font,
                         &self.display.format,
                         FORMAT_PANEL_RECT,
                         FORMAT_FONT,
@@ -3191,7 +3873,7 @@ impl Renderer {
                 }
             }
             WindowKind::Playlist => {
-                for visible in 0..PL_VISIBLE_ROWS {
+                for visible in 0..playlist_visible_rows {
                     let index = self.playlist_scroll + visible;
                     let Some(row) = self.playlist_rows.get(index) else {
                         break;
@@ -3205,6 +3887,7 @@ impl Renderer {
                         TEXT_COLOR
                     };
                     draw(
+                        font,
                         &row.title,
                         [
                             PL_TITLE_LEFT,
@@ -3218,6 +3901,7 @@ impl Renderer {
                     );
                     let time = format_duration(row.duration_secs);
                     draw(
+                        font,
                         &time,
                         [PL_TIME_RIGHT - 420.0, y, 420.0, PL_ROW_RECT[3]],
                         PL_TIME_FONT,
@@ -3232,15 +3916,59 @@ impl Renderer {
                         format_duration(self.playlist_total_secs)
                     );
                     draw(
+                        font,
                         &total,
-                        PL_TIME_PANEL,
+                        playlist_time_panel,
                         PL_TOTAL_FONT,
                         TextAlign::Center,
                         TEXT_COLOR,
                     );
                 }
             }
-            WindowKind::Equalizer => {}
+            WindowKind::Kassette => {
+                let label = self.kassette.as_ref().and_then(|state| {
+                    if state.title.is_empty() {
+                        return None;
+                    }
+                    let spec = state.current_spec()?;
+                    let rect = spec.title.as_ref().map(|title| title.text_rect).unwrap_or([
+                        spec.canvas[0] * 0.20,
+                        spec.canvas[1] * 0.12,
+                        spec.canvas[0] * 0.60,
+                        spec.canvas[1] * 0.09,
+                    ]);
+                    Some((state.title.clone(), rect))
+                });
+                if let Some((text, rect)) = label {
+                    let inset = 0.06;
+                    let rect = [
+                        rect[0] + rect[2] * inset,
+                        rect[1] + rect[3] * 0.10,
+                        rect[2] * (1.0 - inset * 2.0),
+                        rect[3] * 0.80,
+                    ];
+                    let label_font = self.italic_font.as_ref().or(self.font.as_ref());
+                    if let Some(label_font) = label_font {
+                        let target_px = (rect[3] * 0.78 * sy).max(6.0);
+                        let text_width = measure_text(label_font, &text, target_px);
+                        let max_px = (rect[2] * sx).max(1.0);
+                        let px = if text_width > max_px && text_width > 0.0 {
+                            (target_px * max_px / text_width).max(5.0)
+                        } else {
+                            target_px
+                        };
+                        let font_design = px / sy.max(0.001);
+                        draw(
+                            label_font,
+                            &text,
+                            rect,
+                            font_design,
+                            TextAlign::Center,
+                            KASSETTE_TITLE_COLOR,
+                        );
+                    }
+                }
+            }
         }
 
         self.queue.write_texture(
@@ -3294,7 +4022,14 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        // Прозрачный старт кадра: там, где у фонового спрайта
+                        // альфа = 0 (скругленные уголки), проявится стол/окна за ним.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -3303,9 +4038,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            // У плейлиста фон собирается из трёх sprite-срезов (см. rebuild_sprites),
+            // поэтому общий полноэкранный фон здесь не рисуем.
+            if self.kind != WindowKind::Playlist {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if self.sprite_vertices > 0 {
                 pass.set_pipeline(&self.sprite_pipeline);
                 pass.set_vertex_buffer(0, self.sprite_buffer.slice(..));
@@ -3335,5 +4074,79 @@ impl Renderer {
 
     pub fn size(&self) -> PhysicalSize<u32> {
         self.size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_level_covers_zero_to_ten() {
+        let mut display = DisplayState::new();
+        for level in 0..=10u8 {
+            display.volume = f32::from(level) / 10.0;
+            assert_eq!(display.volume_level(), level, "volume {}", display.volume);
+        }
+        // Границы диапазона не должны вылезать за 0..10 даже при мусоре
+        // в значении (например, после загрузки сохранённых настроек).
+        display.volume = -1.0;
+        assert_eq!(display.volume_level(), 0);
+        display.volume = 2.0;
+        assert_eq!(display.volume_level(), 10);
+    }
+
+    #[test]
+    fn volume_steps_snap_to_digit_grid() {
+        assert_eq!(stepped_volume(0.7, 0.1), 0.8);
+        assert_eq!(stepped_volume(0.7, -0.1), 0.6);
+        // Упор в границы: лишние шаги не накапливаются.
+        assert_eq!(stepped_volume(0.0, -0.1), 0.0);
+        assert_eq!(stepped_volume(1.0, 0.1), 1.0);
+
+        // Десять шагов вверх и вниз возвращают ровно в исходное состояние,
+        // хотя 0.1 в float не представимо точно.
+        let mut volume = 0.0;
+        for _ in 0..10 {
+            volume = stepped_volume(volume, 0.1);
+            assert_eq!(volume, (volume * 10.0).round() / 10.0, "volume {volume}");
+        }
+        assert_eq!(volume, 1.0);
+        for _ in 0..10 {
+            volume = stepped_volume(volume, -0.1);
+        }
+        assert_eq!(volume, 0.0);
+    }
+
+    #[test]
+    fn balance_steps_land_on_each_scale_tick() {
+        let mut balance = 0.5;
+        for step in 5..=8u8 {
+            balance = stepped_balance(balance, 0.125);
+            assert_eq!(balance_level_index(balance), usize::from(step));
+        }
+        assert_eq!(balance, 1.0);
+        for step in (0..=7u8).rev() {
+            balance = stepped_balance(balance, -0.125);
+            assert_eq!(balance_level_index(balance), usize::from(step));
+        }
+        assert_eq!(balance, 0.0);
+        // Дальше левого края шкала не уезжает.
+        assert_eq!(stepped_balance(0.0, -0.125), 0.0);
+        assert_eq!(stepped_balance(1.0, 0.125), 1.0);
+    }
+
+    #[test]
+    fn balance_level_index_uses_all_nine_ticks() {
+        for index in 0..BALANCE_LEVEL_X.len() {
+            let balance = index as f32 / 8.0;
+            assert_eq!(balance_level_index(balance), index);
+        }
+        // Центр шкалы — пятая риска (bbox спрайта из PSD).
+        assert_eq!(BALANCE_LEVEL_X[balance_level_index(0.5)], 1892.0);
+        // Значения между рисками притягиваются к ближайшей, а не «висят» между.
+        assert_eq!(balance_level_index(0.175), 1);
+        assert_eq!(balance_level_index(0.56), 4);
+        assert_eq!(balance_level_index(1.5), BALANCE_LEVEL_X.len() - 1);
     }
 }

@@ -13,9 +13,9 @@ anyhow.workspace = true
 env_logger.workspace = true
 log.workspace = true
 pollster.workspace = true
+wgpu.workspace = true
 winit.workspace = true
 wp-core.workspace = true
-wp-platform.workspace = true
 wp-ui.workspace = true
 wp-audio.workspace = true
 rfd = { workspace = true }

@@ -1,30 +1,38 @@
 //! Аудиоплеер на базе rodio (декодирование + вывод).
-//! Поддерживаемые форматы: MP3, FLAC, WAV, OGG Vorbis и другие, которые
-//! умеет декодировать rodio/symphonia.
+//! Поддерживаемые форматы: MP3, FLAC, WAV, OGG Vorbis, MPEG-4 Audio
+//! (`.m4a`/`.mp4`, AAC/ALAC) и другие, которые умеют декодировать
+//! rodio/symphonia. MPEG-4 декодируется напрямую через Symphonia, потому
+//! что rodio не умеет открывать этот контейнер из файла без паники
+//! (см. модуль `symphonia_source`).
 //!
-//! Поведение транспорта повторяет классический Референс:
+//! Поведение транспорта повторяет классический референсный плеер:
 //! * `stop` сбрасывает позицию, а следующий `play` заново открывает трек;
 //! * `pause` — пауза с сохранением позиции, повторный `play` продолжает;
 //! * `seek` действительно перематывает декодер (через `Sink::try_seek`);
 //! * громкость и баланс применяются в DSP-цепочке, а не только в UI;
-//! * VU считается по RMS после EQ/громкости.
+//! * VU считается по RMS после тембра (bass/treble) и громкости: тишина/
+//!   нулевая громкость — стрелка в покое.
 
-use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod eq;
-pub use eq::{
-    Biquad, EQ_BANDS, EQ_CLAMP, EQ_FREQS_ISO, EQ_FREQS_WIN, EQ_Q, EQ_RELEASE_SEC, Equalizer,
-    Limiter,
+mod symphonia_source;
+mod tone;
+pub use tone::{
+    BASS_FREQ_HZ, Biquad, Limiter, LIMITER_RELEASE_SEC, LIMITER_THRESHOLD, SpectrumWindow, Tone,
+    ToneParams, TREBLE_FREQ_HZ, TONE_MAX_DB,
 };
 
 use anyhow::{Context, Result};
 use lofty::{Accessor, AudioFile};
 use log::info;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use symphonia_source::SymphoniaSource;
 
 /// Состояние воспроизведения.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +41,22 @@ pub enum PlaybackState {
     Playing,
     Paused,
 }
+
+/// Нижняя граница шкалы VU (дБ): тихие фрагменты начинают отклонять стрелку.
+/// Переводит пиковый уровень канала в положение стрелки VU (0.0..1.0).
+fn vu_level(peak: f32) -> f32 {
+    if peak <= 1e-5 {
+        return 0.0;
+    }
+    let db = 20.0 * peak.log10();
+    ((db - VU_DB_FLOOR) / (VU_DB_CEIL - VU_DB_FLOOR)).clamp(0.0, 1.0)
+}
+
+const VU_DB_FLOOR: f32 = -45.0;
+/// Верхняя граница шкалы VU (дБ): выше — стрелка у правого упора.
+const VU_DB_CEIL: f32 = 3.0;
+/// Размер окна спектра (моно-сэмплы): UI берёт последние 2048.
+const SPECTRUM_WINDOW_SAMPLES: usize = 8192;
 
 /// Метаданные трека.
 #[derive(Clone, Debug, Default)]
@@ -65,41 +89,69 @@ pub struct AudioPlayer {
     state: Arc<AudioState>,
 }
 
-#[allow(dead_code)]
-struct AudioState {
-    sink: Mutex<Option<Sink>>,
-    output_stream: Mutex<Option<OutputStream>>,
-    stream_handle: Mutex<OutputStreamHandle>,
+/// Аудиогосударство, разделяемое между UI-потоком (только чтение)
+/// и аудио-потоком (чтение + запись). Хранится в `Arc` внутри `AudioPlayer`.
+pub struct AudioState {
+    /// Текущий sink (существует, пока играет трек).
+    pub sink: Mutex<Option<Sink>>,
+    /// Аудиопоток rodio (удерживается живым до выключения звука).
+    pub output_stream: Mutex<Option<OutputStream>>,
+    /// Дескриптор потока (нужен для создания Sink).
+    pub stream_handle: Mutex<OutputStreamHandle>,
 
-    playing: AtomicBool,
-    paused: AtomicBool,
-    loaded: AtomicBool,
+    pub playing: AtomicBool,
+    pub paused: AtomicBool,
+    pub loaded: AtomicBool,
+    /// Последняя попытка открыть трек завершилась ошибкой/паникой декодера.
+    /// Запрещает `play()` автоматически переоткрывать такой файл.
+    pub open_failed: AtomicBool,
 
-    position_secs: Mutex<f64>,
-    position_at_play_start: Mutex<f64>,
-    play_start: Mutex<Option<Instant>>,
-    duration_secs: Mutex<f64>,
+    pub position_secs: Mutex<f64>,
+    pub position_at_play_start: Mutex<f64>,
+    pub play_start: Mutex<Option<Instant>>,
+    pub duration_secs: Mutex<f64>,
 
-    volume_bits: Arc<AtomicU32>,
-    balance_bits: Arc<AtomicU32>,
-    meter_l: Arc<AtomicU32>,
-    meter_r: Arc<AtomicU32>,
+    pub volume_bits: Arc<AtomicU32>,
+    pub balance_bits: Arc<AtomicU32>,
+    pub meter_l: Arc<AtomicU32>,
+    pub meter_r: Arc<AtomicU32>,
 
-    current_path: Mutex<Option<PathBuf>>,
-    current_info: Mutex<Option<TrackInfo>>,
+    pub current_path: Mutex<Option<PathBuf>>,
+    pub current_info: Mutex<Option<TrackInfo>>,
 
-    spectrum_buffer: Arc<Mutex<VecDeque<f32>>>,
-    spectrum_buffer_len: usize,
+    pub spectrum: Arc<SpectrumWindow>,
 
-    /// DSP-цепочка: эквалайзер + лимитер (Референс 10-band AGC).
-    eq: Arc<Mutex<Equalizer>>,
+    /// DSP-цепочка: тембр (bass/treble) + лимитер.
+    /// `tone` обёрнут в `Mutex` — только producer-поток вызывает `process()`.
+    /// UI пишет параметры через `tone_params` (lock-free атомики).
+    pub tone: Arc<Mutex<Tone>>,
+    /// Lock-free runtime-параметры тембра (bass/treble).
+    pub tone_params: Arc<ToneParams>,
 }
+
+// SAFETY: `AudioState` is shared between the audio thread (which owns and
+// operates `OutputStream` / `Sink` / `OutputStreamHandle`) and the UI thread
+// (read-only access via `Mutex`/atomic fields).  `rodio::OutputStream` wraps a
+// `cpal::Stream` whose inner handle is `*mut ()` and is therefore `!Send`.
+// However, in practice the stream is created, used and destroyed entirely
+// within the dedicated audio thread spawned by `AudioDriver`; the UI thread
+// never dereferences or moves the stream itself — it only reads the atomic
+// and Mutex-guarded scalar fields (position, volume, tone params, …).
+// All cross-thread communication goes through the `AudioCmd` channel, and
+// `Mutex` guarantees exclusive access to each resource.  This makes the
+// `unsafe impl` sound for the usage pattern in this crate.
+unsafe impl Send for AudioState {}
+unsafe impl Sync for AudioState {}
 
 impl AudioPlayer {
     #[allow(clippy::arc_with_non_send_sync)]
     /// Создаёт новый пустой аудиоплеер.
     pub fn new() -> Result<Self> {
         let (stream, stream_handle) = OutputStream::try_default().context("output stream")?;
+
+        let tone = Tone::new(44100, 2);
+        let tone_params = tone.params().clone();
+        let tone = Arc::new(Mutex::new(tone));
 
         let state = Arc::new(AudioState {
             sink: Mutex::new(None),
@@ -109,6 +161,7 @@ impl AudioPlayer {
             playing: AtomicBool::new(false),
             paused: AtomicBool::new(true),
             loaded: AtomicBool::new(false),
+            open_failed: AtomicBool::new(false),
 
             position_secs: Mutex::new(0.0),
             position_at_play_start: Mutex::new(0.0),
@@ -123,30 +176,76 @@ impl AudioPlayer {
             current_path: Mutex::new(None),
             current_info: Mutex::new(None),
 
-            spectrum_buffer: Arc::new(Mutex::new(VecDeque::with_capacity(48000 / 2))),
-            spectrum_buffer_len: 48000 / 2,
+            spectrum: Arc::new(SpectrumWindow::new(SPECTRUM_WINDOW_SAMPLES)),
 
-            eq: Arc::new(Mutex::new(Equalizer::new(44100, 2))),
+            tone,
+            tone_params,
         });
 
         Ok(Self { state })
     }
 
-    /// Открывает аудиофайл. Трек встаёт на паузу в начале (как в Референс:
+    /// Открывает аудиофайл. Трек встаёт на паузу в начале (как в референсном плеере:
     /// eject/двойной клик открывает и сразу начинает играть — это делает
     /// вызывающая сторона через `play()`).
+    ///
+    /// Декодеры сторонних форматов иногда паникуют на повреждённых файлах
+    /// (например, rodio/symphonia для M4A с ошибкой seek при инициализации).
+    /// Такая паника не должна убивать аудиопоток: перехватываем её и
+    /// возвращаем обычную ошибку, чтобы плеер мог продолжить работу.
+    /// (MPEG-4 теперь декодируется своим источником и до этого места не
+    /// доходит, но защита остаётся для прочих форматов и битых файлов.)
     pub fn open(&self, path: &Path) -> Result<TrackInfo> {
-        info!("Opening audio file: {}", path.display());
+        match catch_unwind(AssertUnwindSafe(|| self.open_inner(path))) {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "decoder panicked while opening {}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Открывает декодированный источник сэмплов для файла.
+    ///
+    /// MPEG-4 (`.m4a`, `.mp4`, `.m4b`, `.aac`) декодируется напрямую через
+    /// Symphonia: rodio для этого контейнера паникует на инициализации
+    /// (см. модуль `symphonia_source`). Остальные форматы идут проверенным
+    /// путём rodio; если он не справился — пробуем Symphonia как запасной
+    /// вариант (например, файл с неверным расширением).
+    fn open_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>> {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if matches!(extension.as_str(), "m4a" | "m4b" | "mp4" | "aac") {
+            let source = SymphoniaSource::open(path)?;
+            info!("Decoder: Symphonia (MPEG-4)");
+            return Ok(Box::new(source));
+        }
 
         let file = std::fs::File::open(path).with_context(|| format!("open {path:?}"))?;
-        let decoder = Decoder::new(file).with_context(|| format!("decode {path:?}"))?;
-        let source = decoder.convert_samples::<f32>();
+        match Decoder::new(file) {
+            Ok(decoder) => Ok(Box::new(decoder.convert_samples::<f32>())),
+            Err(error) => {
+                log::warn!("rodio failed to open {path:?}: {error:#}; retrying with Symphonia");
+                let source = SymphoniaSource::open(path)
+                    .with_context(|| format!("decode {path:?} (rodio: {error:#})"))?;
+                Ok(Box::new(source))
+            }
+        }
+    }
 
-        let dsp = eq::DspSource::new(
+    fn open_inner(&self, path: &Path) -> Result<TrackInfo> {
+        info!("Opening audio file: {}", path.display());
+
+        let source = Self::open_source(path)?;
+
+        let dsp = tone::DspSource::new(
             source,
-            self.state.eq.clone(),
-            self.state.spectrum_buffer.clone(),
-            self.state.spectrum_buffer_len,
+            self.state.tone.clone(),
+            self.state.spectrum.clone(),
             self.state.volume_bits.clone(),
             self.state.balance_bits.clone(),
             self.state.meter_l.clone(),
@@ -187,15 +286,31 @@ impl AudioPlayer {
         self.state.playing.store(false, Ordering::Relaxed);
         self.state.paused.store(true, Ordering::Relaxed);
         self.state.loaded.store(true, Ordering::Relaxed);
+        self.state.open_failed.store(false, Ordering::Relaxed);
 
         // Старые показания индикаторов не должны «залипать» на новом треке.
         self.state.meter_l.store(0, Ordering::Relaxed);
         self.state.meter_r.store(0, Ordering::Relaxed);
-        if let Ok(mut buf) = self.state.spectrum_buffer.lock() {
-            buf.clear();
-        }
+        self.state.spectrum.clear();
 
         Ok(track_info)
+    }
+
+    /// Фиксирует трек, который не удалось открыть.
+    ///
+    /// Без этого `current_path` оставался бы указывать на предыдущий трек,
+    /// и следующая команда `Play` (она всегда идёт сразу за `Open`) снова
+    /// запускала бы его. Пользователь при этом видел бы, что переключение
+    /// на «сломанный» трек не сработало.
+    fn mark_open_failed(&self, path: &Path) {
+        *self.state.position_secs.lock().unwrap() = 0.0;
+        *self.state.position_at_play_start.lock().unwrap() = 0.0;
+        *self.state.play_start.lock().unwrap() = None;
+        *self.state.duration_secs.lock().unwrap() = 0.0;
+        *self.state.current_path.lock().unwrap() = Some(path.to_path_buf());
+        *self.state.current_info.lock().unwrap() = Some(Self::read_metadata(path));
+        self.state.loaded.store(false, Ordering::Relaxed);
+        self.state.open_failed.store(true, Ordering::Relaxed);
     }
 
     fn read_metadata(path: &Path) -> TrackInfo {
@@ -245,6 +360,9 @@ impl AudioPlayer {
 
     /// Перезагружает текущий трек с начала (после `stop` или конца трека).
     fn reload_current(&self) -> bool {
+        if self.state.open_failed.load(Ordering::Relaxed) {
+            return false;
+        }
         let path = self.state.current_path.lock().unwrap().clone();
         let Some(path) = path else {
             return false;
@@ -320,6 +438,7 @@ impl AudioPlayer {
         *self.state.position_at_play_start.lock().unwrap() = 0.0;
         self.state.meter_l.store(0, Ordering::Relaxed);
         self.state.meter_r.store(0, Ordering::Relaxed);
+        self.state.spectrum.clear();
         info!("Playback: stopped");
     }
 
@@ -345,28 +464,48 @@ impl AudioPlayer {
         }
     }
 
-    /// Дошёл ли трек до конца (Sink опустел).
+    /// Дошёл ли трек до конца (Sink опустел). Только чтение — не изменяет состояние.
+    ///
+    /// В отдельном потоке используйте `check_finished()`, который обновляет
+    /// состояние (playing/paused/loaded) при окончании трека.
     pub fn finished(&self) -> bool {
         if !self.state.playing.load(Ordering::Relaxed) {
             return false;
         }
-        let empty = self
-            .state
-            .sink
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|sink| sink.empty())
-            .unwrap_or(true);
+        let Ok(sink) = self.state.sink.try_lock() else {
+            // Аудиопоток сейчас удерживает лок (открывает новый трек).
+            // Не блокируем UI — считаем, что трек не закончился.
+            return false;
+        };
+        sink.as_ref().map(|sink| sink.empty()).unwrap_or(true)
+    }
+
+    /// Проверяет окончание трека и обновляет состояние (playing/paused/loaded).
+    /// Должен вызываться периодически из аудиопотока.
+    pub fn check_finished(&self) {
+        if !self.state.playing.load(Ordering::Relaxed) {
+            return;
+        }
+        let empty = {
+            let sink_lock = self.state.sink.lock();
+            match sink_lock {
+                Ok(sink) => sink.as_ref().map(|sink| sink.empty()).unwrap_or(true),
+                Err(p) => p
+                    .into_inner()
+                    .as_ref()
+                    .map(|sink| sink.empty())
+                    .unwrap_or(true),
+            }
+        };
         if empty {
-            let duration = self.duration_secs();
+            let duration = self.state.duration_secs.lock().map(|g| *g).unwrap_or(0.0);
             self.state.playing.store(false, Ordering::Relaxed);
             self.state.paused.store(true, Ordering::Relaxed);
             self.state.loaded.store(false, Ordering::Relaxed);
             *self.state.position_secs.lock().unwrap() = duration;
             *self.state.play_start.lock().unwrap() = None;
+            info!("Track ended");
         }
-        empty
     }
 
     /// Устанавливает громкость (0.0..1.0).
@@ -462,56 +601,37 @@ impl AudioPlayer {
     }
 
     // ────────────────────────────────────────────────────────────
-    // Эквалайзер (Референс 10-band + preamp + лимитер)
+    // Тембр (bass/treble + лимитер)
     // ────────────────────────────────────────────────────────────
 
-    /// Включён ли эквалайзер/лимитер.
-    pub fn eq_enabled(&self) -> bool {
-        self.state.eq.lock().unwrap().is_enabled()
+    /// Установить усиление баса в дБ (−12..+12).
+    pub fn set_bass(&self, db: f32) {
+        self.state.tone_params.set_bass(db);
     }
 
-    /// Включить/выключить DSP-цепочку.
-    pub fn set_eq_enabled(&self, enabled: bool) {
-        self.state.eq.lock().unwrap().set_enabled(enabled);
-        info!("EQ: {}", if enabled { "on" } else { "off" });
+    /// Усиление баса в дБ.
+    pub fn bass_db(&self) -> f32 {
+        self.state.tone_params.bass_db()
     }
 
-    /// Установить усиление полосы `band` (0..10) в дБ (−12..12).
-    pub fn set_eq_band_gain(&self, band: usize, db: f32) {
-        self.state.eq.lock().unwrap().set_band_gain(band, db);
+    /// Установить усиление высоких в дБ (−12..+12).
+    pub fn set_treble(&self, db: f32) {
+        self.state.tone_params.set_treble(db);
     }
 
-    /// Усиление полосы `band` в дБ.
-    pub fn eq_band_gain_db(&self, band: usize) -> f32 {
-        self.state.eq.lock().unwrap().band_gain_db(band)
+    /// Усиление высоких в дБ.
+    pub fn treble_db(&self) -> f32 {
+        self.state.tone_params.treble_db()
     }
 
-    /// Усиления всех 10 полос в дБ.
-    pub fn eq_band_gains_db(&self) -> [f32; EQ_BANDS] {
-        self.state.eq.lock().unwrap().band_gains_db()
+    /// Быстрый снимок тембра: (bass, treble) в дБ.
+    pub fn tone_snapshot(&self) -> (f32, f32) {
+        self.state.tone_params.snapshot()
     }
 
-    /// Установить preamp-усиление в дБ.
-    pub fn set_eq_preamp(&self, db: f32) {
-        self.state.eq.lock().unwrap().set_preamp(db);
-    }
-
-    pub fn eq_preamp_db(&self) -> f32 {
-        self.state.eq.lock().unwrap().preamp_db()
-    }
-
-    /// Загрузить пресет Референс `.eq`: `data[0]` — preamp-byte, `data[1..=10]` —
-    /// 10 полос. Байт переводится в дБ через `VALTODB`.
-    pub fn eq_load_preset(&self, data: [i8; 11]) {
-        self.state.eq.lock().unwrap().load_preset(data);
-        info!("EQ: preset loaded");
-    }
-
-    /// Сбросить все полосы и preamp в нейтраль (0 дБ).
-    pub fn eq_reset_flat(&self) {
-        let mut eq = self.state.eq.lock().unwrap();
-        eq.reset_flat();
-        eq.set_enabled(true);
+    /// Сбросить тембр в нейтраль (0 дБ).
+    pub fn tone_reset_flat(&self) {
+        self.state.tone_params.set_all(0.0, 0.0);
     }
 
     /// Метаданные текущего трека (кэшированные).
@@ -525,29 +645,54 @@ impl AudioPlayer {
     }
 
     /// Возвращает сэмплы для спектра (последние N сэмплов, моно, -1.0..1.0).
+    ///
+    /// Последние `max_samples` моно-сэмплов для спектра. Чтение из lock-free
+    /// окна: audio callback ничего не блокирует.
     pub fn spectrum_samples(&self, max_samples: usize) -> Vec<f32> {
-        let buf = self.state.spectrum_buffer.lock().unwrap();
-        let len = buf.len().min(max_samples);
-        if len == 0 {
-            return Vec::new();
-        }
-        let start = buf.len() - len;
-        buf.iter().skip(start).copied().collect()
+        self.state.spectrum.latest(max_samples)
     }
 
-    /// VU-значение (0.0..1.0), отображённое по шкале −20…+5 дБ.
+    /// VU-значение (0.0..1.0), отображённое по шкале −45…+3 дБ.
+    ///
+    /// Шкала шире «печатной» (−20…+5 дБ на циферблате): типичный RMS трека
+    /// около −12 dBFS, и при громкости по умолчанию (0.7) стрелка держится
+    /// в середине шкалы. Метр считается после регулятора громкости, поэтому
+    /// в тишине и при нулевой громкости стрелка остаётся в покое.
     pub fn vu(&self) -> f32 {
+        let (left, right) = self.vu_channels();
+        left.max(right)
+    }
+
+    /// VU-значения (0.0..1.0) отдельно для левого и правого каналов.
+    ///
+    /// Используется двухканальным индикатором: каждая стрелка показывает
+    /// уровень своего канала, поэтому панорама и стерео-эффекты видны
+    /// на обоих приборах независимо.
+    pub fn vu_channels(&self) -> (f32, f32) {
         if self.state() != PlaybackState::Playing {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let left = f32::from_bits(self.state.meter_l.load(Ordering::Relaxed));
         let right = f32::from_bits(self.state.meter_r.load(Ordering::Relaxed));
-        let peak = left.max(right);
-        if peak <= 1e-5 {
-            return 0.0;
+        (vu_level(left), vu_level(right))
+    }
+
+    /// Освобождает `output_stream` и `sink`, чтобы корректно завершить
+    /// аудиоустройство. Вызывается из аудиопотока при остановке.
+    pub fn release_output_stream(&self) {
+        {
+            let sink_lock = self.state.sink.lock();
+            if let Ok(mut slot) = sink_lock
+                && let Some(sink) = slot.take()
+            {
+                sink.stop();
+            }
         }
-        let db = 20.0 * peak.log10();
-        ((db + 20.0) / 25.0).clamp(0.0, 1.0)
+        *self
+            .state
+            .output_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -563,7 +708,300 @@ impl Drop for AudioPlayer {
     }
 }
 
-/// Режим повтора, как у кнопки REPEAT в Референс.
+// ────────────────────────────────────────────────────────────
+// Аудиодрайвер: AudioPlayer в отдельном потоке с каналом команд
+// ────────────────────────────────────────────────────────────
+
+/// Команды для отдельного аудиопотока. Все изменяющие операции
+/// (open, play, pause, stop, seek, тембр) отправляются через канал,
+/// чтобы не блокировать UI‑поток. Состояние чтения (позиция, спектр,
+/// VU‑метры, метаданные) доступно через `AudioDriver::state()`.
+#[derive(Debug)]
+pub enum AudioCmd {
+    /// Открыть файл (асинхронно, не блокирует UI).
+    Open(PathBuf),
+    /// Начать/продолжить воспроизведение.
+    Play,
+    /// Пауза.
+    Pause,
+    /// Остановить и сбросить позицию.
+    Stop,
+    /// Перезапустить текущий трек с начала.
+    Restart,
+    /// Перемотать на `secs` секунд.
+    SeekSecs(f64),
+    /// Установить громкость (0.0..1.0).
+    SetVolume(f32),
+    /// Установить баланс (-1.0..=1.0).
+    SetBalance(f32),
+    /// Установить усиление баса в дБ.
+    SetBass(f32),
+    /// Установить усиление высоких в дБ.
+    SetTreble(f32),
+    /// Установить обе ручки тембра одной командой.
+    SetTone(f32, f32),
+    /// Сбросить тембр в нейтраль (0 дБ).
+    ToneResetFlat,
+    /// Завершить аудиопоток (graceful shutdown).
+    Shutdown,
+}
+
+/// Аудиодрайвер с вынесенным в отдельный поток `AudioPlayer`.
+///
+/// UI‑поток читает состояние через `state()` (Arc<AudioState>) и отправляет
+/// изменяющие команды через канал `cmd_tx`. Это предотвращает блокировку
+/// UI на время загрузки файла, перемотки и других тяжёлых операций.
+pub struct AudioDriver {
+    /// Клон `AudioPlayer` с тем же `Arc<AudioState>` — только для чтения.
+    reader: AudioPlayer,
+    /// Канал команд к аудиопотоку.
+    cmd_tx: mpsc::Sender<AudioCmd>,
+    /// Хэндл потока (хранится для жизни потока до Drop).
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioDriver {
+    /// Создаёт драйвер и запускает аудиопоток.
+    ///
+    /// Аудиопоток создаёт `AudioPlayer`, а затем обрабатывает команды
+    /// из канала. Периодически (каждые ~80 мс) проверяет окончание трека.
+    pub fn new() -> Result<Self> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCmd>();
+        let (init_tx, init_rx) = mpsc::channel::<AudioPlayer>();
+
+        let thread = thread::spawn(move || {
+            let player = match AudioPlayer::new() {
+                Ok(p) => p,
+                Err(error) => {
+                    log::error!("AudioDriver: AudioPlayer init failed: {error:#}");
+                    return;
+                }
+            };
+
+            // Доставляем клон для UI (тот же Arc<AudioState>).
+            let reader = player.clone();
+            if init_tx.send(reader).is_err() {
+                return; // UI уже ушёл.
+            }
+
+            // Главный цикл: обрабатываем команды с таймаутом,
+            // чтобы периодически проверять окончание трека.
+            loop {
+                match cmd_rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(AudioCmd::Shutdown) => {
+                        player.stop();
+                        player.release_output_stream();
+                        break;
+                    }
+                    Ok(cmd) => {
+                        // Декодеры могут паниковать на битых файлах. Паника
+                        // внутри обработчика не должна завершать аудиопоток:
+                        // иначе канал команд закрывается и UI перестаёт
+                        // реагировать на кнопки до перезапуска приложения.
+                        let handled = catch_unwind(AssertUnwindSafe(|| handle_cmd(&player, cmd)));
+                        if handled.is_err() {
+                            log::error!(
+                                "Audio thread: command handler panicked, resetting playback"
+                            );
+                            let _ = catch_unwind(AssertUnwindSafe(|| player.stop()));
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        player.check_finished();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        let reader = init_rx
+            .recv()
+            .context("audio thread did not respond during initialization")?;
+
+        Ok(Self {
+            reader,
+            cmd_tx,
+            thread: Some(thread),
+        })
+    }
+
+    /// Отправляет команду в аудиопоток (неблокирующая операция).
+    pub fn send(&self, cmd: AudioCmd) {
+        if let Err(error) = self.cmd_tx.send(cmd) {
+            log::error!("AudioDriver: command channel disconnected: {error}");
+        }
+    }
+
+    // ─── Методы чтения (делегируются reader) ───
+
+    /// Состояние воспроизведения.
+    pub fn state(&self) -> PlaybackState {
+        self.reader.state()
+    }
+    /// Текущая позиция в секундах.
+    pub fn position_secs(&self) -> f64 {
+        self.reader.position_secs()
+    }
+    /// Длительность трека в секундах.
+    pub fn duration_secs(&self) -> f64 {
+        self.reader.duration_secs()
+    }
+    /// Прогресс воспроизведения (0.0..1.0).
+    pub fn progress(&self) -> f32 {
+        self.reader.progress()
+    }
+    /// Текущая громкость (0.0..1.0).
+    pub fn volume(&self) -> f64 {
+        self.reader.volume()
+    }
+    /// Текущий баланс (-1.0..=1.0).
+    pub fn balance(&self) -> f64 {
+        self.reader.balance()
+    }
+    /// Есть ли загруженный трек.
+    pub fn has_track(&self) -> bool {
+        self.reader.has_track()
+    }
+    /// Путь текущего трека.
+    pub fn current_path(&self) -> Option<PathBuf> {
+        self.reader.current_path()
+    }
+    /// Дошёл ли трек до конца (только чтение).
+    pub fn finished(&self) -> bool {
+        self.reader.finished()
+    }
+    /// Метаданные текущего трека.
+    pub fn track_info(&self) -> TrackInfo {
+        self.reader.track_info()
+    }
+    /// Сэмплы спектра (последние N, моно, -1.0..1.0).
+    pub fn spectrum_samples(&self, max_samples: usize) -> Vec<f32> {
+        self.reader.spectrum_samples(max_samples)
+    }
+    /// VU‑значение (0.0..1.0), максимум по обоим каналам.
+    pub fn vu(&self) -> f32 {
+        self.reader.vu()
+    }
+    /// VU‑значения по каналам (левый, правый), 0.0..1.0.
+    pub fn vu_channels(&self) -> (f32, f32) {
+        self.reader.vu_channels()
+    }
+    /// Усиление баса в дБ.
+    pub fn bass_db(&self) -> f32 {
+        self.reader.bass_db()
+    }
+    /// Усиление высоких в дБ.
+    pub fn treble_db(&self) -> f32 {
+        self.reader.treble_db()
+    }
+    /// Быстрый снимок тембра: (bass, treble) в дБ.
+    pub fn tone_snapshot(&self) -> (f32, f32) {
+        self.reader.tone_snapshot()
+    }
+
+    // ─── Методы изменения (через канал) ───
+
+    /// Открывает файл асинхронно (не блокирует UI).
+    pub fn open(&self, path: &Path) {
+        self.send(AudioCmd::Open(path.to_path_buf()));
+    }
+    /// Начать воспроизведение.
+    pub fn play(&self) {
+        self.send(AudioCmd::Play);
+    }
+    /// Пауза.
+    pub fn pause(&self) {
+        self.send(AudioCmd::Pause);
+    }
+    /// Остановить.
+    pub fn stop(&self) {
+        self.send(AudioCmd::Stop);
+    }
+    /// Перезапустить трек.
+    pub fn restart(&self) {
+        self.send(AudioCmd::Restart);
+    }
+    /// Перемотка (асинхронно).
+    pub fn seek_secs(&self, secs: f64) {
+        self.send(AudioCmd::SeekSecs(secs));
+    }
+    /// Установить громкость (0.0..1.0).
+    pub fn set_volume(&self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0) as f32;
+        self.reader.state.volume_bits.store(volume.to_bits(), Ordering::Relaxed);
+    }
+    /// Установить баланс (-1.0..=1.0).
+    pub fn set_balance(&self, balance: f64) {
+        let balance = balance.clamp(-1.0, 1.0) as f32;
+        self.reader.state.balance_bits.store(balance.to_bits(), Ordering::Relaxed);
+    }
+    /// Установить усиление баса в дБ.
+    pub fn set_bass(&self, db: f32) {
+        self.reader.state.tone_params.set_bass(db);
+    }
+    /// Установить усиление высоких в дБ.
+    pub fn set_treble(&self, db: f32) {
+        self.reader.state.tone_params.set_treble(db);
+    }
+    /// Установить обе ручки тембра одной командой.
+    pub fn set_tone(&self, bass_db: f32, treble_db: f32) {
+        self.reader.state.tone_params.set_all(bass_db, treble_db);
+    }
+    /// Сбросить тембр в нейтраль.
+    pub fn tone_reset_flat(&self) {
+        self.send(AudioCmd::ToneResetFlat);
+    }
+}
+
+/// Обрабатывает одну команду в аудиопотоке.
+fn handle_cmd(player: &AudioPlayer, cmd: AudioCmd) {
+    match cmd {
+        AudioCmd::Open(path) => match player.open(&path) {
+            Ok(info) => log::info!(
+                "Opened: {} ({} kbps, {} Hz, {} ch, {})",
+                info.display_title(),
+                info.bitrate_kbps,
+                info.sample_rate_hz,
+                info.channels,
+                info.format.to_uppercase(),
+            ),
+            Err(error) => {
+                log::error!("Failed to open {}: {error:#}", path.display());
+                player.stop();
+                player.mark_open_failed(&path);
+            }
+        },
+        AudioCmd::Play => player.play(),
+        AudioCmd::Pause => player.pause(),
+        AudioCmd::Stop => player.stop(),
+        AudioCmd::Restart => player.restart(),
+        AudioCmd::SeekSecs(secs) => player.seek_secs(secs),
+        AudioCmd::SetVolume(v) => player.set_volume(v as f64),
+        AudioCmd::SetBalance(b) => player.set_balance(b as f64),
+        AudioCmd::SetBass(db) => player.set_bass(db),
+        AudioCmd::SetTreble(db) => player.set_treble(db),
+        AudioCmd::SetTone(bass, treble) => player.state.tone_params.set_all(bass, treble),
+        AudioCmd::ToneResetFlat => player.tone_reset_flat(),
+        AudioCmd::Shutdown => {}
+    }
+}
+
+impl Default for AudioDriver {
+    fn default() -> Self {
+        Self::new().expect("audio driver init")
+    }
+}
+
+impl Drop for AudioDriver {
+    fn drop(&mut self) {
+        self.send(AudioCmd::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Режим повтора, как у кнопки REPEAT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatMode {
     Off,

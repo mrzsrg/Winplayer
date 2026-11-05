@@ -10,4 +10,6 @@ cpal.workspace = true
 lofty.workspace = true
 log.workspace = true
 rodio = { version = "0.18", features = ["symphonia-isomp4", "symphonia-aac"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "alac", "isomp4"] }
 rfd = { workspace = true }
+wp-core.workspace = true

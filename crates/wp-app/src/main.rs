@@ -1,4 +1,6 @@
-﻿use std::path::{Path, PathBuf};
+#![windows_subsystem = "windows"] // никакого консольного окна терминала при запуске
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,64 +8,86 @@ use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Window, WindowId};
 
-use wp_audio::{AudioPlayer, AudioPlaylist, PlaybackState as AudioPlaybackState, RepeatMode};
-use wp_core::WindowKind;
-use wp_ui::{ButtonAction, PlaylistRow, RenderError, Renderer};
+use wp_audio::{AudioDriver, AudioPlaylist, PlaybackState as AudioPlaybackState, RepeatMode};
+use wp_core::{PL_VISIBLE_ROWS, WindowKind};
+use wp_ui::{ButtonAction, GpuContext, PlaylistRow, RenderError, Renderer};
+
+/// Округление углов окон через DWM (Windows 11).
+/// attribute: DWMWA_WINDOW_CORNER_PREFERENCE = 33, значение: DWMWCP_ROUND = 2.
+#[cfg(target_os = "windows")]
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+
+#[cfg(target_os = "windows")]
+const DWMWCP_ROUND: u32 = 2;
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *const u32,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Делает углы окна скругленными средствами DWM. На системах старше Win 11
+/// атрибут неизвестен и вызов безопасно игнорируется.
+fn apply_rounded_corners(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd: isize = win32.hwnd.get();
+        let preference: u32 = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &preference as *const u32,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
 
 const TICKER_INTERVAL: Duration = Duration::from_millis(400);
 const SPECTRUM_INTERVAL: Duration = Duration::from_millis(30);
-/// Минимальный интервал между синхронизациями EQ из UI в аудио (защита от фризов).
-const EQ_SYNC_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 const CLOCK_INTERVAL: Duration = Duration::from_millis(250);
 const DROP_DELAY: Duration = Duration::from_millis(120);
 const SEEK_THROTTLE: Duration = Duration::from_millis(100);
 
-/// Сколько строк плейлиста помещается в окне (совпадает с wp-ui).
-const PL_VISIBLE_ROWS: usize = 14;
+/// Шаг громкости: одна цифра индикатора «VOL LVL» (0..10).
+const VOLUME_STEP: f32 = 0.1;
+/// Шаг баланса: одна из девяти рисок шкалы (4 шага в каждую сторону от центра).
+const BALANCE_STEP: f32 = 0.125;
+/// Шаг изменения bass/treble в дБ.
+const TONE_STEP_DB: f32 = 2.0;
+/// Задержка перед автоповтором удержания кнопки-регулятора.
+const HOLD_DELAY: Duration = Duration::from_millis(320);
+/// Период автоповтора: удержание VOL/BALANCE/BASS/TREBLE «крутит» ручку.
+const HOLD_REPEAT: Duration = Duration::from_millis(60);
 
-/// Встроенные пресеты эквалайзера (как в Референс): имя, 10 полос в дБ, preamp в дБ.
-const EQ_PRESETS: [(&str, [f32; EQ_BAND_COUNT], f32); 8] = [
-    ("Flat", [0.0; EQ_BAND_COUNT], 0.0),
-    (
-        "Rock",
-        [5.0, 4.0, 2.5, 1.0, -1.0, -1.5, 0.5, 2.0, 3.5, 4.5],
-        -1.5,
-    ),
-    (
-        "Pop",
-        [-1.5, -1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, -1.5],
-        0.0,
-    ),
-    (
-        "Jazz",
-        [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0],
-        0.0,
-    ),
-    (
-        "Classical",
-        [4.0, 3.0, 2.0, 1.0, -0.5, -0.5, 0.0, 1.5, 2.5, 3.5],
-        0.0,
-    ),
-    (
-        "Vocal",
-        [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 2.0, 0.0, -1.0, -2.0],
-        0.0,
-    ),
-    (
-        "Bass",
-        [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        -1.0,
-    ),
-    (
-        "Treble",
-        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 5.0, 6.0],
-        -1.0,
-    ),
-];
+/// События из фоновых потоков (диалоги выбора файлов).
+#[derive(Debug)]
+enum AppEvent {
+    /// Пользователь выбрал файлы; `autoplay_first` — сразу запустить первый.
+    FilesChosen {
+        paths: Vec<PathBuf>,
+        autoplay_first: bool,
+    },
+    /// Диалог закрыт без выбора.
+    DialogClosed,
+}
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wma", "aiff", "aif", "alac",
@@ -133,26 +157,69 @@ struct App {
     next_spectrum: Instant,
     next_clock: Instant,
     modifiers: ModifiersState,
-    audio: AudioPlayer,
+    audio: AudioDriver,
     playlist: AudioPlaylist,
     pending_drops: Vec<PathBuf>,
     drop_deadline: Option<Instant>,
     /// Пути из командной строки, добавляются после создания окон.
     startup_paths: Vec<PathBuf>,
     last_seek: Instant,
-    eq_preset: usize,
+    last_logged_path: Option<PathBuf>,
+    /// Какие окна были видимы до перехода в режим кассеты.
+    kassette_hidden: Vec<WindowKind>,
+    /// Защита от быстрых повторных кликов в режиме кассеты.
+    last_track_change: Instant,
+    /// Кнопка-регулятор, которую пользователь держит нажатой (автоповтор).
+    hold: Option<HoldRepeat>,
+    /// Открыт ли сейчас диалог выбора файлов (второй не запускаем).
+    dialog_open: bool,
+    /// Прокси event loop: диалоги работают в фоновом потоке и возвращают
+    /// результат событием, не блокируя отрисовку и закрытие окон.
+    proxy: EventLoopProxy<AppEvent>,
+    /// Общий GPU-контекст (Instance, Adapter, Device, Queue) на все окна.
+    gpu: GpuContext,
+}
+
+/// Состояние удержания кнопки-регулятора.
+#[derive(Clone, Copy, Debug)]
+struct HoldRepeat {
+    action: ButtonAction,
+    window: WindowId,
+    /// Момент следующего срабатывания автоповтора.
+    next: Instant,
+    /// Был ли уже хотя бы один автоповтор (тогда клик при отпускании не считается).
+    repeated: bool,
+}
+
+impl HoldRepeat {
+    /// Повторяются только ступенчатые регуляторы (громкость/баланс/тембр).
+    fn is_repeatable(action: ButtonAction) -> bool {
+        matches!(
+            action,
+            ButtonAction::VolumeUp
+                | ButtonAction::VolumeDown
+                | ButtonAction::BalanceLeft
+                | ButtonAction::BalanceRight
+                | ButtonAction::BassUp
+                | ButtonAction::BassDown
+                | ButtonAction::TrebleUp
+                | ButtonAction::TrebleDown
+        )
+    }
 }
 
 struct WindowState {
     kind: WindowKind,
     window: Arc<Window>,
     renderer: Renderer,
-    selected_band: usize,
     cursor: PhysicalPosition<f64>,
     scale: f64,
+    /// Логический размер окна (у кассеты зависит от выбранного скина).
+    base_size: [f32; 2],
     drag: Option<WindowDrag>,
     resize: Option<WindowResize>,
-    resize_hover: bool,
+    /// Зона изменения размера под курсором (угол или нижняя грань).
+    resize_hover: Option<ResizeEdge>,
 }
 
 #[derive(Clone)]
@@ -162,17 +229,26 @@ struct WindowDrag {
     moved: bool,
 }
 
+/// За какую грань тянется окно.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeEdge {
+    /// Правый нижний угол: пропорциональное масштабирование (соотношение сторон).
+    Corner,
+    /// Нижняя грань: меняется только высота, ширина остаётся прежней.
+    Bottom,
+}
+
 #[derive(Clone)]
 struct WindowResize {
+    edge: ResizeEdge,
     start_cursor: PhysicalPosition<i32>,
     start_outer: PhysicalPosition<i32>,
     start_size: PhysicalSize<u32>,
-    start_scale: f64,
     attached: Vec<(WindowKind, PhysicalPosition<i32>)>,
 }
 
 impl App {
-    fn new(startup_paths: Vec<PathBuf>) -> Self {
+    fn new(startup_paths: Vec<PathBuf>, gpu: GpuContext, proxy: EventLoopProxy<AppEvent>) -> Self {
         let now = Instant::now();
         Self {
             states: Vec::new(),
@@ -180,13 +256,19 @@ impl App {
             next_spectrum: now + SPECTRUM_INTERVAL,
             next_clock: now + CLOCK_INTERVAL,
             modifiers: ModifiersState::default(),
-            audio: AudioPlayer::new().expect("audio player init"),
+            audio: AudioDriver::new().expect("audio driver init"),
             playlist: AudioPlaylist::new(),
             pending_drops: Vec::new(),
             drop_deadline: None,
             startup_paths,
             last_seek: Instant::now(),
-            eq_preset: 0,
+            last_logged_path: None,
+            kassette_hidden: Vec::new(),
+            last_track_change: Instant::now(),
+            hold: None,
+            dialog_open: false,
+            proxy,
+            gpu,
         }
     }
 
@@ -215,11 +297,6 @@ impl App {
         action: ButtonAction,
     ) {
         match action {
-            ButtonAction::Minimize => {
-                if let Some(state) = self.state_mut(window_id) {
-                    state.window.set_minimized(true);
-                }
-            }
             ButtonAction::Close => {
                 let main = self
                     .states
@@ -231,14 +308,38 @@ impl App {
                     state.window.set_visible(false);
                 }
             }
-            ButtonAction::ToggleEqualizer => self.toggle_window(WindowKind::Equalizer),
-            ButtonAction::TogglePlaylist => self.toggle_window(WindowKind::Playlist),
+            ButtonAction::TogglePlaylist => self.toggle_window(event_loop, WindowKind::Playlist),
+            ButtonAction::ToggleKassette => self.toggle_kassette_mode(event_loop),
+            ButtonAction::ToggleShuffle => {
+                self.toggle_shuffle();
+                if let Some(state) = self.state_mut(window_id) {
+                    state.window.request_redraw();
+                }
+            }
             ButtonAction::Play => self.play_current(),
             ButtonAction::Pause => self.toggle_pause(),
+            ButtonAction::TogglePlayPause => self.toggle_pause(),
             ButtonAction::Stop => self.stop_playback(),
+            ButtonAction::StopEject => {
+                if self.audio.state() == AudioPlaybackState::Stopped {
+                    self.eject_file();
+                } else {
+                    self.stop_playback();
+                }
+            }
             ButtonAction::Previous => self.previous_track(),
             ButtonAction::Next => self.next_track(),
             ButtonAction::Eject => self.eject_file(),
+            ButtonAction::VolumeUp
+            | ButtonAction::VolumeDown
+            | ButtonAction::BalanceLeft
+            | ButtonAction::BalanceRight
+            | ButtonAction::BassUp
+            | ButtonAction::BassDown
+            | ButtonAction::TrebleUp
+            | ButtonAction::TrebleDown => {
+                self.step_control(window_id, action);
+            }
             ButtonAction::PlAdd => self.add_files(),
             ButtonAction::PlRemove => self.remove_selected(),
             ButtonAction::PlSelect => self.select_all(),
@@ -247,30 +348,8 @@ impl App {
                 self.sync_playlist_ui();
                 log::info!("Playlist: sorted by title");
             }
-            ButtonAction::Shuffle => self.toggle_shuffle(),
-            ButtonAction::Repeat => self.cycle_repeat(),
-            ButtonAction::EqOn => {
-                if let Some(state) = self.state_mut(window_id) {
-                    state.renderer.toggle_eq_on();
-                    let on = state.renderer.eq_on();
-                    self.audio.set_eq_enabled(on);
-                }
-            }
-            ButtonAction::EqAuto => {
-                if let Some(state) = self.state_mut(window_id) {
-                    state.renderer.toggle_eq_auto();
-                }
-                log::info!("EQ: auto-gain toggle (not implemented)");
-            }
-            ButtonAction::EqPresets => self.cycle_preset(),
             ButtonAction::PlListOptions => {
                 log::info!("Playlist: list options menu is not implemented yet");
-            }
-            ButtonAction::PlShade => {
-                log::info!("Playlist: shade mode is not implemented yet");
-            }
-            ButtonAction::Settings => {
-                log::info!("Settings dialog is not implemented yet");
             }
         }
         for state in &self.states {
@@ -278,10 +357,34 @@ impl App {
         }
     }
 
-    /// Применяет изменения UI к аудиодвижку (громкость, баланс, seek, EQ).
+    /// Один шаг ступенчатого регулятора (громкость, баланс, bass, treble)
+    /// и сразу же отправка значения в аудиодвижок.
+    ///
+    /// Используется и одиночным кликом, и автоповтором удержания кнопки,
+    /// поэтому шаг везде одинаковый: громкость — 0.1 (одна цифра «VOL LVL»),
+    /// баланс — 1/8 (одна риска шкалы), тембр — 2 дБ.
+    fn step_control(&mut self, window_id: WindowId, action: ButtonAction) {
+        let Some(state) = self.state_mut(window_id) else {
+            return;
+        };
+        match action {
+            ButtonAction::VolumeUp => state.renderer.nudge_volume(VOLUME_STEP),
+            ButtonAction::VolumeDown => state.renderer.nudge_volume(-VOLUME_STEP),
+            ButtonAction::BalanceLeft => state.renderer.nudge_balance(-BALANCE_STEP),
+            ButtonAction::BalanceRight => state.renderer.nudge_balance(BALANCE_STEP),
+            ButtonAction::BassUp => state.renderer.nudge_bass(TONE_STEP_DB),
+            ButtonAction::BassDown => state.renderer.nudge_bass(-TONE_STEP_DB),
+            ButtonAction::TrebleUp => state.renderer.nudge_treble(TONE_STEP_DB),
+            ButtonAction::TrebleDown => state.renderer.nudge_treble(-TONE_STEP_DB),
+            _ => return,
+        }
+        self.sync_ui_to_audio(window_id, false);
+    }
+
+    /// Применяет изменения UI к аудиодвижку (громкость, баланс, seek, тембр).
     fn sync_ui_to_audio(&mut self, window_id: WindowId, force_seek: bool) {
         let can_seek = force_seek || self.last_seek.elapsed() >= SEEK_THROTTLE;
-        let (kind, volume, balance, seek, bands, preamp, eq_on) = {
+        let (kind, volume, balance, seek, bass, treble) = {
             let Some(state) = self.state_mut(window_id) else {
                 return;
             };
@@ -293,47 +396,57 @@ impl App {
             } else {
                 None
             };
-            let bands = state.renderer.eq_bands_normalized();
-            let preamp = state.renderer.preamp_normalized();
-            let eq_on = state.renderer.eq_on();
-            (kind, volume, balance, seek, bands, preamp, eq_on)
+            let bass = state.renderer.bass_db() as f64;
+            let treble = state.renderer.treble_db() as f64;
+            (kind, volume, balance, seek, bass, treble)
         };
         match kind {
             WindowKind::Main => {
                 self.audio.set_volume(volume);
                 self.audio.set_balance(balance);
+                self.audio.set_tone(bass as f32, treble as f32);
                 if let Some(seek) = seek {
                     let duration = self.audio.duration_secs();
                     self.audio.seek_secs(seek as f64 * duration);
                     self.last_seek = Instant::now();
                 }
             }
-            WindowKind::Equalizer => {
-                for (index, value) in bands.iter().enumerate() {
-                    self.audio
-                        .set_eq_band_gain(index, (value * 2.0 - 1.0) * 12.0);
-                }
-                self.audio.set_eq_preamp((preamp * 2.0 - 1.0) * 12.0);
-                self.audio.set_eq_enabled(eq_on);
-            }
             WindowKind::Playlist => {}
+            WindowKind::Kassette => {}
         }
     }
 
-    /// Синхронизирует параметры эквалайзера из аудиодвижка обратно в UI.
-    ///
-    /// Это необходимо потому что `sync_ui_to_audio` односторонний (UI→Audio),
-    /// поэтому если EQ параметры были изменены через `cycle_preset` или другие
-    /// пути, UI никогда не узнает об этом.
+    /// Синхронизирует тембр из аудиодвижка обратно в UI.
     fn sync_audio_to_ui(&mut self) {
-        let gains = self.audio.eq_band_gains_db();
-        let preamp = self.audio.eq_preamp_db();
-        let eq_on = self.audio.eq_enabled();
+        let (bass, treble) = self.audio.tone_snapshot();
         for state in &mut self.states {
-            if state.kind == WindowKind::Equalizer {
-                state.renderer.set_eq_bands_db(&gains);
-                state.renderer.set_preamp_db(preamp);
-                state.renderer.set_eq_on(eq_on);
+            if state.kind == WindowKind::Main {
+                state.renderer.set_tone_from_audio(bass as f64, treble as f64);
+            }
+        }
+
+        // Асинхронный open() означает, что track_info ещё недоступен сразу.
+        // Логируем метаданные, когда путь сменится, и синхронизируем UI
+        // (тикер/название/позиция) — sync_track_ui проверяет изменение пути
+        // и не перестраивает лишний раз, поэтому безопасно вызвать каждые 250 мс.
+        if self.audio.has_track() {
+            let new_path = self.audio.current_path();
+            if new_path != self.last_logged_path {
+                self.last_logged_path = new_path.clone();
+                if let Some(path) = &new_path {
+                    let info = self.audio.track_info();
+                    log::info!(
+                        "Opened: {} ({} kbps, {} Hz, {} ch, {})",
+                        path.display(),
+                        info.bitrate_kbps,
+                        info.sample_rate_hz,
+                        info.channels,
+                        info.format.to_uppercase(),
+                    );
+                }
+                // Путь сменился — обновляем бегущую строку и метаданные
+                // (track_info становится доступным после асинхронного open()).
+                self.sync_track_ui();
             }
         }
     }
@@ -352,30 +465,16 @@ impl App {
         };
         log::info!("open_entry: index={index} path={}", entry.path.display());
         self.playlist.select(index);
-        match self.audio.open(&entry.path) {
-            Ok(info) => {
-                log::info!(
-                    "Opened: {} ({} kbps, {} Hz, {} ch, {})",
-                    entry.display_title(),
-                    info.bitrate_kbps,
-                    info.sample_rate_hz,
-                    info.channels,
-                    info.format.to_uppercase(),
-                );
-                if autoplay {
-                    self.audio.play();
-                    log::info!("Playback started for {}", entry.display_title());
-                }
-                self.sync_playlist_ui();
-                self.sync_track_ui();
-                self.set_playback_ui();
-            }
-            Err(error) => {
-                log::error!("Failed to open {}: {error:#}", entry.path.display());
-                self.audio.stop();
-                self.set_playback_ui();
-            }
+        // Отправляем асинхронную команду на аудиопоток.
+        self.audio.open(&entry.path);
+        self.last_logged_path = None; // Сбрасываем, чтобы залогировать при смене трека.
+        if autoplay {
+            self.audio.play();
+            log::info!("Playback started for {}", entry.display_title());
         }
+        self.sync_playlist_ui();
+        self.sync_track_ui();
+        self.set_playback_ui();
     }
 
     fn play_current(&mut self) {
@@ -408,10 +507,19 @@ impl App {
         }
     }
 
+    /// Минимальный интервал между переключениями треков (защита от спама кликами в кассетном режиме).
+    const TRACK_CHANGE_MIN_INTERVAL_MS: u64 = 150;
+
     fn next_track(&mut self) {
         if self.playlist.is_empty() {
             return;
         }
+        // Защита от быстрых повторных кликов в режиме кассеты.
+        if self.last_track_change.elapsed().as_millis() < Self::TRACK_CHANGE_MIN_INTERVAL_MS as u128
+        {
+            return;
+        }
+        self.last_track_change = Instant::now();
         let advanced = self.playlist.next_manual().is_some();
         if advanced {
             let index = self.playlist.current_index().unwrap_or(0);
@@ -422,7 +530,13 @@ impl App {
     }
 
     fn previous_track(&mut self) {
-        // Как в Референс: если трек играет дольше 3 секунд — начинаем его заново.
+        // Защита от быстрых повторных кликов в режиме кассеты.
+        if self.last_track_change.elapsed().as_millis() < Self::TRACK_CHANGE_MIN_INTERVAL_MS as u128
+        {
+            return;
+        }
+        self.last_track_change = Instant::now();
+        // Как в референсном плеере: если трек играет дольше 3 секунд — начинаем его заново.
         if self.audio.has_track() && self.audio.position_secs() > 3.0 {
             self.audio.restart();
             self.set_playback_ui();
@@ -439,27 +553,48 @@ impl App {
     }
 
     fn eject_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Audio files",
-                &["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac"],
-            )
-            .pick_file()
-        {
-            self.add_paths(&[path], true);
-        }
+        // Как и в REFERENCE: в окне «Открытие» можно выделить несколько треков
+        // (Ctrl/Shift) — они добавляются в плейлист, первый запускается.
+        self.pick_files_async(true);
     }
 
     fn add_files(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new()
-            .add_filter(
-                "Audio files",
-                &["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac"],
-            )
-            .pick_files()
-        {
-            self.add_paths(&paths, false);
+        self.pick_files_async(false);
+    }
+
+    /// Открывает системный диалог выбора файлов в фоновом потоке.
+    ///
+    /// Раньше диалог вызывался синхронно на потоке event loop: пока он был
+    /// открыт, окно не перерисовывалось и не закрывалось (плеер «зависал»).
+    /// Теперь результат приходит событием [`AppEvent`], а цикл событий
+    /// продолжает работать.
+    fn pick_files_async(&mut self, autoplay_first: bool) {
+        if self.dialog_open {
+            log::info!("File dialog is already open, ignoring request");
+            return;
         }
+        self.dialog_open = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "Audio files",
+                    &[
+                        "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac",
+                    ],
+                )
+                .pick_files();
+            let event = match picked {
+                Some(paths) => AppEvent::FilesChosen {
+                    paths,
+                    autoplay_first,
+                },
+                None => AppEvent::DialogClosed,
+            };
+            if proxy.send_event(event).is_err() {
+                log::warn!("Failed to send file dialog result: event loop is closed");
+            }
+        });
     }
 
     fn add_paths(&mut self, paths: &[PathBuf], autoplay_first: bool) {
@@ -491,8 +626,8 @@ impl App {
     }
 
     fn remove_selected(&mut self) {
-        // Удаляем только явно выделенные строки. Раньше при пустом выделении
-        // удалялся текущий трек — повторные нажатия REM стирали весь плейлист.
+        // Удаляем только явно выделенные строки: пустое выделение — no-op,
+        // иначе повторные нажатия REM удаляют текущий трек и стирают плейлист.
         let indices = self
             .states
             .iter()
@@ -540,8 +675,11 @@ impl App {
     fn toggle_shuffle(&mut self) {
         let next = !self.playlist.shuffle();
         self.playlist.set_shuffle(next);
-        if let Some(main) = self.main_mut() {
-            main.renderer.set_shuffle(next);
+        // Подсветка кнопки RANDOM должна показывать реальное состояние
+        // случайного порядка, поэтому флаг пробрасываем во все окна.
+        for state in &mut self.states {
+            state.renderer.set_shuffle(next);
+            state.window.request_redraw();
         }
         log::info!("Shuffle: {}", if next { "on" } else { "off" });
     }
@@ -549,30 +687,7 @@ impl App {
     fn cycle_repeat(&mut self) {
         let mode = self.playlist.repeat().cycle();
         self.playlist.set_repeat(mode);
-        if let Some(main) = self.main_mut() {
-            main.renderer.set_repeat(mode.is_on());
-        }
         log::info!("Repeat: {mode:?}");
-    }
-
-    fn cycle_preset(&mut self) {
-        self.eq_preset = (self.eq_preset + 1) % EQ_PRESETS.len();
-        let (name, bands, preamp) = EQ_PRESETS[self.eq_preset];
-        if let Some(state) = self
-            .states
-            .iter_mut()
-            .find(|state| state.kind == WindowKind::Equalizer)
-        {
-            state.renderer.set_eq_bands_db(&bands);
-            state.renderer.set_preamp_db(preamp);
-            state.renderer.set_eq_on(true);
-        }
-        for (index, gain) in bands.iter().enumerate() {
-            self.audio.set_eq_band_gain(index, *gain);
-        }
-        self.audio.set_eq_preamp(preamp);
-        self.audio.set_eq_enabled(true);
-        log::info!("EQ preset: {name}");
     }
 
     fn sync_playlist_ui(&mut self) {
@@ -603,6 +718,7 @@ impl App {
         let balance = self.audio.balance();
         let position = self.audio.position_secs();
         let duration = self.audio.duration_secs();
+        let (bass, treble) = self.audio.tone_snapshot();
         if let Some(main) = self.main_mut() {
             main.renderer.set_track_info(
                 &info.format,
@@ -613,7 +729,158 @@ impl App {
             main.renderer.set_ticker_text(&title);
             main.renderer.set_mix_from_audio(volume, balance);
             main.renderer.set_seek_from_audio(position, duration);
+            main.renderer.set_tone_from_audio(bass as f64, treble as f64);
         }
+        self.sync_kassette_title(&title);
+    }
+
+    /// Обновляет название трека на этикетке кассеты. Если трек сменился,
+    /// визуализация кассеты выбирается случайно, а окно подгоняется под
+    /// пропорции нового скина.
+    fn sync_kassette_title(&mut self, title: &str) {
+        let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.kind == WindowKind::Kassette)
+        else {
+            return;
+        };
+        if !state.renderer.set_kassette_title(title) {
+            return;
+        }
+        if let Some(name) = state.renderer.kassette_skin_name() {
+            state
+                .window
+                .set_title(&format!("{} — {name}", WindowKind::Kassette.title()));
+        }
+        if let Some(base) = state.renderer.kassette_base_size() {
+            state.base_size = base;
+            let dpi = state.window.scale_factor();
+            let target = PhysicalSize::new(
+                (base[0] as f64 * dpi * state.scale).round().max(1.0) as u32,
+                (base[1] as f64 * dpi * state.scale).round().max(1.0) as u32,
+            );
+            let _ = state.window.request_inner_size(target);
+            state.window.request_redraw();
+        }
+    }
+
+    /// Переключает минималистичный режим: все окна скрываются, показывается
+    /// кассета. Повторный вызов (или правый клик по кассете) возвращает всё
+    /// как было.
+    fn toggle_kassette_mode(&mut self, event_loop: &ActiveEventLoop) {
+        let active = self.states.iter().any(|state| {
+            state.kind == WindowKind::Kassette && state.window.is_visible() == Some(true)
+        });
+        if active {
+            self.exit_kassette_mode();
+        } else {
+            self.enter_kassette_mode(event_loop);
+        }
+    }
+
+    fn enter_kassette_mode(&mut self, event_loop: &ActiveEventLoop) {
+        if !self
+            .states
+            .iter()
+            .any(|state| state.kind == WindowKind::Kassette)
+        {
+            match create_state(event_loop, &self.gpu, WindowKind::Kassette) {
+                Ok(state) => self.states.push(state),
+                Err(error) => {
+                    log::error!("failed to create kassette window: {error:#}");
+                    return;
+                }
+            }
+        }
+
+        // Запоминаем, какие окна были открыты, чтобы вернуть их обратно.
+        self.kassette_hidden = self
+            .states
+            .iter()
+            .filter(|state| {
+                state.kind != WindowKind::Kassette && state.window.is_visible() == Some(true)
+            })
+            .map(|state| state.kind)
+            .collect();
+
+        let main_rect = self.rect_of(WindowKind::Main);
+        let title = self.audio.track_info().display_title();
+        if let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.kind == WindowKind::Kassette)
+        {
+            state.renderer.set_kassette_title(&title);
+            if let Some(name) = state.renderer.kassette_skin_name() {
+                state
+                    .window
+                    .set_title(&format!("{} — {name}", WindowKind::Kassette.title()));
+            }
+            if let Some(base) = state.renderer.kassette_base_size() {
+                state.base_size = base;
+            }
+            let dpi = state.window.scale_factor();
+            let width = (state.base_size[0] as f64 * dpi * state.scale)
+                .round()
+                .max(1.0) as u32;
+            let height = (state.base_size[1] as f64 * dpi * state.scale)
+                .round()
+                .max(1.0) as u32;
+            let _ = state
+                .window
+                .request_inner_size(PhysicalSize::new(width, height));
+
+            if let Some(main) = main_rect {
+                let x = main[0] + ((main[2] - main[0]) - width as i32) / 2;
+                let y = main[1] + ((main[3] - main[1]) - height as i32) / 2;
+                state.window.set_outer_position(PhysicalPosition::new(x, y));
+            }
+
+            state.window.set_visible(true);
+            state.window.focus_window();
+            state.window.request_redraw();
+        }
+        for state in &self.states {
+            if state.kind != WindowKind::Kassette {
+                state.window.set_visible(false);
+            }
+        }
+        // Кнопка KASSETTE в главном окне остаётся подсвеченной, пока режим включён.
+        if let Some(main) = self.main_mut() {
+            main.renderer.set_kassette_mode(true);
+            main.window.request_redraw();
+        }
+        log::info!("kassette mode: on");
+    }
+
+    fn exit_kassette_mode(&mut self) {
+        if let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.kind == WindowKind::Kassette)
+        {
+            state.window.set_visible(false);
+        }
+        let mut restore = std::mem::take(&mut self.kassette_hidden);
+        if restore.is_empty() {
+            restore.push(WindowKind::Main);
+        }
+        for kind in restore {
+            if let Some(state) = self.states.iter_mut().find(|state| state.kind == kind) {
+                state.window.set_visible(true);
+                state.window.request_redraw();
+                if kind == WindowKind::Main {
+                    state.window.focus_window();
+                }
+            }
+        }
+        // Кассетный режим выключен — гасим подсветку кнопки KASSETTE.
+        if let Some(main) = self.main_mut() {
+            main.renderer.set_kassette_mode(false);
+            main.window.request_redraw();
+        }
+        log::info!("kassette mode: off");
     }
 
     fn set_playback_ui(&mut self) {
@@ -654,6 +921,7 @@ impl App {
         log::info!("No more tracks, stopping playback");
         self.audio.stop();
         self.set_playback_ui();
+        self.sync_track_ui();
     }
 
     fn process_dropped_files(&mut self, now: Instant) {
@@ -672,12 +940,54 @@ impl App {
         self.add_paths(&paths, true);
     }
 
-    fn toggle_window(&mut self, kind: WindowKind) {
+    fn toggle_window(&mut self, event_loop: &ActiveEventLoop, kind: WindowKind) {
         if let Some(state) = self.states.iter_mut().find(|state| state.kind == kind) {
             let show = state.window.is_visible() != Some(true);
             state.window.set_visible(show);
             if show {
                 state.window.request_redraw();
+            }
+        } else {
+            // Ленивое создание окна при первом показе: не тратим время на
+            // инициализацию WGPU и загрузку спрайтов при холодном старте.
+            match create_state(event_loop, &self.gpu, kind) {
+                Ok(mut state) => {
+                    if let Err(error) = state.renderer.render() {
+                        log::warn!(
+                            "first render for {} failed: {error:?}",
+                            kind.title()
+                        );
+                    }
+                    state.window.set_visible(true);
+                    state.window.request_redraw();
+                    self.states.push(state);
+                    if kind == WindowKind::Playlist {
+                        // Окно плейлиста создаётся лениво, и треки, добавленные
+                        // до его открытия (аргументы запуска, drag & drop на
+                        // главное окно), иначе не попадали в свежий рендерер —
+                        // список выглядел пустым.
+                        self.sync_playlist_ui();
+                        if let Some(state) = self.states.iter_mut().find(|state| state.kind == kind)
+                        {
+                            if let Some(current) = self.playlist.current_index() {
+                                state.renderer.select_row(current);
+                            }
+                            state.window.request_redraw();
+                        }
+                    }
+                }
+                Err(error) => log::error!("failed to create {}: {error:#}", kind.title()),
+            }
+        }
+        // Кнопка PLAYLIST главного окна светится, пока список открыт.
+        if kind == WindowKind::Playlist {
+            let visible = self
+                .states
+                .iter()
+                .any(|state| state.kind == kind && state.window.is_visible() == Some(true));
+            if let Some(main) = self.main_mut() {
+                main.renderer.set_playlist_visible(visible);
+                main.window.request_redraw();
             }
         }
     }
@@ -708,7 +1018,7 @@ impl App {
         };
         let scale = scale.clamp(SCALE_MIN, SCALE_MAX);
         let dpi = state.window.scale_factor();
-        let [base_width, base_height] = state.kind.base_size();
+        let [base_width, base_height] = state.base_size;
         let width = (base_width as f64 * dpi * scale).round().max(1.0) as u32;
         let height = (base_height as f64 * dpi * scale).round().max(1.0) as u32;
         let target = PhysicalSize::new(width, height);
@@ -787,7 +1097,7 @@ impl App {
         }
     }
 
-    fn begin_window_resize(&mut self, window_id: WindowId) {
+    fn begin_window_resize(&mut self, window_id: WindowId, edge: ResizeEdge) {
         let Some(index) = self.state_index(window_id) else {
             return;
         };
@@ -804,7 +1114,6 @@ impl App {
             )
         });
         let start_size = self.states[index].window.inner_size();
-        let start_scale = self.states[index].scale;
         let group = self.attached_group(kind);
         let mut attached = Vec::new();
         for member in group {
@@ -818,14 +1127,17 @@ impl App {
             }
         }
         self.states[index].resize = Some(WindowResize {
+            edge,
             start_cursor,
             start_outer: outer,
             start_size,
-            start_scale,
             attached,
         });
         self.states[index].window.focus_window();
-        self.states[index].window.set_cursor(CursorIcon::NwseResize);
+        self.states[index].window.set_cursor(match edge {
+            ResizeEdge::Corner => CursorIcon::NwseResize,
+            ResizeEdge::Bottom => CursorIcon::NsResize,
+        });
     }
 
     fn resize_window_move(&mut self, window_id: WindowId) {
@@ -844,18 +1156,60 @@ impl App {
         if dx == 0 && dy == 0 {
             return;
         }
-        let scale = Self::dragged_scale(
-            resize.start_size.width,
-            resize.start_size.height,
-            dx,
-            dy,
-            resize.start_scale,
-        );
-        let kind = self.states[index].kind;
         let dpi = self.states[index].window.scale_factor();
-        let [base_width, base_height] = kind.base_size();
-        let width = (base_width as f64 * dpi * scale).round().max(1.0) as u32;
-        let height = (base_height as f64 * dpi * scale).round().max(1.0) as u32;
+        let [base_width, base_height] = self.states[index].base_size;
+
+        if resize.edge == ResizeEdge::Bottom {
+            // Нижняя грань: меняется только высота. Ширина и левый верхний
+            // угол окна остаются прежними, поэтому окно можно и сжимать,
+            // и растягивать по вертикали.
+            let min_height = (base_height as f64 * dpi * SCALE_MIN).round().max(1.0) as i64;
+            let max_height = (base_height as f64 * dpi * SCALE_MAX).round().max(1.0) as i64;
+            let height =
+                (resize.start_size.height as i64 + dy as i64).clamp(min_height, max_height) as u32;
+            let target = PhysicalSize::new(resize.start_size.width, height);
+            if self.states[index].window.inner_size() == target {
+                return;
+            }
+            let _ = self.states[index].window.request_inner_size(target);
+            self.states[index]
+                .window
+                .set_outer_position(resize.start_outer);
+            self.states[index].window.request_redraw();
+
+            let delta_height = height as i32 - resize.start_size.height as i32;
+            let bottom = resize.start_outer.y + resize.start_size.height as i32;
+            for (member, start_position) in &resize.attached {
+                // Сдвигаем только соседей, приклеенных снизу.
+                if start_position.y < bottom - 2 {
+                    continue;
+                }
+                if let Some(state) = self.states.iter().find(|state| state.kind == *member) {
+                    state.window.set_outer_position(PhysicalPosition::new(
+                        start_position.x,
+                        start_position.y + delta_height,
+                    ));
+                }
+            }
+            return;
+        }
+
+        // Правый нижний угол: пропорционально масштабируем текущий размер
+        // окна. Если высота до этого менялась нижней гранью, пропорции
+        // сохраняются (без скачка к исходному соотношению сторон).
+        let start_width = resize.start_size.width.max(1) as f64;
+        let start_height = resize.start_size.height.max(1) as f64;
+        let min_width = base_width as f64 * dpi * SCALE_MIN;
+        let min_height = base_height as f64 * dpi * SCALE_MIN;
+        let max_width = base_width as f64 * dpi * SCALE_MAX;
+        let max_height = base_height as f64 * dpi * SCALE_MAX;
+        let factor_min = (min_width / start_width).max(min_height / start_height);
+        let factor_max = (max_width / start_width).min(max_height / start_height);
+        let rel = (dx as f64 / start_width + dy as f64 / start_height) / 2.0;
+        let factor = (1.0 + rel).max(factor_min).min(factor_max);
+        let width = (start_width * factor).round().max(1.0) as u32;
+        let height = (start_height * factor).round().max(1.0) as u32;
+        let scale = (width as f64 / (base_width as f64 * dpi)).clamp(SCALE_MIN, SCALE_MAX);
         let target = PhysicalSize::new(width, height);
         if self.states[index].scale == scale && self.states[index].window.inner_size() == target {
             return;
@@ -901,23 +1255,23 @@ impl App {
         if self.states[index].resize.take().is_none() {
             return;
         }
-        self.states[index].window.set_cursor(CursorIcon::Default);
-        self.states[index].window.request_redraw();
-    }
-
-    /// Новый масштаб при перетаскивании нижнего правого угла.
-    /// Соотношение сторон фиксировано (§5.1): меняется только s.
-    fn dragged_scale(
-        start_width: u32,
-        start_height: u32,
-        dx: i32,
-        dy: i32,
-        start_scale: f64,
-    ) -> f64 {
-        let rel_x = dx as f64 / start_width.max(1) as f64;
-        let rel_y = dy as f64 / start_height.max(1) as f64;
-        let rel = (rel_x + rel_y) / 2.0;
-        (start_scale * (1.0 + rel)).clamp(SCALE_MIN, SCALE_MAX)
+        // После отпускания мышь обычно остаётся на той же грани — сразу
+        // выставляем правильный курсор, не дожидаясь следующего CursorMoved.
+        let state = &mut self.states[index];
+        let zone = resize_zone(
+            state.kind,
+            state.window.inner_size(),
+            state.scale,
+            state.window.scale_factor(),
+            state.cursor,
+        );
+        state.resize_hover = zone;
+        state.window.set_cursor(match zone {
+            Some(ResizeEdge::Corner) => CursorIcon::NwseResize,
+            Some(ResizeEdge::Bottom) => CursorIcon::NsResize,
+            None => CursorIcon::Default,
+        });
+        state.window.request_redraw();
     }
 
     fn move_group(&mut self, group: &[WindowKind], dx: i32, dy: i32) {
@@ -1032,27 +1386,48 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppEvent> for App {
+    /// Результат диалога выбора файлов, пришедший из фонового потока.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::FilesChosen {
+                paths,
+                autoplay_first,
+            } => {
+                self.dialog_open = false;
+                log::info!("File dialog: {} path(s) chosen", paths.len());
+                self.add_paths(&paths, autoplay_first);
+                for state in &self.states {
+                    state.window.request_redraw();
+                }
+            }
+            AppEvent::DialogClosed => {
+                self.dialog_open = false;
+                log::info!("File dialog closed without selection");
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.states.is_empty() {
             return;
         }
-        for kind in [
-            WindowKind::Main,
-            WindowKind::Equalizer,
-            WindowKind::Playlist,
-        ] {
-            match create_state(event_loop, kind) {
-                Ok(mut state) => {
-                    if let Err(error) = state.renderer.render() {
-                        log::warn!("first render for {} failed: {error:?}", kind.title());
-                    }
-                    state.window.set_visible(true);
-                    state.window.request_redraw();
-                    self.states.push(state);
+        // При старте создаём только главное окно. Остальные (плейлист,
+        // кассета) инициализируются лениво при первом показе —
+        // это сильно ускоряет холодный запуск.
+        match create_state(event_loop, &self.gpu, WindowKind::Main) {
+            Ok(mut state) => {
+                if let Err(error) = state.renderer.render() {
+                    log::warn!(
+                        "first render for {} failed: {error:?}",
+                        WindowKind::Main.title()
+                    );
                 }
-                Err(error) => log::error!("failed to create {}: {error:#}", kind.title()),
+                state.window.set_visible(true);
+                state.window.request_redraw();
+                self.states.push(state);
             }
+            Err(error) => log::error!("failed to create {}: {error:#}", WindowKind::Main.title()),
         }
         if self.states.is_empty() {
             event_loop.exit();
@@ -1062,7 +1437,6 @@ impl ApplicationHandler for App {
         self.next_ticker = now + TICKER_INTERVAL;
         self.next_spectrum = now + SPECTRUM_INTERVAL;
         self.next_clock = now + CLOCK_INTERVAL;
-        self.audio.set_eq_enabled(true);
         self.sync_playlist_ui();
         self.sync_track_ui();
         self.set_playback_ui();
@@ -1080,6 +1454,21 @@ impl ApplicationHandler for App {
         self.process_dropped_files(now);
         self.handle_track_end();
 
+        // Автоповтор удержания кнопки-регулятора: пока кнопка нажата,
+        // значение продолжает шагать (VOL/BALANCE/BASS/TREBLE).
+        let mut repeat = None;
+        if let Some(hold) = self.hold.as_mut()
+            && now >= hold.next
+        {
+            hold.next = now + HOLD_REPEAT;
+            hold.repeated = true;
+            repeat = Some((hold.window, hold.action));
+        }
+        if let Some((window, action)) = repeat {
+            self.step_control(window, action);
+            redraw = true;
+        }
+
         if now >= self.next_ticker {
             for state in &mut self.states {
                 state.renderer.advance_ticker();
@@ -1089,35 +1478,21 @@ impl ApplicationHandler for App {
         }
         if now >= self.next_spectrum {
             let samples = self.audio.spectrum_samples(2048);
-            let vu = self.audio.vu();
+            let (vu_left, vu_right) = self.audio.vu_channels();
             if let Some(main) = self.main_mut() {
-                main.renderer.update_audio_spectrum(&samples, vu);
+                main.renderer
+                    .update_audio_spectrum(&samples, vu_left, vu_right);
+            }
+            // Катушки кассеты крутятся только во время воспроизведения.
+            let playing = self.audio.state() == AudioPlaybackState::Playing;
+            let dt = SPECTRUM_INTERVAL.as_secs_f32();
+            for state in &mut self.states {
+                if state.kind == WindowKind::Kassette && state.window.is_visible() == Some(true) {
+                    state.renderer.advance_kassette(dt, playing);
+                }
             }
             redraw = true;
             self.next_spectrum = now + SPECTRUM_INTERVAL;
-        }
-        // UI→Audio sync: сразу после ticker/spectrum checks, ПЕРЕД Audio→UI sync.
-        // Throttled, чтобы не причинять фризов аудиопотока при частых тиках.
-        // Важен порядок: UI→Audio sync идёт раньше Audio→UI sync, иначе
-        // sync_audio_to_ui перезапишет значения EQ обратно в UI.
-        let has_dragging = self
-            .states
-            .iter()
-            .any(|state| state.renderer.is_dragging_slider());
-        let pending: Vec<WindowId> = self
-            .states
-            .iter_mut()
-            .filter_map(|state| {
-                if state.renderer.take_pending_sync_throttled(EQ_SYNC_INTERVAL) {
-                    Some(state.window.id())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for window_id in pending {
-            self.sync_ui_to_audio(window_id, false);
-            redraw = true;
         }
         if now >= self.next_clock {
             let position = self.audio.position_secs();
@@ -1128,13 +1503,13 @@ impl ApplicationHandler for App {
                 main.renderer.set_seek_from_audio(position, duration);
                 main.renderer.set_mix_from_audio(volume, balance);
             }
-            // Обратная синхронизация EQ: параметры могут меняться через
-            // `cycle_preset()` или другие окна; UI должен видеть актуальные значения.
-            // Пропускаем, если пользователь сейчас тащит ползунок — иначе UI
-            // «проскальзывает» обратно к старому значению.
-            if !has_dragging {
-                self.sync_audio_to_ui();
-            }
+            // Обратная синхронизация тембра: значения могут меняться из
+            // аудиопотока/клавиатуры — UI должен видеть актуальные ручки.
+            self.sync_audio_to_ui();
+            // Обновляем playback state (Playing/Paused/Stopped) — без этого
+            // UI-индикаторы (Play/Pause, VU‑метр) не реагируют на асинхронные
+            // смены состояния аудиопотока.
+            self.set_playback_ui();
             redraw = true;
             self.next_clock = now + CLOCK_INTERVAL;
         }
@@ -1149,6 +1524,9 @@ impl ApplicationHandler for App {
             .min(self.next_clock);
         if let Some(deadline) = self.drop_deadline {
             wake = wake.min(deadline);
+        }
+        if let Some(hold) = self.hold.as_ref() {
+            wake = wake.min(hold.next);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
@@ -1185,49 +1563,41 @@ impl ApplicationHandler for App {
                     .find(|state| state.window.id() == window_id)
                     .map(|state| state.kind);
 
-                // Глобальные горячие клавиши Референс.
-                if !control {
-                    if let Key::Character(text) = &event.logical_key {
-                        let key = text.to_lowercase();
-                        match key.as_str() {
-                            "v" => {
-                                self.play_current();
-                                return;
-                            }
-                            "c" => {
-                                self.toggle_pause();
-                                return;
-                            }
-                            "x" => {
-                                self.stop_playback();
-                                return;
-                            }
-                            "z" => {
-                                self.previous_track();
-                                return;
-                            }
-                            "b" => {
-                                self.next_track();
-                                return;
-                            }
-                            "l" => {
-                                self.eject_file();
-                                return;
-                            }
-                            "s" => {
-                                self.toggle_shuffle();
-                                return;
-                            }
-                            "r" => {
-                                self.cycle_repeat();
-                                return;
-                            }
-                            "e" => {
-                                self.toggle_window(WindowKind::Equalizer);
-                                return;
-                            }
-                            _ => {}
+                // Глобальные горячие клавиши референсного плеера.
+                if !control && let Key::Character(text) = &event.logical_key {
+                    let key = text.to_lowercase();
+                    let mut handled = true;
+                    match key.as_str() {
+                        "v" => {
+                            self.play_current();
                         }
+                        "c" => {
+                            self.toggle_pause();
+                        }
+                        "x" => {
+                            self.stop_playback();
+                        }
+                        "z" => {
+                            self.previous_track();
+                        }
+                        "b" => {
+                            self.next_track();
+                        }
+                        "l" => {
+                            self.eject_file();
+                        }
+                        "s" => {
+                            self.toggle_shuffle();
+                        }
+                        "r" => {
+                            self.cycle_repeat();
+                        }
+                        _ => {
+                            handled = false;
+                        }
+                    }
+                    if handled {
+                        return;
                     }
                 }
 
@@ -1313,42 +1683,6 @@ impl ApplicationHandler for App {
                             }
                             _ => {}
                         },
-                        WindowKind::Equalizer => {
-                            let band = state.selected_band;
-                            match key {
-                                Key::Named(NamedKey::ArrowLeft) => {
-                                    state.selected_band = (band + 9) % EQ_BAND_COUNT;
-                                }
-                                Key::Named(NamedKey::ArrowRight) => {
-                                    state.selected_band = (band + 1) % EQ_BAND_COUNT;
-                                }
-                                Key::Named(NamedKey::ArrowUp) if shift => {
-                                    state.renderer.nudge_preamp(step);
-                                    changed = true;
-                                }
-                                Key::Named(NamedKey::ArrowDown) if shift => {
-                                    state.renderer.nudge_preamp(-step);
-                                    changed = true;
-                                }
-                                Key::Named(NamedKey::ArrowUp) => {
-                                    state.renderer.nudge_eq_band(band, step);
-                                    changed = true;
-                                }
-                                Key::Named(NamedKey::ArrowDown) => {
-                                    state.renderer.nudge_eq_band(band, -step);
-                                    changed = true;
-                                }
-                                Key::Named(NamedKey::Home) => {
-                                    state.renderer.nudge_eq_band(band, -1.0);
-                                    changed = true;
-                                }
-                                Key::Named(NamedKey::End) => {
-                                    state.renderer.nudge_eq_band(band, 1.0);
-                                    changed = true;
-                                }
-                                _ => {}
-                            }
-                        }
                         WindowKind::Playlist => {
                             let rows = playlist_rows;
                             let selected = state.renderer.playlist_selection().first().copied();
@@ -1385,6 +1719,9 @@ impl ApplicationHandler for App {
                                 _ => {}
                             }
                         }
+                        // В режиме кассеты нет ползунков: только перетаскивание
+                        // окна и изменение размера правым нижним углом.
+                        WindowKind::Kassette => {}
                     }
                     state.window.request_redraw();
                 }
@@ -1406,25 +1743,19 @@ impl ApplicationHandler for App {
                     self.resize_window_move(window_id);
                 } else {
                     let mut redraw = false;
-                    let mut dragging_slider = false;
                     if let Some(state) = self.state_mut(window_id) {
                         let size = state.window.inner_size();
                         let dpi = state.window.scale_factor();
-                        let in_corner = is_resize_zone(size, state.scale, dpi, position);
-                        if in_corner != state.resize_hover {
-                            state.resize_hover = in_corner;
-                            state.window.set_cursor(if in_corner {
-                                CursorIcon::NwseResize
-                            } else {
-                                CursorIcon::Default
+                        let in_zone = resize_zone(state.kind, size, state.scale, dpi, position);
+                        if in_zone != state.resize_hover {
+                            state.resize_hover = in_zone;
+                            state.window.set_cursor(match in_zone {
+                                Some(ResizeEdge::Corner) => CursorIcon::NwseResize,
+                                Some(ResizeEdge::Bottom) => CursorIcon::NsResize,
+                                None => CursorIcon::Default,
                             });
                         }
                         redraw = state.renderer.pointer_move(position);
-                        dragging_slider = state.renderer.is_dragging_slider();
-                    }
-                    // Громкость/баланс/seek/EQ применяются на лету.
-                    if dragging_slider {
-                        self.sync_ui_to_audio(window_id, false);
                     }
                     if redraw && let Some(state) = self.state_mut(window_id) {
                         state.window.request_redraw();
@@ -1432,12 +1763,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.hold = None;
                 if let Some(state) = self.state_mut(window_id)
                     && state.drag.is_none()
                     && state.resize.is_none()
                 {
-                    if state.resize_hover {
-                        state.resize_hover = false;
+                    if state.resize_hover.is_some() {
+                        state.resize_hover = None;
                         state.window.set_cursor(CursorIcon::Default);
                     }
                     state.renderer.pointer_cancel();
@@ -1450,9 +1782,28 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 if button == MouseButton::Right {
-                    // Правый клик по строке — удалить её (или всё выделение,
-                    // если кликнули по одной из выделенных строк).
                     if button_state == ElementState::Pressed {
+                        let kind = self
+                            .states
+                            .iter()
+                            .find(|state| state.window.id() == window_id)
+                            .map(|state| state.kind);
+                        match kind {
+                            // Правый клик по кассете — возврат к основному интерфейсу.
+                            Some(WindowKind::Kassette) => {
+                                self.exit_kassette_mode();
+                                return;
+                            }
+                            // Правый клик в любом месте главного окна открывает
+                            // или скрывает плейлист.
+                            Some(WindowKind::Main) => {
+                                self.toggle_window(event_loop, WindowKind::Playlist);
+                                return;
+                            }
+                            _ => {}
+                        }
+                        // Правый клик по строке — удалить её (или всё выделение,
+                        // если кликнули по одной из выделенных строк).
                         let Some(state) = self.state_mut(window_id) else {
                             return;
                         };
@@ -1460,8 +1811,7 @@ impl ApplicationHandler for App {
                         let Some(index) = state.renderer.row_at_position(cursor) else {
                             return;
                         };
-                        let already_selected =
-                            state.renderer.playlist_selection().contains(&index);
+                        let already_selected = state.renderer.playlist_selection().contains(&index);
                         if !already_selected {
                             state.renderer.set_playlist_selection(vec![index]);
                         }
@@ -1476,22 +1826,49 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if button_state == ElementState::Pressed {
-                    let Some(state) = self.state_mut(window_id) else {
-                        return;
+                    // Нажатие на кнопку-регулятор включает автоповтор: значения
+                    // продолжают шагать, пока кнопка удерживается.
+                    let outcome = {
+                        let Some(state) = self.state_mut(window_id) else {
+                            return;
+                        };
+                        let cursor = state.cursor;
+                        let size = state.window.inner_size();
+                        let dpi = state.window.scale_factor();
+                        let in_zone = resize_zone(state.kind, size, state.scale, dpi, cursor);
+                        let is_down = state.renderer.pointer_down(cursor);
+                        let titlebar = !is_down
+                            && in_zone.is_none()
+                            && state.renderer.is_titlebar(cursor);
+                        let hold_action = if is_down {
+                            state.window.request_redraw();
+                            state
+                                .renderer
+                                .pressed_action()
+                                .filter(|action| HoldRepeat::is_repeatable(*action))
+                        } else {
+                            None
+                        };
+                        (is_down, in_zone, titlebar, hold_action)
                     };
-                    let cursor = state.cursor;
-                    let size = state.window.inner_size();
-                    let dpi = state.window.scale_factor();
-                    let in_zone = is_resize_zone(size, state.scale, dpi, cursor);
-                    let is_down = state.renderer.pointer_down(cursor);
+                    let (is_down, in_zone, titlebar, hold_action) = outcome;
+                    self.hold = hold_action.map(|action| HoldRepeat {
+                        action,
+                        window: window_id,
+                        next: Instant::now() + HOLD_DELAY,
+                        repeated: false,
+                    });
                     if is_down {
-                        state.window.request_redraw();
-                    } else if in_zone {
-                        self.begin_window_resize(window_id);
-                    } else if state.renderer.is_titlebar(cursor) {
+                        // Состояние нажатия уже отрисовано в pointer_down.
+                    } else if let Some(edge) = in_zone {
+                        self.begin_window_resize(window_id, edge);
+                    } else if titlebar {
                         self.begin_window_drag(window_id);
                     }
                 } else {
+                    // Если автоповтор уже срабатывал, шаг от самого клика не
+                    // нужен — иначе значение прыгало бы на лишнюю ступень.
+                    let repeated = self.hold.take().is_some_and(|hold| hold.repeated);
                     let dragging = self
                         .state_mut(window_id)
                         .is_some_and(|state| state.drag.is_some());
@@ -1499,7 +1876,21 @@ impl ApplicationHandler for App {
                         .state_mut(window_id)
                         .is_some_and(|state| state.resize.is_some());
                     if dragging {
+                        // Для кассеты вся поверхность — titlebar, поэтому
+                        // каждый клик начинает drag. Клик без перемещения
+                        // мыши обрабатываем как переключение на следующий трек.
+                        let is_kassette_click = self
+                            .states
+                            .iter()
+                            .find(|state| state.window.id() == window_id)
+                            .is_some_and(|state| {
+                                state.kind == WindowKind::Kassette
+                                    && state.drag.as_ref().is_some_and(|d| !d.moved)
+                            });
                         self.end_window_drag(window_id);
+                        if is_kassette_click {
+                            self.next_track();
+                        }
                         if let Some(state) = self.state_mut(window_id) {
                             state.window.request_redraw();
                         }
@@ -1513,7 +1904,15 @@ impl ApplicationHandler for App {
                             .state_mut(window_id)
                             .and_then(|state| state.renderer.pointer_up());
                         if let Some(action) = action {
-                            self.handle_button_action(event_loop, window_id, action);
+                            if repeated {
+                                // Значение уже догнал автоповтор — только
+                                // перерисовываем отпущенную кнопку.
+                                if let Some(state) = self.state_mut(window_id) {
+                                    state.window.request_redraw();
+                                }
+                            } else {
+                                self.handle_button_action(event_loop, window_id, action);
+                            }
                         }
                         // Фиксируем положение ползунков в аудиодвижке.
                         self.sync_ui_to_audio(window_id, true);
@@ -1571,7 +1970,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                // Референс принимает файлы и папки; папки разворачиваются рекурсивно.
+                // Референсный плеер принимает файлы и папки; папки разворачиваются рекурсивно.
                 if is_audio_path(&path) || path.is_dir() {
                     self.pending_drops.push(path);
                     self.drop_deadline = Some(Instant::now() + DROP_DELAY);
@@ -1592,10 +1991,11 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if let Some(state) = self.state_mut(window_id) {
                     let dpi = state.window.scale_factor();
-                    let [base_width, base_height] = state.kind.base_size();
+                    let [base_width, _base_height] = state.base_size;
+                    // Масштаб определяем по ширине: высоту плейлиста можно
+                    // менять отдельно нижней гранью, не затрагивая ширину.
                     let scale_x = size.width as f64 / (base_width as f64 * dpi);
-                    let scale_y = size.height as f64 / (base_height as f64 * dpi);
-                    state.scale = ((scale_x + scale_y) / 2.0).clamp(SCALE_MIN, SCALE_MAX);
+                    state.scale = scale_x.clamp(SCALE_MIN, SCALE_MAX);
                     state.renderer.resize(size);
                     state.window.request_redraw();
                 }
@@ -1618,26 +2018,27 @@ impl ApplicationHandler for App {
     }
 }
 
-const EQ_BAND_COUNT: usize = 10;
-const PLAYLIST_SCALE: f64 = 0.78;
+const PLAYLIST_SCALE: f64 = 0.7635; // высота плейлиста подогнана под вертикальный дизайн
 
 fn window_layout(kind: WindowKind) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let [width, height] = kind.base_size();
     match kind {
         WindowKind::Main => (
-            LogicalPosition::new(10.0, 50.0),
+            LogicalPosition::new(10.0, 10.0),
             LogicalSize::new(width as f64, height as f64),
         ),
-        WindowKind::Equalizer => (
-            LogicalPosition::new(10.0, 390.0),
-            LogicalSize::new(width as f64, height as f64),
-        ),
+        // Плейлист плотно справа от главного окна (10 + 751.75 ≈ 762).
         WindowKind::Playlist => (
-            LogicalPosition::new(770.0, 10.0),
+            LogicalPosition::new(762.0, 10.0),
             LogicalSize::new(
                 width as f64 * PLAYLIST_SCALE,
                 height as f64 * PLAYLIST_SCALE,
             ),
+        ),
+        // Появляется поверх главного окна; точная позиция — в enter_kassette_mode.
+        WindowKind::Kassette => (
+            LogicalPosition::new(10.0, 10.0),
+            LogicalSize::new(width as f64, height as f64),
         ),
     }
 }
@@ -1645,8 +2046,8 @@ fn window_layout(kind: WindowKind) -> (LogicalPosition<f64>, LogicalSize<f64>) {
 fn sprite_dir(kind: WindowKind) -> &'static str {
     match kind {
         WindowKind::Main => "assets/sprites/main_window",
-        WindowKind::Equalizer => "assets/sprites/equalizer",
         WindowKind::Playlist => "assets/sprites/playlist",
+        WindowKind::Kassette => "assets/sprites/kassettes",
     }
 }
 
@@ -1690,19 +2091,33 @@ fn snap_candidates(
     }
 }
 
-/// Попадание курсора в зону болтика (нижний правый угол).
-/// Размер зоны по §5.1: max(16 * s * dpi_scale, 14) physical px.
-fn is_resize_zone(
+/// Попадание курсора в зону изменения размера.
+/// Угол: max(16 * s * dpi_scale, 14) physical px (§5.1).
+/// Нижняя грань доступна только плейлисту: высота меняется без ширины.
+fn resize_zone(
+    kind: WindowKind,
     size: PhysicalSize<u32>,
     scale: f64,
     dpi: f64,
     position: PhysicalPosition<f64>,
-) -> bool {
+) -> Option<ResizeEdge> {
     let zone = (16.0 * scale * dpi).max(14.0);
-    position.x >= size.width as f64 - zone && position.y >= size.height as f64 - zone
+    let in_corner =
+        position.x >= size.width as f64 - zone && position.y >= size.height as f64 - zone;
+    if in_corner {
+        return Some(ResizeEdge::Corner);
+    }
+    if kind == WindowKind::Playlist && position.y >= size.height as f64 - zone {
+        return Some(ResizeEdge::Bottom);
+    }
+    None
 }
 
-fn create_state(event_loop: &ActiveEventLoop, kind: WindowKind) -> Result<WindowState> {
+fn create_state(
+    event_loop: &ActiveEventLoop,
+    gpu: &GpuContext,
+    kind: WindowKind,
+) -> Result<WindowState> {
     let (position, size) = window_layout(kind);
     let attributes = Window::default_attributes()
         .with_title(kind.title())
@@ -1710,16 +2125,21 @@ fn create_state(event_loop: &ActiveEventLoop, kind: WindowKind) -> Result<Window
         .with_position(position)
         .with_resizable(false)
         .with_decorations(false)
+        .with_transparent(true) // фон с альфа-каналом: уголки окон прозрачные
         .with_visible(false);
     let window = Arc::new(
         event_loop
             .create_window(attributes)
             .with_context(|| format!("create {} window", kind.title()))?,
     );
+    // Скругленные углы окна (Windows 11 DWM). Визуально дополняет
+    // прозрачные уголки фонового спрайта.
+    apply_rounded_corners(&window);
     let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let background = assets.join(kind.background_asset());
     let sprites = assets.join(sprite_dir(kind));
     let renderer = Renderer::new(
+        gpu,
         window.clone(),
         kind,
         &background,
@@ -1729,18 +2149,30 @@ fn create_state(event_loop: &ActiveEventLoop, kind: WindowKind) -> Result<Window
     log::info!("{} ready: {}", kind.title(), background.display());
     // Вычисляем масштаб на основе фактического inner_size
     let dpi = window.scale_factor();
-    let base = kind.base_size();
-    let actual_scale = window.inner_size().width as f64 / (base[0] as f64 * dpi);
+    let mut base = kind.base_size();
+    let mut actual_scale = window.inner_size().width as f64 / (base[0] as f64 * dpi);
+    if kind == WindowKind::Kassette {
+        // Размер кассеты зависит от случайно выбранного скина.
+        if let Some(cassette_base) = renderer.kassette_base_size() {
+            base = cassette_base;
+            let size = PhysicalSize::new(
+                (base[0] as f64 * dpi).round().max(1.0) as u32,
+                (base[1] as f64 * dpi).round().max(1.0) as u32,
+            );
+            let _ = window.request_inner_size(size);
+        }
+        actual_scale = 1.0;
+    }
     let mut state = WindowState {
         kind,
         window,
         renderer,
-        selected_band: 0,
         cursor: PhysicalPosition::new(0.0, 0.0),
         scale: 1.0,
+        base_size: base,
         drag: None,
         resize: None,
-        resize_hover: false,
+        resize_hover: None,
     };
     state.scale = actual_scale;
     state.renderer.set_scale(actual_scale);
@@ -1778,14 +2210,55 @@ fn main() -> Result<()> {
     log::info!("=== winplayer started ===");
     log::info!("Log file: {}", log_file.display());
 
-    let event_loop = EventLoop::new().context("create event loop")?;
+    // Event loop с пользовательскими событиями: диалоги выбора файлов работают
+    // в фоновом потоке и возвращают результат через AppEvent, не блокируя
+    // отрисовку и закрытие окон.
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
+        .context("create event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+
+    // Единый GPU-контекст для всех окон: Instance, Adapter, Device, Queue
+    // создаются один раз, чтобы не дублировать дорогую инициализацию WGPU.
+    let gpu = {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // compatible_surface: None — адаптер общий для всех окон,
+        // поверхность для каждого окна создаётся отдельно в Renderer::new.
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .context("request wgpu adapter")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("WINPLAYER device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }))
+        .context("request wgpu device")?;
+        log::info!(
+            "GPU context ready: adapter={:?}",
+            adapter.get_info().name
+        );
+        GpuContext {
+            instance,
+            adapter,
+            device,
+            queue,
+        }
+    };
+
     let startup_paths: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
         .filter(|path| path.exists())
         .collect();
-    let mut app = App::new(startup_paths);
+    let mut app = App::new(startup_paths, gpu, proxy);
     event_loop.run_app(&mut app).context("run event loop")?;
     Ok(())
 }

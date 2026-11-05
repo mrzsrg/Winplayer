@@ -2,11 +2,25 @@
 target/
 *.pdb
 
+# Built executable (cargo build output is copied to the repo root for manual runs)
+/winplayer.exe
+*.exe
+*.dll
+
+# Runtime logs and captured console output
+*.log
+
 # OS files
 .DS_Store
 Thumbs.db
 
-# Project files
-line_count.txt
-powershell_out.txt
-nul
+# Python scratch files
+__pycache__/
+*.pyc
+tmp_*.py
+
+# PSD-исходники новых скинов: лежат локально для пайплайна tools/*.py,
+# в git не кладём (тяжёлые). Закоммиченные main_window.psd / playlist.psd
+# остаются tracked.
+assets/sprites/kassettes/**/*.psd
+assets/sprites/vinyl_record_player/*.psd
