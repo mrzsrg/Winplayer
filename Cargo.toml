@@ -4,6 +4,7 @@ members = [
     "crates/wp-core",
     "crates/wp-ui",
     "crates/wp-audio",
+    "crates/wp-video",
     "crates/wp-app",
 ]
 
@@ -25,6 +26,7 @@ winit = "0.30.12"
 wp-core = { path = "crates/wp-core" }
 wp-ui = { path = "crates/wp-ui" }
 wp-audio = { path = "crates/wp-audio" }
+wp-video = { path = "crates/wp-video" }
 cpal = "0.15"
 lofty = "0.8"
 rodio = "0.18"

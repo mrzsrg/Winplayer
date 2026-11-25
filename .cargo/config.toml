@@ -1,0 +1,13 @@
+# Статическая CRT для Windows-сборки.
+#
+# По умолчанию MSVC-цель линкует динамическую CRT и тянет `VCRUNTIME140.dll`
+# (он приходит с VC++ Redistributable, а не с Windows). Из-за этого «один exe
+# без установок» работал только там, где redist уже поставило какое-то другое
+# приложение. С `+crt-static` CRT (включая UCRT) вшивается в бинарник, и в
+# зависимостях остаются только системные DLL Windows 10/11.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

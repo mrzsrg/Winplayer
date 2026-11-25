@@ -1,0 +1,2 @@
+d3d1b85 ╨з╨╕╤Б╤В╨║╨░ ╤А╨╡╨┐╨╛╨╖╨╕╤В╨╛╤А╨╕╤П: ╨╝╤С╤А╤В╨▓╤Л╨╡ ╤Д╨░╨╣╨╗╤Л ╨╕ ╨║╨╛╨┤ ╤Г╨┤╨░╨╗╨╡╨╜╤Л, ╨░╤Б╤Б╨╡╤В╤Л ╨╕ ╨╕╨╜╤Б╤В╤А╤Г╨╝╨╡╨╜╤В╤Л ╨▓ git
+ac24b50 Initial commit: workspace with crates wp-core, wp-ui, wp-platform, wp-audio, wp-app

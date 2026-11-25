@@ -8,17 +8,31 @@ pub enum WindowKind {
     Main,
     Playlist,
     Kassette,
+    /// Катушечный магнитофон «Нота-202 стерео» — второй вид мини-режима.
+    /// Открывается правым кликом по кассете, возврат — правым кликом по
+    /// логотипу «НОТА».
+    Nota,
+    /// Библиотека папок с аудиофайлами. Использует раскладку и спрайты
+    /// плейлиста, но со своим фоном и списком каталогов.
+    Library,
 }
 
 impl WindowKind {
+    /// Окна со списком строк и общей прокруткой (плейлист и библиотека).
+    pub const fn is_list(self) -> bool {
+        matches!(self, Self::Playlist | Self::Library)
+    }
+
     pub const fn base_size(self) -> [f32; 2] {
         match self {
-            Self::Main => [751.75, 297.5],
+            Self::Main => [751.75, 297.25],
             // 2590×2981 (полотно PSD playlist.psd) / DESIGN_SCALE.
-            Self::Playlist => [647.5, 745.25],
+            Self::Playlist | Self::Library => [647.5, 745.25],
             // У кассеты размер зависит от выбранного спрайта (canvas / 4).
             // Это значение — запасное, приложение уточняет его из рендерера.
             Self::Kassette => [376.0, 252.0],
+            // Полотно PSD «Нота-202» 2561×2705 / 5.
+            Self::Nota => [512.2, 541.0],
         }
     }
 
@@ -27,6 +41,8 @@ impl WindowKind {
             Self::Main => "WINPLAYER",
             Self::Playlist => "WINPLAYER PLAYLIST",
             Self::Kassette => "WINPLAYER CASSETTE",
+            Self::Nota => "WINPLAYER NOTA-202",
+            Self::Library => "WINPLAYER LIBRARY",
         }
     }
 
@@ -34,19 +50,26 @@ impl WindowKind {
         match self {
             Self::Main => "assets/sprites/main_window/main_background.png",
             Self::Playlist => "assets/sprites/playlist/playlist_background.png",
+            // Библиотека использует ту же сетку, что и плейлист, но без
+            // запечённого заголовка и подписей кнопок.
+            Self::Library => "assets/sprites/library/library_background.png",
             // У кассеты нет единого фона: оболочка рисуется спрайтом,
             // чтобы колёса могли быть под ней.
             Self::Kassette => "",
+            // Корпус «Ноты» запечён в PNG, динамические узлы — спрайты.
+            Self::Nota => "assets/sprites/nota_202/nota_background.png",
         }
     }
 
     pub const fn design_size(self) -> [f32; 2] {
         match self {
-            Self::Main => [3007.0, 1190.0],
+            Self::Main => [3007.0, 1189.0],
             // Совпадает с полотном playlist.psd и playlist_background.png.
-            Self::Playlist => [2590.0, 2981.0],
+            Self::Playlist | Self::Library => [2590.0, 2981.0],
             // Уточняется из выбранного спрайта кассеты.
             Self::Kassette => [1504.0, 1008.0],
+            // Непрозрачная часть полотна nota.psd после обрезки полей.
+            Self::Nota => [2561.0, 2705.0],
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Тембр-контроль (bass/treble) с лимитером.
+//! Тембр-контроль (bass/treble) с линейным pre-gain.
 //!
 //! 1. **Bass** — низкочастотная полка (RBJ low shelf) на 100 Гц, ±12 дБ.
 //! 2. **Treble** — высокочастотная полка (RBJ high shelf) на 10 кГц, ±12 дБ.
@@ -8,8 +8,12 @@
 //! коэффициенты только при изменении. При 0 дБ полки полностью обходятся,
 //! поэтому нейтральный тембр не меняет сигнал.
 //!
-//! Лимитер перенесён из старой DSP-цепочки без изменений: он страхует от
-//! клиппинга, когда положительный bass/treble поднимает уровень выше 0 dBFS.
+//! Чтобы поднятый тембр не клиппировал на полной шкале, вход ослабляется на
+//! величину максимального усиления полок (с запасом [`PRE_GAIN_MARGIN_DB`]).
+//! Это линейное масштабирование: оно не добавляет ни одной гармоники, в
+//! отличие от прежнего `tanh`-лимитера, который был статической
+//! нелинейностью на каждом пике. Плата — общий уровень тише на величину
+//! буста; при нейтральном и отрицательном тембре pre-gain равен 1.0.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,11 +30,12 @@ pub const TREBLE_FREQ_HZ: f32 = 10_000.0;
 /// Максимальное усиление/ослабление тембра.
 pub const TONE_MAX_DB: f32 = 12.0;
 
-/// Порог лимитера (`EQ10_TRIM_CODE`), отсекающий пики около −0.6 дБ.
-pub const LIMITER_THRESHOLD: f32 = 0.93;
-
-/// Время release лимитера в секундах (`EQ10_TRIM_RELEASE`).
-pub const LIMITER_RELEASE_SEC: f32 = 0.7;
+/// Запас по уровню под pre-gain, дБ.
+///
+/// Полки имеют ненулевой переходный процесс, поэтому ослабляем чуть больше
+/// максимального статического усиления: 0.5 дБ гарантируют, что даже пик
+/// полной шкалы после буста останется ниже 1.0.
+const PRE_GAIN_MARGIN_DB: f32 = 0.5;
 
 /// Длительность кольцевого буфера предварительного декодирования (секунды).
 ///
@@ -49,6 +54,14 @@ const STREAM_PREFILL_TIMEOUT_MS: u64 = 2000;
 
 /// Размер блока декодирования (кадров) в потоке-продюсере.
 const DECODE_BLOCK_FRAMES: usize = 1024;
+
+/// Постоянная времени сглаживания громкости и баланса, секунды.
+///
+/// Громкость применяется в audio callback; без сглаживания шаг ручки даёт
+/// ступеньку в сигнале — «zipper noise». 3 мс убирают щелчки и при этом
+/// не мешают ручке реагировать мгновенно. Заодно это фейд-ин в начале
+/// трека: усилитель стартует с нуля и выходит на уровень за ~15 мс.
+const VOLUME_RAMP_SEC: f32 = 0.003;
 
 /// Lock-free runtime-параметры тембра.
 pub struct ToneParams {
@@ -72,14 +85,18 @@ impl ToneParams {
 
     #[inline]
     pub fn set_bass(&self, db: f32) {
-        self.bass_db
-            .store(db.clamp(-TONE_MAX_DB, TONE_MAX_DB).to_bits(), Ordering::Release);
+        self.bass_db.store(
+            db.clamp(-TONE_MAX_DB, TONE_MAX_DB).to_bits(),
+            Ordering::Release,
+        );
     }
 
     #[inline]
     pub fn set_treble(&self, db: f32) {
-        self.treble_db
-            .store(db.clamp(-TONE_MAX_DB, TONE_MAX_DB).to_bits(), Ordering::Release);
+        self.treble_db.store(
+            db.clamp(-TONE_MAX_DB, TONE_MAX_DB).to_bits(),
+            Ordering::Release,
+        );
     }
 
     pub fn set_all(&self, bass_db: f32, treble_db: f32) {
@@ -215,87 +232,33 @@ impl Biquad {
         self.y1 = 0.0;
         self.y2 = 0.0;
     }
-}
 
-/// Лимитер пиков («trim») из старой DSP-цепочки.
-#[derive(Clone, Debug)]
-pub struct Limiter {
-    pub threshold: f32,
-    pub release_sec: f32,
-    decay: f32,
-    detect: Vec<f32>,
-    active: bool,
-}
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Self::new(44100, 2)
-    }
-}
-
-impl Limiter {
-    pub fn new(sample_rate: u32, channels: u32) -> Self {
-        let mut limiter = Self {
-            threshold: LIMITER_THRESHOLD,
-            release_sec: LIMITER_RELEASE_SEC,
-            decay: 1.0,
-            detect: Vec::new(),
-            active: true,
-        };
-        limiter.set_sample_rate(sample_rate);
-        limiter.set_channels(channels);
-        limiter
-    }
-
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        let rate = sample_rate as f32;
-        if rate > 0.0 {
-            self.decay = 0.001f32.powf(1.0 / (rate * self.release_sec));
-        } else {
-            self.decay = 0.0;
+    /// Амплитудная АЧХ `|H|` на частоте `freq` — по коэффициентам, без прогона
+    /// сигнала.
+    ///
+    /// Нужна, чтобы найти максимальное усиление полок и выбрать pre-gain.
+    /// Считаем в f64: на 20 Гц при 44.1 кГц полюса стоят близко к единичной
+    /// окружности, и f32-вычисления дают заметную ошибку.
+    pub fn magnitude_at(&self, freq: f32, sample_rate: u32) -> f32 {
+        if sample_rate == 0 || !freq.is_finite() || freq < 0.0 {
+            return 1.0;
         }
-        for d in self.detect.iter_mut() {
-            *d = 0.0;
-        }
-    }
-
-    pub fn set_channels(&mut self, channels: u32) {
-        let n = (channels.max(1)) as usize;
-        self.detect.resize(n, 0.0);
-    }
-
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
-    }
-
-    /// Ограничивает пики в interleaved-буфере (`n_channels` каналов).
-    pub fn process(&mut self, samples: &mut [f32], n_channels: u32) {
-        if !self.active {
-            return;
-        }
-        let ch = (n_channels.max(1)) as usize;
-        if ch != self.detect.len() {
-            self.set_channels(n_channels);
-        }
-        for frame in samples.chunks_mut(ch) {
-            for (ci, sample) in frame.iter_mut().enumerate() {
-                let absv = sample.abs();
-                if absv > self.detect[ci] {
-                    self.detect[ci] = absv;
-                }
-                if self.detect[ci] > self.threshold * (1.0 + 1e-6) {
-                    *sample *= self.threshold / self.detect[ci];
-                }
-                self.detect[ci] *= self.decay;
-                self.detect[ci] += 1e-30;
-            }
-        }
-    }
-
-    pub fn reset(&mut self) {
-        for d in self.detect.iter_mut() {
-            *d = 0.0;
-        }
+        let w = 2.0 * std::f64::consts::PI * (freq as f64) / sample_rate as f64;
+        let (sin1, cos1) = w.sin_cos();
+        let (sin2, cos2) = (2.0 * w).sin_cos();
+        let b0 = self.b0 as f64;
+        let b1 = self.b1 as f64;
+        let b2 = self.b2 as f64;
+        let a1 = self.a1 as f64;
+        let a2 = self.a2 as f64;
+        // z^-1 = cos w − j sin w, z^-2 = cos 2w − j sin 2w.
+        let num_re = b0 + b1 * cos1 + b2 * cos2;
+        let num_im = -(b1 * sin1 + b2 * sin2);
+        let den_re = 1.0 + a1 * cos1 + a2 * cos2;
+        let den_im = -(a1 * sin1 + a2 * sin2);
+        let num = (num_re * num_re + num_im * num_im).sqrt();
+        let den = (den_re * den_re + den_im * den_im).sqrt();
+        if den < 1e-12 { 0.0 } else { (num / den) as f32 }
     }
 }
 
@@ -306,13 +269,14 @@ struct ChannelTone {
     high: Biquad,
 }
 
-/// Тембр-контроль: две полки на канал + лимитер.
+/// Тембр-контроль: две полки на канал + линейный pre-gain.
 pub struct Tone {
     channels: Vec<ChannelTone>,
     params: Arc<ToneParams>,
     sample_rate: u32,
     channel_count: u32,
-    limiter: Limiter,
+    /// Линейное ослабление входа под максимальный буст полок.
+    pre_gain: f32,
     cached_bass: f32,
     cached_treble: f32,
 }
@@ -331,7 +295,7 @@ impl Tone {
             params,
             sample_rate: 0,
             channel_count: 0,
-            limiter: Limiter::new(44100, 2),
+            pre_gain: 1.0,
             cached_bass: f32::NAN,
             cached_treble: f32::NAN,
         };
@@ -351,9 +315,7 @@ impl Tone {
         self.sample_rate = sample_rate;
         self.channel_count = ch;
         self.channels = vec![ChannelTone::default(); ch as usize];
-        self.limiter.set_sample_rate(sample_rate);
-        self.limiter.set_channels(ch);
-        // Заставляем пересчитать коэффициенты на ближайшем блоке.
+        // Заставляем пересчитать коэффициенты и pre-gain на ближайшем блоке.
         self.cached_bass = f32::NAN;
         self.cached_treble = f32::NAN;
     }
@@ -376,6 +338,42 @@ impl Tone {
                 .high
                 .set_high_shelf(TREBLE_FREQ_HZ, self.sample_rate, treble);
         }
+        self.update_pre_gain();
+    }
+
+    /// Пересчитывает pre-gain по фактической АЧХ полок.
+    ///
+    /// Ищем максимальное усиление на сетке частот и ослабляем вход так, чтобы
+    /// пик полной шкалы после буста остался ниже 1.0. Это линейная операция:
+    /// форма сигнала не меняется, только уровень. При отрицательном тембре
+    /// максимум ≤ 1.0, ослаблять нечего — pre-gain остаётся 1.0.
+    fn update_pre_gain(&mut self) {
+        let peak = self.peak_shelf_gain();
+        self.pre_gain = if peak > 1.0 {
+            10f32.powf(-PRE_GAIN_MARGIN_DB / 20.0) / peak
+        } else {
+            1.0
+        };
+    }
+
+    /// Максимум `|H_low(f)| * |H_high(f)|` на логарифмической сетке 20 Гц …
+    /// `min(Найквист, 20 кГц)`.
+    fn peak_shelf_gain(&self) -> f32 {
+        let Some(channel) = self.channels.first() else {
+            return 1.0;
+        };
+        let top = (self.sample_rate as f32 / 2.0).clamp(20.0, 20_000.0);
+        let ratio = top / 20.0;
+        let steps = 256;
+        let mut peak = 0.0f32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let freq = 20.0 * ratio.powf(t);
+            let gain = channel.low.magnitude_at(freq, self.sample_rate)
+                * channel.high.magnitude_at(freq, self.sample_rate);
+            peak = peak.max(gain);
+        }
+        peak.max(1.0)
     }
 
     /// Применяет тембр к interleaved-буферу.
@@ -389,16 +387,14 @@ impl Tone {
             self.configure(self.sample_rate.max(1), n_channels);
             self.refresh_coefficients();
         }
+        let pre_gain = self.pre_gain;
         for (ci, channel) in self.channels.iter_mut().enumerate() {
             let mut i = ci;
             while i < samples.len() {
-                let sample = channel.low.process(samples[i]);
+                let sample = channel.low.process(samples[i] * pre_gain);
                 samples[i] = channel.high.process(sample);
                 i += ch;
             }
-        }
-        if self.cached_bass > 0.0 || self.cached_treble > 0.0 {
-            self.limiter.process(samples, n_channels);
         }
     }
 
@@ -407,7 +403,6 @@ impl Tone {
             channel.low.reset();
             channel.high.reset();
         }
-        self.limiter.reset();
     }
 }
 
@@ -424,6 +419,11 @@ pub(crate) struct DspSource {
     /// слышна сразу, без ожидания перезаписи кольцевого буфера.
     volume: Arc<AtomicU32>,
     balance: Arc<AtomicU32>,
+    /// Уровни каналов (регуляторы «СПРОИЗВЕДЕНИЕ» магнитофона «Нота-202»).
+    /// Это отдельная пара ручек поверх общей громкости: ею балансируют каналы
+    /// записи, не трогая VOL главного окна.
+    left_level: Arc<AtomicU32>,
+    right_level: Arc<AtomicU32>,
     channels: u32,
     sample_rate: u32,
     total_duration: Option<Duration>,
@@ -435,17 +435,30 @@ pub(crate) struct DspSource {
     meter_sum_l: f64,
     meter_sum_r: f64,
     meter_frames: usize,
+    /// Сглаженные усиления каналов (см. [`VOLUME_RAMP_SEC`]).
+    gain_l: f32,
+    gain_r: f32,
+    gain_coeff: f32,
 }
 
-/// Громкость и баланс → независимые усиления левого и правого канала.
-fn channel_gains(volume: f32, balance: f32) -> (f32, f32) {
+/// Громкость, баланс и уровни каналов → независимые усиления левого и правого
+/// канала.
+///
+/// Баланс сводит каналы к одному (как регулятор BALANCE главного окна), а
+/// уровни каналов «Ноты» ослабляют каждый канал отдельно: 1.0 — полная
+/// громкость, 0.0 — канал молчит.
+fn channel_gains(volume: f32, balance: f32, left_level: f32, right_level: f32) -> (f32, f32) {
     let volume = volume.clamp(0.0, 1.0);
     let balance = balance.clamp(-1.0, 1.0);
-    if balance < 0.0 {
+    let (left, right) = if balance < 0.0 {
         (volume, volume * (1.0 + balance))
     } else {
         (volume * (1.0 - balance), volume)
-    }
+    };
+    (
+        left * left_level.clamp(0.0, 1.0),
+        right * right_level.clamp(0.0, 1.0),
+    )
 }
 
 /// Кольцевое окно последних моно-сэмплов для спектра (без блокировок).
@@ -584,6 +597,8 @@ impl DspSource {
         spectrum: Arc<SpectrumWindow>,
         volume: Arc<AtomicU32>,
         balance: Arc<AtomicU32>,
+        left_level: Arc<AtomicU32>,
+        right_level: Arc<AtomicU32>,
         meter_l: Arc<AtomicU32>,
         meter_r: Arc<AtomicU32>,
     ) -> Self {
@@ -642,6 +657,8 @@ impl DspSource {
             thread::sleep(Duration::from_millis(1));
         }
 
+        let gain_coeff = 1.0 - (-1.0 / (sample_rate as f32 * VOLUME_RAMP_SEC)).exp();
+
         Self {
             ring,
             finished,
@@ -650,6 +667,8 @@ impl DspSource {
             producer,
             volume,
             balance,
+            left_level,
+            right_level,
             channels,
             sample_rate,
             total_duration,
@@ -661,6 +680,9 @@ impl DspSource {
             meter_sum_l: 0.0,
             meter_sum_r: 0.0,
             meter_frames: 0,
+            gain_l: 0.0,
+            gain_r: 0.0,
+            gain_coeff,
         }
     }
 }
@@ -723,7 +745,6 @@ fn produce<I: Source<Item = f32>>(
 
         let written = ring.write_frames(samples);
         debug_assert_eq!(written, frames, "ring space was reserved before decoding");
-        let _ = written;
     }
 
     finished.store(true, Ordering::Release);
@@ -753,18 +774,23 @@ impl DspSource {
     /// Раньше усиление применялось в потоке-продюсере, из-за чего изменение
     /// ручки ждало перезаписи кольцевого буфера (сотни миллисекунд). Теперь
     /// его делает audio callback: реакция на VOL/BALANCE — в пределах одного
-    /// буфера звуковой карты (~10–20 мс).
+    /// буфера звуковой карты (~10–20 мс). Усиление сглаживается по кадрам,
+    /// чтобы шаг ручки не давал ступеньку (щелчок) в сигнале.
     fn apply_mix_frame(&mut self) {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let balance = f32::from_bits(self.balance.load(Ordering::Relaxed));
-        let (gain_l, gain_r) = channel_gains(volume, balance);
+        let left_level = f32::from_bits(self.left_level.load(Ordering::Relaxed));
+        let right_level = f32::from_bits(self.right_level.load(Ordering::Relaxed));
+        let (target_l, target_r) = channel_gains(volume, balance, left_level, right_level);
+        self.gain_l += (target_l - self.gain_l) * self.gain_coeff;
+        self.gain_r += (target_r - self.gain_r) * self.gain_coeff;
         if let Some(left) = self.frame.first_mut() {
-            *left *= gain_l;
+            *left *= self.gain_l;
         }
         if self.channels > 1
             && let Some(right) = self.frame.get_mut(1)
         {
-            *right *= gain_r;
+            *right *= self.gain_r;
         }
     }
 
@@ -824,7 +850,8 @@ impl Iterator for DspSource {
 
     fn next(&mut self) -> Option<f32> {
         if self.frame_pos >= self.frame.len() {
-            if !self.ring.read_frame(&mut self.frame) {
+            let got = self.ring.read_frame(&mut self.frame);
+            if !got {
                 if self.finished.load(Ordering::Acquire) {
                     return None;
                 }
@@ -894,40 +921,79 @@ mod tests {
         }
     }
 
+    /// `magnitude_at` должен совпадать с номиналом полки: +12 дБ — это ×3.98
+    /// на плато, −12 дБ — ×0.251, а тождественный фильтр — ровно 1.0.
     #[test]
-    fn bass_boost_increases_low_frequency_energy() {
-        let mut tone = Tone::new(44100, 1);
-        tone.limiter.set_active(false);
-        tone.params().set_bass(12.0);
+    fn biquad_magnitude_matches_shelf_response() {
+        let identity = Biquad::new().magnitude_at(1000.0, 44100);
+        assert!((identity - 1.0).abs() < 1e-6, "identity = {identity}");
 
-        let n = 8192usize;
-        let mut buf: Vec<f32> = (0..n)
-            .map(|i| 0.01 * (2.0 * PI * 60.0 * i as f32 / 44100.0).sin())
-            .collect();
-        let before: f32 = (buf.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
-        tone.process(&mut buf, 1);
-        let tail = &buf[n / 2..];
-        let after: f32 = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
-        let ratio = after / before;
-        assert!(ratio > 2.0, "bass boost ratio too small: {ratio}");
+        let mut shelf = Biquad::new();
+        shelf.set_low_shelf(BASS_FREQ_HZ, 44100, 12.0);
+        let boost = shelf.magnitude_at(20.0, 44100);
+        assert!((boost - 3.98).abs() < 0.1, "boost = {boost}");
+
+        shelf.set_low_shelf(BASS_FREQ_HZ, 44100, -12.0);
+        let cut = shelf.magnitude_at(20.0, 44100);
+        assert!((cut - 0.251).abs() < 0.02, "cut = {cut}");
+
+        // Высокочастотная полка: плато на верхнем краю.
+        shelf.set_high_shelf(TREBLE_FREQ_HZ, 44100, 12.0);
+        let treble = shelf.magnitude_at(19_000.0, 44100);
+        assert!((treble - 3.98).abs() < 0.2, "treble = {treble}");
     }
 
+    /// Отрицательный тембр только ослабляет сигнал в полосе, поэтому
+    /// pre-gain не нужен и обязан остаться единицей.
     #[test]
-    fn treble_boost_increases_high_frequency_energy() {
+    fn pre_gain_is_unity_for_cuts() {
+        let mut tone = Tone::new(44100, 2);
+        tone.params().set_bass(-12.0);
+        tone.params().set_treble(-12.0);
+        let mut buf = [0.0f32; 8];
+        tone.process(&mut buf, 2);
+        assert!(
+            (tone.pre_gain - 1.0).abs() < 1e-6,
+            "pre_gain = {}",
+            tone.pre_gain
+        );
+    }
+
+    /// +12 дБ буста — это ×3.98; pre-gain с запасом 0.5 дБ должен быть около
+    /// 0.237, то есть чуть меньше 1/3.98.
+    #[test]
+    fn pre_gain_compensates_max_boost() {
+        let mut tone = Tone::new(44100, 2);
+        tone.params().set_bass(12.0);
+        let mut buf = [0.0f32; 8];
+        tone.process(&mut buf, 2);
+        assert!(
+            tone.pre_gain > 0.2 && tone.pre_gain < 0.25,
+            "pre_gain = {}",
+            tone.pre_gain
+        );
+    }
+
+    /// Главное свойство замены лимитера: синус полной шкалы с максимальным
+    /// бустом обеих полок не выходит за 1.0, и это достигается линейно.
+    #[test]
+    fn full_scale_sine_with_max_boost_does_not_clip() {
         let mut tone = Tone::new(44100, 1);
-        tone.limiter.set_active(false);
+        tone.params().set_bass(12.0);
         tone.params().set_treble(12.0);
 
-        let n = 8192usize;
+        let n = 44100usize;
         let mut buf: Vec<f32> = (0..n)
-            .map(|i| 0.01 * (2.0 * PI * 12000.0 * i as f32 / 44100.0).sin())
+            .map(|i| (2.0 * PI * 40.0 * i as f32 / 44100.0).sin())
             .collect();
-        let before: f32 = (buf.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
         tone.process(&mut buf, 1);
-        let tail = &buf[n / 2..];
-        let after: f32 = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
-        let ratio = after / before;
-        assert!(ratio > 2.0, "treble boost ratio too small: {ratio}");
+
+        let peak = buf[n / 2..].iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= 1.0, "peak {peak} exceeds full scale");
+        assert!(
+            peak > 0.5,
+            "pre-gain must not silence the signal: peak {peak}"
+        );
     }
 
     #[test]
@@ -937,40 +1003,6 @@ mod tests {
         params.set_treble(-99.0);
         assert!((params.bass_db() - TONE_MAX_DB).abs() < 1e-6);
         assert!((params.treble_db() + TONE_MAX_DB).abs() < 1e-6);
-    }
-
-    #[test]
-    fn limiter_clamps_peaks() {
-        {
-            let mut lim = Limiter::new(44100, 1);
-            let mut samples = [3.0f32];
-            lim.process(&mut samples, 1);
-            assert!(samples[0] <= LIMITER_THRESHOLD + 1e-5);
-            assert!((samples[0] - LIMITER_THRESHOLD).abs() < 1e-5);
-        }
-        {
-            let mut lim = Limiter::new(44100, 1);
-            let mut samples = [0.1f32];
-            lim.process(&mut samples, 1);
-            assert!((samples[0] - 0.1).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn limiter_releases_over_time() {
-        let mut lim = Limiter::new(44100, 1);
-        let mut s = [3.0f32];
-        lim.process(&mut s, 1);
-        assert!(s[0] <= LIMITER_THRESHOLD + 1e-5);
-
-        let mut acc = [0.5f32; 66000];
-        lim.process(&mut acc, 1);
-        let released = &acc[acc.len() / 2..];
-        assert!(
-            released.iter().all(|v| *v > 0.45),
-            "released portion should pass through; min released={}",
-            released.iter().copied().fold(f32::INFINITY, f32::min)
-        );
     }
 
     #[test]
@@ -1015,6 +1047,8 @@ mod tests {
         let spectrum = Arc::new(SpectrumWindow::new(1024));
         let volume = Arc::new(AtomicU32::new(0.5f32.to_bits()));
         let balance = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let left_level = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let right_level = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let meter_l = Arc::new(AtomicU32::new(0));
         let meter_r = Arc::new(AtomicU32::new(0));
 
@@ -1024,6 +1058,8 @@ mod tests {
             Arc::clone(&spectrum),
             volume,
             balance,
+            left_level,
+            right_level,
             meter_l,
             meter_r,
         );
@@ -1033,7 +1069,10 @@ mod tests {
         // итератора добавил бы «тишину» underrun'а.
         let output: Vec<f32> = source.by_ref().take(data.len()).collect();
         assert_eq!(output.len(), data.len());
-        for (before, after) in data.iter().zip(output.iter()) {
+        // Первые ~15 мс — плавный фейд-ин (защита от щелчка на старте),
+        // поэтому сравниваем установившийся участок.
+        let skip_samples = 2_000 * 2;
+        for (before, after) in data.iter().zip(output.iter()).skip(skip_samples) {
             assert!(
                 (after - before * 0.5).abs() < 1e-6,
                 "volume must be applied to the output frame: {before} -> {after}"
@@ -1053,6 +1092,8 @@ mod tests {
         let spectrum = Arc::new(SpectrumWindow::new(256));
         let volume_atom = Arc::new(AtomicU32::new(volume.to_bits()));
         let balance_atom = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let left_atom = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let right_atom = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let meter_l = Arc::new(AtomicU32::new(0));
         let meter_r = Arc::new(AtomicU32::new(0));
         let mut source = DspSource::new(
@@ -1061,6 +1102,8 @@ mod tests {
             spectrum,
             volume_atom,
             balance_atom,
+            left_atom,
+            right_atom,
             Arc::clone(&meter_l),
             meter_r,
         );
@@ -1068,6 +1111,25 @@ mod tests {
         let played = source.by_ref().take(frames * 2).count();
         assert_eq!(played, frames * 2);
         f32::from_bits(meter_l.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn channel_levels_scale_each_side_independently() {
+        // Уровни 1.0 ничего не меняют: тракт прежний.
+        assert_eq!(channel_gains(0.8, 0.0, 1.0, 1.0), (0.8, 0.8));
+        // Левый канал приглушён — правый не тронут.
+        let (left, right) = channel_gains(0.8, 0.0, 0.5, 1.0);
+        assert!((left - 0.4).abs() < 1e-6 && (right - 0.8).abs() < 1e-6);
+        // Ноль — канал молчит, второй продолжает играть.
+        let (left, right) = channel_gains(0.8, 0.0, 0.0, 1.0);
+        assert_eq!(left, 0.0);
+        assert!((right - 0.8).abs() < 1e-6);
+        // Баланс и уровень канала перемножаются: вправо — левый уже ослаблен.
+        let (left, right) = channel_gains(1.0, 0.5, 0.5, 1.0);
+        assert!((left - 0.25).abs() < 1e-6 && (right - 1.0).abs() < 1e-6);
+        // Уровни зажаты в 0..1, суммарное усиление не превышает громкость.
+        let (left, right) = channel_gains(0.5, 0.0, 7.0, -3.0);
+        assert_eq!((left, right), (0.5, 0.0));
     }
 
     #[test]

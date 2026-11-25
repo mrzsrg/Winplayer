@@ -7,6 +7,9 @@ target/
 *.exe
 *.dll
 
+# Переносной дистрибутив, собранный tools/make_dist.ps1 (exe + assets)
+dist/
+
 # Runtime logs and captured console output
 *.log
 
@@ -18,6 +21,9 @@ Thumbs.db
 __pycache__/
 *.pyc
 tmp_*.py
+
+# Временные скрипты и кадры проверки (tools/_tmp): снимки окон, кропы, превью
+tools/_tmp/
 
 # PSD-исходники новых скинов: лежат локально для пайплайна tools/*.py,
 # в git не кладём (тяжёлые). Закоммиченные main_window.psd / playlist.psd

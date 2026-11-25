@@ -18,4 +18,8 @@ winit.workspace = true
 wp-core.workspace = true
 wp-ui.workspace = true
 wp-audio.workspace = true
+wp-video.workspace = true
 rfd = { workspace = true }
+
+[build-dependencies]
+embed-resource = "3.0"
