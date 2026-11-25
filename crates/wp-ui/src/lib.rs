@@ -1131,17 +1131,15 @@ fn nota_mechanism_lifted(nota: &NotaState) -> bool {
 /// тоньше — в четыре раза быстрее левой), при Rewind — левая. Перемотка крутит
 /// катушки в двадцать один раз быстрее воспроизведения. Остановка не обрывает
 /// вращение мгновенно: [`nota_settle_reels`] доигрывает инерционный кивок.
+///
+/// Катушек может и не быть: на пустом плейлисте их спрайты не рисуются, но
+/// прижимные шайбы с винтами остаются на приборе, и мотор гонит те же углы
+/// вхолостую — иначе защёлкнутый Play выглядит как сломанный механизм.
+/// Счётчик при этом стоит: он считает метраж протянутой ленты, а не обороты
+/// вала, и без заправленной ленты считать нечего.
 fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     if !nota.power_on {
         // Обесточенный мотор не тянет ленту — кивок тоже замирает.
-        nota.spin_left = 0.0;
-        nota.spin_right = 0.0;
-        nota.wobble_time = NOTA_WOBBLE_PERIOD;
-        return false;
-    }
-    if !nota.has_tracks {
-        // Пустой магнитофон: катушек нет, крутить нечего. Защёлка Play при
-        // этом остаётся нажатой — механика работает и без ленты.
         nota.spin_left = 0.0;
         nota.spin_right = 0.0;
         nota.wobble_time = NOTA_WOBBLE_PERIOD;
@@ -1184,9 +1182,11 @@ fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     // прямом ходе правая катушка крутится против часовой стрелки, при
     // Rewind — по часовой, поэтому `-right` даёт рост вперёд и спад назад.
     // Инерционный кивок после остановки в счётчик не попадает — он живёт в
-    // `nota_settle_reels`.
-    let delta = -(dt_secs * right) / TAU;
-    nota.counter = (nota.counter + delta).rem_euclid(NOTA_COUNTER_MODULUS);
+    // `nota_settle_reels`. Без ленты счётчик не идёт: оси крутятся вхолостую.
+    if nota.has_tracks {
+        let delta = -(dt_secs * right) / TAU;
+        nota.counter = (nota.counter + delta).rem_euclid(NOTA_COUNTER_MODULUS);
+    }
     true
 }
 
@@ -1284,15 +1284,10 @@ fn nota_sync_latches(nota: &mut NotaState, playback: PlaybackState) -> bool {
 /// Катушки крутятся по защёлке транспорта (Play с паузой не в счёт) или
 /// доигрывают инерционный кивок после остановки. Пока это так, окно нужно
 /// перерисовывать на каждом тике индикаторов — даже если звука нет вовсе
-/// (пустой плейлист, мотор крутит ленту вхолостую).
+/// (пустой плейлист, мотор крутит оси вхолостую).
 fn nota_mechanism_moving(nota: &NotaState) -> bool {
     if !nota.power_on {
         // Обесточенный мотор не тянет ленту, кивок тоже замирает.
-        return false;
-    }
-    if !nota.has_tracks {
-        // На пустом магнитофоне не двигается ничего: катушек и счётчика нет,
-        // поэтому окно не нужно перерисовывать на каждом тике.
         return false;
     }
     let spinning = match nota.transport {
@@ -9407,32 +9402,42 @@ mod tests {
         nota.wobble_time = NOTA_WOBBLE_PERIOD;
         assert!(!nota_mechanism_moving(&nota));
 
-        // Без ленты двигаться нечему, даже с защёлкнутым транспортом.
+        // Без катушек окно тоже просыпается: прижимные шайбы остаются на
+        // приборе, и мотор гонит их винты вхолостую.
         nota.has_tracks = false;
         nota.transport = NotaTransport::Next;
-        assert!(!nota_mechanism_moving(&nota));
+        assert!(nota_mechanism_moving(&nota));
     }
 
     #[test]
-    fn nota_without_tape_has_no_reels_to_turn() {
+    fn nota_without_tape_turns_the_spindles_but_not_the_counter() {
         // Пустой плейлист — магнитофон без катушек: клавиша Play защёлкивается
-        // и поднимает механизм, но крутить нечего.
+        // и поднимает механизм, спрайты катушек и плёнки не рисуются, но оси
+        // фиксаторов крутятся — мотор работает и вхолостую.
         let mut nota = NotaState::new();
         nota.has_tracks = false;
         nota.power_on = true;
         let press = nota_apply(&mut nota, ButtonAction::NotaPlay);
         assert_eq!(press.status.transport, NotaTransport::Play);
         assert!(nota_mechanism_lifted(&nota));
+        assert!(nota_mechanism_moving(&nota));
 
-        assert!(!nota_advance_reels(&mut nota, 0.1));
-        assert_eq!((nota.angle_left, nota.angle_right), (0.0, 0.0));
-        assert_eq!(nota.counter, 0.0);
-        assert!(!nota_mechanism_moving(&nota));
-
-        // Трек появился — лента заправлена, катушки пошли, счётчик ожил.
-        nota.has_tracks = true;
         assert!(nota_advance_reels(&mut nota, 0.1));
         assert_ne!(nota.angle_left, 0.0);
+        assert_ne!(nota.angle_right, 0.0);
+        // Ленты нет — счётчик стоит: он считает метраж, а не обороты вала.
+        assert_eq!(nota.counter, 0.0);
+
+        // Пауза останавливает оси так же, как катушки: кивок, потом покой.
+        nota.paused = true;
+        assert!(nota_advance_reels(&mut nota, 0.1));
+        assert_eq!((nota.spin_left, nota.spin_right), (0.0, 0.0));
+        assert!(!nota_advance_reels(&mut nota, NOTA_WOBBLE_PERIOD));
+
+        // Трек появился — лента заправлена, счётчик ожил.
+        nota.paused = false;
+        nota.has_tracks = true;
+        assert!(nota_advance_reels(&mut nota, 0.1));
         assert_ne!(nota.counter, 0.0);
     }
 
