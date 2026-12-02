@@ -54,8 +54,9 @@ impl ApplicationHandler<AppEvent> for App {
                 entries,
                 intent,
                 from_drop,
+                restore,
             } => {
-                self.apply_prepared_tracks(entries, intent, from_drop);
+                self.apply_prepared_tracks(entries, intent, from_drop, restore);
                 for state in &self.states {
                     state.window.request_redraw();
                 }
@@ -101,16 +102,46 @@ impl ApplicationHandler<AppEvent> for App {
         self.sync_track_ui();
         self.set_playback_ui();
         let startup_paths = std::mem::take(&mut self.startup_paths);
+        let restore = self.pending_restore.take();
+        // Файл из командной строки открывается с плейлистом: пользователь
+        // явно просил показать трек, и прятать список из прошлой сессии
+        // здесь неуместно.
+        let playlist_visible = if startup_paths.is_empty() {
+            restore
+                .as_ref()
+                .and_then(|session| session.playlist_visible)
+                .unwrap_or(true)
+        } else {
+            true
+        };
         if !startup_paths.is_empty() {
-            // Файлы из командной строки: плейлист пуст, поэтому первый трек
-            // загрузится в «деку» по правилу `was_empty` в
+            // Явно открытые файлы важнее прошлой сессии: не смешиваем их со
+            // старым плейлистом, чтобы «Открыть с помощью» давало ровно файл.
+            // Первый трек загрузится в «деку» по правилу `was_empty` в
             // `apply_prepared_tracks`.
             self.add_paths(&startup_paths, FileIntent::AddOnly);
+        } else if let Some(session) = restore
+            && !session.tracks.is_empty()
+        {
+            self.restore_session_tracks(session.tracks, session.current, session.position_secs);
         }
-        // Открываем плейлист под главным окном и центрируем всю группу.
-        self.toggle_window(event_loop, WindowKind::Playlist);
+        // Подсветка RANDOM должна соответствовать восстановленному режиму ещё
+        // до первого клика.
+        let shuffle = self.playlist.shuffle();
+        for state in &mut self.states {
+            state.renderer.set_shuffle(shuffle);
+        }
+        if playlist_visible {
+            // Открываем плейлист под главным окном и центрируем всю группу.
+            self.toggle_window(event_loop, WindowKind::Playlist);
+        }
         self.arrange_startup_windows(event_loop);
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_spectrum));
+    }
+
+    /// Сохраняет сессию перед выходом (закрытие окна, `event_loop.exit()`).
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_session();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

@@ -30,10 +30,21 @@ impl App {
         }
         let width = main_size.width as i32;
         let height = main_size.height as i32;
-        // Плейлист остаётся в размере своего макета (см. `window_layout`).
-        let (_, playlist_size) = window_layout(WindowKind::Playlist);
-        let playlist_width = (playlist_size.width * dpi).round() as i32;
-        let playlist_height = (playlist_size.height * dpi).round() as i32;
+        // Скрытый плейлист не участвует в раскладке: иначе главное окно
+        // центрировалось бы вместе с пустым местом под ним.
+        let playlist_visible = self.states.iter().any(|state| {
+            state.kind == WindowKind::Playlist && state.window.is_visible() == Some(true)
+        });
+        let (playlist_width, playlist_height) = if playlist_visible {
+            // Плейлист остаётся в размере своего макета (см. `window_layout`).
+            let (_, playlist_size) = window_layout(WindowKind::Playlist);
+            (
+                (playlist_size.width * dpi).round() as i32,
+                (playlist_size.height * dpi).round() as i32,
+            )
+        } else {
+            (0, 0)
+        };
         let group_width = width.max(playlist_width);
         let group_height = height + playlist_height;
 
@@ -71,10 +82,11 @@ impl App {
         {
             move_window(&main.window, main_x, y);
         }
-        if let Some(playlist) = self
-            .states
-            .iter_mut()
-            .find(|state| state.kind == WindowKind::Playlist)
+        if playlist_visible
+            && let Some(playlist) = self
+                .states
+                .iter_mut()
+                .find(|state| state.kind == WindowKind::Playlist)
         {
             let _ = playlist.window.request_inner_size(PhysicalSize::new(
                 playlist_width as u32,
@@ -87,6 +99,40 @@ impl App {
             target: "wp_app",
             "startup layout: main {width}x{height} at ({main_x}, {y}), playlist {playlist_width}x{playlist_height} at ({playlist_x}, {playlist_y})"
         );
+    }
+
+    /// Ставит плейлист вплотную под главным окном, не двигая само главное.
+    ///
+    /// Нужно, когда плейлист был скрыт в прошлой сессии и создаётся позже:
+    /// `window_layout` ставит его справа от главного, а привычное место —
+    /// «стопкой» под ним.
+    fn place_playlist_under_main(&mut self) {
+        let Some((main_position, main_size)) = self
+            .states
+            .iter()
+            .find(|state| state.kind == WindowKind::Main)
+            .and_then(|state| {
+                state
+                    .window
+                    .outer_position()
+                    .ok()
+                    .map(|position| (position, state.window.inner_size()))
+            })
+        else {
+            return;
+        };
+        let Some(playlist) = self
+            .states
+            .iter()
+            .find(|state| state.kind == WindowKind::Playlist)
+        else {
+            return;
+        };
+        let size = playlist.window.inner_size();
+        let x = main_position.x + (main_size.width as i32 - size.width as i32) / 2;
+        let y = main_position.y + main_size.height as i32;
+        move_window(&playlist.window, x, y);
+        playlist.window.request_redraw();
     }
 
     pub(crate) fn toggle_window(&mut self, event_loop: &ActiveEventLoop, kind: WindowKind) {
@@ -107,6 +153,7 @@ impl App {
                     state.window.set_visible(true);
                     state.window.request_redraw();
                     self.states.push(state);
+                    let shuffle = self.playlist.shuffle();
                     if kind == WindowKind::Playlist {
                         // Окно плейлиста создаётся лениво, и треки, добавленные
                         // до его открытия (аргументы запуска, drag & drop на
@@ -115,11 +162,17 @@ impl App {
                         self.sync_playlist_ui();
                         if let Some(state) = self.states.iter_mut().find(|state| state.kind == kind)
                         {
+                            // Восстановленный из сессии RANDOM подсвечивается и
+                            // в лениво созданном окне.
+                            state.renderer.set_shuffle(shuffle);
                             if let Some(current) = self.playlist.current_index() {
                                 state.renderer.select_row(current);
                             }
                             state.window.request_redraw();
                         }
+                        // Раскладка `window_layout` ставит плейлист справа;
+                        // привычное место — «стопкой» под главным окном.
+                        self.place_playlist_under_main();
                     }
                 }
                 Err(error) => log::error!("failed to create {}: {error:#}", kind.title()),

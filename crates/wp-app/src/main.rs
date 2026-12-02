@@ -33,9 +33,12 @@ mod library;
 mod library_ui;
 mod nota;
 mod playback;
+mod session;
 mod video;
 mod win32;
 mod window;
+
+use session::{Session, load_session};
 
 pub(crate) use layout::{
     SNAP_DISTANCE, asset_root, pin_window_origin, resize_zone, snap_candidates, sprite_dir,
@@ -136,6 +139,15 @@ enum FileIntent {
     LoadFirst,
 }
 
+/// Что восстановить после фонового чтения сессии.
+#[derive(Clone, Debug)]
+struct RestoreSelection {
+    /// Путь текущего трека в прошлой сессии.
+    current: Option<PathBuf>,
+    /// Позиция текущего трека в секундах.
+    position_secs: f64,
+}
+
 /// События из фоновых потоков (диалоги выбора файлов).
 #[derive(Debug)]
 enum AppEvent {
@@ -157,6 +169,8 @@ enum AppEvent {
         entries: Vec<PlaylistEntry>,
         intent: FileIntent,
         from_drop: bool,
+        /// Сессия: какой трек сделать текущим и с какой позиции продолжить.
+        restore: Option<RestoreSelection>,
     },
     /// Прогресс чтения метаданных при добавлении файлов.
     TracksAddProgress { done: usize, total: usize },
@@ -199,6 +213,9 @@ struct App {
     drop_deadline: Option<Instant>,
     /// Пути из командной строки, добавляются после создания окон.
     startup_paths: Vec<PathBuf>,
+    /// Прошлая сессия: настройки применяются сразу, плейлист — после
+    /// создания окон и в фоновом потоке.
+    pending_restore: Option<Session>,
     last_seek: Instant,
     last_logged_path: Option<PathBuf>,
     /// Какие окна были видимы до перехода в режим кассеты.
@@ -436,6 +453,29 @@ struct WindowResize {
 impl App {
     fn new(startup_paths: Vec<PathBuf>, gpu: GpuContext, proxy: EventLoopProxy<AppEvent>) -> Self {
         let now = Instant::now();
+        let audio = AudioDriver::new();
+        let mut playlist = AudioPlaylist::new();
+        // Настройки применяем сразу: они не зависят от окон. Плейлист и
+        // позиция ждут создания окон и читаются в фоне (см. `resumed`).
+        let pending_restore = load_session();
+        if let Some(session) = &pending_restore {
+            if let Some(volume) = session.volume {
+                audio.set_volume(volume);
+            }
+            if let Some(balance) = session.balance {
+                audio.set_balance(balance);
+            }
+            audio.set_tone(
+                session.bass_db.unwrap_or(0.0),
+                session.treble_db.unwrap_or(0.0),
+            );
+            if let Some(repeat) = session.repeat {
+                playlist.set_repeat(repeat);
+            }
+            if let Some(shuffle) = session.shuffle {
+                playlist.set_shuffle(shuffle);
+            }
+        }
         Self {
             states: Vec::new(),
             next_ticker: now + TICKER_INTERVAL,
@@ -443,11 +483,12 @@ impl App {
             last_spectrum_tick: now,
             next_clock: now + CLOCK_INTERVAL,
             modifiers: ModifiersState::default(),
-            audio: AudioDriver::new(),
-            playlist: AudioPlaylist::new(),
+            audio,
+            playlist,
             pending_drops: Vec::new(),
             drop_deadline: None,
             startup_paths,
+            pending_restore,
             last_seek: Instant::now(),
             last_logged_path: None,
             kassette_hidden: Vec::new(),
