@@ -12,7 +12,7 @@
 #     assets\sprites\playlist\...
 #     assets\sprites\library\...
 #     assets\sprites\kassettes\...
-#     assets\sprites\nota_202\...
+#     assets\sprites\nota_203\...
 #     assets\sprites\audio for nota_202\...   (mp3-эффекты клавиш «Ноты»)
 #
 # Этого достаточно: корень ресурсов ищется рядом с exe (см. `asset_root` в
@@ -35,6 +35,23 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Destination) { $Destination = Join-Path $root 'dist\winplayer' }
+$Destination = [System.IO.Path]::GetFullPath($Destination)
+
+# Защита от опечатки в -Destination: ниже каталог удаляется целиком
+# (`Remove-Item -Recurse -Force`). Корень диска, корень проекта и любой его
+# предок — это не дистрибутив, а данные пользователя.
+$trimmed = $Destination.TrimEnd('\', '/')
+$driveRoot = [System.IO.Path]::GetPathRoot($Destination).TrimEnd('\', '/')
+$rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\', '/')
+if ($trimmed -eq $driveRoot) {
+    throw "refusing -Destination at a drive root: $Destination"
+}
+if ($trimmed -eq $rootFull) {
+    throw "refusing -Destination at the project root: $Destination"
+}
+if ($rootFull.StartsWith($trimmed + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "refusing -Destination that contains the project: $Destination"
+}
 
 if (-not $SkipBuild) {
     & cargo build --release -p wp-app --manifest-path (Join-Path $root 'Cargo.toml')
@@ -61,8 +78,8 @@ Copy-Item -LiteralPath $exe -Destination $Destination
 # и в рантайме не нужны. `vinyl_record_player` не читается кодом вовсе,
 # поэтому не копируется.
 $spriteDirs = @(
-    'main_window', 'playlist', 'library', 'kassettes', 'nota_202',
-    'audio for nota_202'
+    'main_window', 'playlist', 'library', 'kassettes', 'nota_203',
+    'video_control', 'audio for nota_202'
 )
 foreach ($dir in $spriteDirs) {
     $src = Join-Path $root "assets\sprites\$dir"

@@ -1,4 +1,5 @@
-param([string]$Out = "C:\Users\2007f\Desktop\дубль\winplayer\tools\_shot.png")
+param([string]$Out)
+if (-not $Out) { $Out = Join-Path $PSScriptRoot '_shot.png' }
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms

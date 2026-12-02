@@ -1,5 +1,5 @@
 Add-Type -AssemblyName System.Drawing
-$root = 'C:\Users\2007f\Desktop\дубль\winplayer\assets\sprites\kassettes'
+$root = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\sprites\kassettes'
 foreach ($dir in (Get-ChildItem -Path $root -Directory | Sort-Object Name)) {
   $shell = Get-ChildItem -Path $dir.FullName -Filter 'kassette_*.png' | Select-Object -First 1
   if (-not $shell) { continue }

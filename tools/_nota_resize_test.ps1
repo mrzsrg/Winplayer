@@ -1,6 +1,7 @@
 param(
-    [string]$Exe = 'C:\Users\2007f\Desktop\winplayer\target\release\winplayer.exe'
+    [string]$Exe
 )
+if (-not $Exe) { $Exe = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\release\winplayer.exe' }
 
 Add-Type @"
 using System;
@@ -109,7 +110,7 @@ Start-Sleep -Milliseconds 400
 # Правый клик по кассете открывает «Ноту-202».
 Click (Center-Of $kassette 0.5 0.5) $RDOWN $RUP
 Start-Sleep -Seconds 2
-$nota = Find-Win 'WINPLAYER NOTA-202'
+$nota = Find-Win 'WINPLAYER NOTA-203'
 if ($nota -eq [IntPtr]::Zero) { 'nota window not found'; Stop-Process -Id $proc.Id -Force; exit 1 }
 [N]::SetWindowPos($nota, $TOPMOST, 0, 0, 0, 0, $SWP) | Out-Null
 [N]::SetForegroundWindow($nota) | Out-Null
@@ -122,7 +123,7 @@ $rect = New-Object N+RECT
 
 # Угол по кромке корпуса: 0.955 ширины полотна, 8 px от низа.
 $w = $before[0]; $hh = $before[1]
-$corner = @(($rect.Left + [int]($w * 2445.0 / 2561.0) - 5), ($rect.Top + $hh - 7))
+$corner = @(($rect.Left + [int]($w * 2445.0 / 2564.0) - 5), ($rect.Top + $hh - 7))
 $p = New-Object N+POINT
 $p.X = $corner[0]; $p.Y = $corner[1]
 $hit = [N]::WindowFromPoint($p)

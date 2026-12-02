@@ -13,8 +13,21 @@ rodio = { version = "0.18", features = ["symphonia-isomp4", "symphonia-aac"] }
 # Качественный ресемплер (sinc) вместо линейной интерполяции rodio.
 # FFT-ресемплер не нужен: частота источника фиксирована на трек.
 rubato = { version = "5.1", default-features = false }
-symphonia = { version = "0.5.5", default-features = false, features = ["aac", "alac", "isomp4"] }
-wp-core.workspace = true
+symphonia = { version = "0.5.5", default-features = false, features = [
+    "aac",
+    "adpcm",
+    "alac",
+    "flac",
+    "isomp4",
+    "mkv",
+    "mp1",
+    "mp2",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # WASAPI exclusive: тот же `windows`, что и в wp-video.
@@ -24,6 +37,9 @@ windows = { version = "0.62", features = [
     # `IKsFormatSupport` — дата-диапазоны KS-пина в обход движка
     # (диагностика в `examples/wasapi_probe.rs`).
     "Win32_Media_KernelStreaming",
+    # Запасной декодер звука для контейнеров и кодеков, которых нет в
+    # Symphonia: ALAC в MOV, AC-3, WMA, Opus в WebM и т.п.
+    "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     # `IMMDevice::Activate` (получение `IAudioClient`) в windows 0.62

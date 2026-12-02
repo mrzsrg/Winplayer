@@ -59,7 +59,7 @@ fn main() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(3000);
 
-    let player = AudioPlayer::new().expect("player");
+    let mut player = AudioPlayer::new();
     let info = player.open(Path::new(&track)).expect("open");
     println!(
         "opened: {} ({:.1}s)",

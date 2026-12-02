@@ -1,14 +1,14 @@
-"""Экспорт спрайтов окна «Нота-202 стерео» из `nota.psd`.
+"""Экспорт спрайтов окна «Нота-203 стерео» из `nota.psd`.
 
-PSD плоский: динамические узлы (катушки, плёнка, кнопки, стрелки, лампочка)
-лежат отдельными слоями поверх статической фотографии корпуса. Скрипт
-собирает:
+PSD плоский: динамические узлы (катушки, плёнка, кнопки, стрелки, лампочка,
+регуляторы) лежат отдельными слоями поверх статической фотографии корпуса.
+Скрипт собирает:
 
 * `nota_background.png` — корпус без динамических слоёв, обрезанный по
   непрозрачной части полотна (`CROP`);
 * катушки, плёнку, фиксаторы и их вращающиеся оси, стрелки VU, механизмы,
-  кнопки и лампочку — отдельными спрайтами с координатами относительно того же
-  кропа.
+  кнопки, регуляторы и лампочку — отдельными спрайтами с координатами
+  относительно того же кропа.
 
 Для кнопок нормальный и нажатый слои лежат в PSD со сдвигом. Чтобы клик не
 двигал кнопку, оба состояния сохраняются на общем полотне (объединение
@@ -32,12 +32,14 @@ from PIL import Image
 from psd_tools import PSDImage
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PSD = ROOT / "assets/sprites/nota_202/nota.psd"
-DEFAULT_OUT = ROOT / "assets/sprites/nota_202"
+DEFAULT_PSD = ROOT / "assets/sprites/nota_203/nota.psd"
+DEFAULT_OUT = ROOT / "assets/sprites/nota_203"
 
 # Непрозрачная часть полотна PSD. Пустые поля по краям окну не нужны: они
-# только увеличивают прозрачную рамку вокруг корпуса.
-CROP = (221, 226, 2782, 2931)
+# только увеличивают прозрачную рамку вокруг корпуса. Текущий `nota.psd`
+# обрезан вплотную к содержимому, поэтому начало координат — (3, 5), а не
+# старые поля большого полотна. Правая кромка — по катушке (до 2567).
+CROP = (3, 5, 2567, 2710)
 DESIGN_SIZE = (CROP[2] - CROP[0], CROP[3] - CROP[1])
 
 # Статические слои, которые запекаются в фон. VU-циферблаты и механизмы
@@ -67,10 +69,11 @@ PLAIN_SPRITES = [
     ("nota_spool_right", "right_spool_retainer"),
     ("nota_spool_axis_left", "left_spool_axis"),
     ("nota_spool_axis_right", "right_spool_axis"),
-    # Подсветка кромки верхней панели: видна только при включённом питании.
-    ("nota_on_effect", "on_effect"),
-    # Механизм под этой подсветкой. Виден и при выключенном питании: подсветка
-    # лишь ложится поверх него, поэтому слой лежит отдельным спрайтом.
+    # Верхняя панель: три готовых состояния из PSD. Сеть выключена, но
+    # механизм поднят — отдельный слой без подсветки; сеть включена — два
+    # варианта подсветки, без механизма и вместе с ним.
+    ("nota_on_effect", "on_effect без включения механизма"),
+    ("nota_on_effect_mechanism", "on_effect с включенным механизмом"),
     ("nota_on_mechanism", "on_mechanism_without_power_supply"),
     ("nota_light_on", "light_on"),
     # Регуляторы уровня каналов. В PSD все четыре ручки стоят в положении
@@ -80,6 +83,9 @@ PLAIN_SPRITES = [
     ("nota_play_two_chanal", "play_two_chanal"),
     ("nota_record_one_chanal", "record_one_chanal"),
     ("nota_record_two_chanal", "record_two_chanal"),
+    # Регулятор глубины СШП (системы шумопонижения): такая же ручка, как у
+    # уровней каналов, и так же стоит в PSD на «0».
+    ("nota_noise_reg", "сшп_регулировка"),
     # Ленточный счётчик: неподвижный кадр (тёмная подложка окна) и три
     # вертикальные ленты с цифрами 0..9. Ленты одинаковые по рисунку, но
     # лежат в PSD на своих местах — так их и экспортируем, а в коде двигаем
@@ -89,11 +95,6 @@ PLAIN_SPRITES = [
     ("nota_counter_1", "счетчик_1"),
     ("nota_counter_2", "счетчик_2"),
     ("nota_counter_3", "счетчик_3"),
-    # Три маленьких винта в нижней кромке окна. В PSD они лежат выше
-    # `main_fon`, поэтому рисуются поверх фона отдельными спрайтами.
-    ("nota_counter_pin_1", ("Слой 2", (1414, 1409, 1424, 1416))),
-    ("nota_counter_pin_2", ("Слой 3", (1470, 1410, 1480, 1417))),
-    ("nota_counter_pin_3", ("Слой 4", (1526, 1410, 1536, 1417))),
 ]
 
 # Кнопки: (префикс PNG, слой обычного состояния, слой нажатого состояния).
@@ -107,7 +108,7 @@ BUTTON_SPRITES = [
     ("nota_prev", "prev_btn", "prev_btn pressed"),
     # Нормальный Play теперь называется `play_btn`, а его нажатый слой
     # остался со старым именем `stop_btn pressed` (второй слой с таким именем).
-    ("nota_play", "play_btn", ("stop_btn pressed", (753, 1828, 869, 2068))),
+    ("nota_play", "play_btn", ("stop_btn pressed", (535, 1607, 651, 1847))),
     ("nota_next", "next_btn", "next_btn pressed"),
     ("nota_pause", "pause_btn", "pause_btn pressed"),
     ("nota_speed_9", "9_btn", "9_btn pressed"),
@@ -121,11 +122,15 @@ BUTTON_SPRITES = [
     ("nota_key_2", "2", "2_pressed"),
     ("nota_key_3", "3", "3_pressed"),
     ("nota_key_4", "4", "4_pressed"),
+    # Клавиша СШП: защёлкивается при включении шумопонижения и отжимается при
+    # выключении. Нажатый слой лежит со сдвигом, поэтому оба состояния — на
+    # общем полотне.
+    ("nota_noise", "сшп", "сшп_pressed"),
     # Новая кнопка Stop: оба слоя лежат выше транспорта, нажатый — со сдвигом.
     (
         "nota_stop",
-        ("stop_btn", (603, 1644, 889, 1740)),
-        ("stop_btn pressed", (605, 1639, 887, 1733)),
+        ("stop_btn", (385, 1423, 671, 1519)),
+        ("stop_btn pressed", (387, 1418, 669, 1512)),
     ),
     # Сброс ленточного счётчика: маленькая круглая кнопка справа от окна.
     (
@@ -277,8 +282,8 @@ def print_table(psd, out: Path | None = None, only: set[str] | None = None) -> N
     print("  # питание")
     if not selected("nota_power", only):
         return
-    off = find_layer(psd, ("off_btn", (2457, 2002, 2535, 2080)))
-    on = find_layer(psd, ("on_btn_pressed", (2449, 2000, 2530, 2082)))
+    off = find_layer(psd, ("off_btn", (2239, 1781, 2317, 1859)))
+    on = find_layer(psd, ("on_btn_pressed", (2231, 1779, 2312, 1861)))
     bbox = union_bbox(off.bbox, on.bbox)
     left, top = bbox[0] - CROP[0], bbox[1] - CROP[1]
     width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -322,8 +327,8 @@ def export(psd_path: Path, out: Path, only: set[str] | None = None) -> None:
     # плюс красное кольцо `on_btn_pressed`. В PSD по два слоя каждого имени,
     # берём ту пару, которая соответствует текущему draw-rect.
     if selected("nota_power", only):
-        off = find_layer(psd, ("off_btn", (2457, 2002, 2535, 2080)))
-        on = find_layer(psd, ("on_btn_pressed", (2449, 2000, 2530, 2082)))
+        off = find_layer(psd, ("off_btn", (2239, 1781, 2317, 1859)))
+        on = find_layer(psd, ("on_btn_pressed", (2231, 1779, 2312, 1861)))
         bbox = union_bbox(off.bbox, on.bbox)
         save_png(state_image([off], bbox), out / "nota_power.png")
         save_png(state_image([off, on], bbox), out / "nota_power_pressed.png")

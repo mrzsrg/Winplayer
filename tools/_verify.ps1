@@ -9,16 +9,17 @@ public class W5 {
 }
 public struct RECT { public int Left, Top, Right, Bottom; }
 "@
-$back = Start-Process -FilePath 'pwsh.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','C:\Users\2007f\Desktop\дубль\winplayer\tools\_backdrop.ps1','-TopMost','-Color',$Color -PassThru
+$root = Split-Path -Parent $PSScriptRoot
+$back = Start-Process -FilePath 'pwsh.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot '_backdrop.ps1'),'-TopMost','-Color',$Color -PassThru
 Start-Sleep -Seconds 4
-$p = Start-Process -FilePath 'C:\Users\2007f\Desktop\дубль\winplayer\target\release\winplayer.exe' -PassThru
+$p = Start-Process -FilePath (Join-Path $root 'target\release\winplayer.exe') -PassThru
 Start-Sleep -Seconds 10
 $p.Refresh()
 $hwnd = $p.MainWindowHandle
 [W5]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) | Out-Null
 Start-Sleep -Milliseconds 1500
 $file = Join-Path $env:TEMP "_ver_${Tag}.png"
-& 'C:\Users\2007f\Desktop\дубль\winplayer\tools\_screenshot.ps1' -Out $file | Out-Null
+& (Join-Path $PSScriptRoot '_screenshot.ps1') -Out $file | Out-Null
 $b = [System.Drawing.Bitmap]::FromFile($file)
 $wr = New-Object RECT
 [W5]::GetWindowRect($hwnd, [ref]$wr) | Out-Null

@@ -55,7 +55,7 @@ fn main() {
         .nth(1)
         .expect("usage: app_path_probe <audio file>");
 
-    let driver = AudioDriver::new().expect("audio driver");
+    let driver = AudioDriver::new();
     println!("driver up, volume={:.2}", driver.volume());
 
     // 1–2. То, что главное окно выставляет сразу после старта.

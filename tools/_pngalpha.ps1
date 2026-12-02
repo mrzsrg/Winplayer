@@ -1,5 +1,6 @@
 Add-Type -AssemblyName System.Drawing
-$files = @('C:\Users\2007f\Desktop\дубль\winplayer\assets\sprites\main_window\main_background.png','C:\Users\2007f\Desktop\дубль\winplayer\assets\sprites\playlist\playlist_background.png')
+$assets = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\sprites'
+$files = @((Join-Path $assets 'main_window\main_background.png'), (Join-Path $assets 'playlist\playlist_background.png'))
 foreach ($f in $files) {
   $b = [System.Drawing.Bitmap]::FromFile($f)
   Write-Output ("== {0}  {1}x{2}  fmt={3}" -f (Split-Path $f -Leaf), $b.Width, $b.Height, $b.PixelFormat)

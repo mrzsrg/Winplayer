@@ -1,0 +1,958 @@
+//! Обработчики winit: события окна, тики и пользовательские события.
+
+use super::*;
+
+impl ApplicationHandler<AppEvent> for App {
+    /// Результат диалога выбора файлов, пришедший из фонового потока.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::FilesChosen { paths, intent } => {
+                self.dialog_open = false;
+                log::info!("File dialog: {} path(s) chosen", paths.len());
+                if let Some(first) = paths.first() {
+                    self.remember_dialog_dir(first);
+                }
+                self.add_paths(&paths, intent);
+                for state in &self.states {
+                    state.window.request_redraw();
+                }
+            }
+            AppEvent::PlaylistChosen(path) => {
+                self.dialog_open = false;
+                log::info!("Playlist dialog: {} chosen", path.display());
+                self.remember_dialog_dir(&path);
+                self.load_playlist_file(&path);
+                for state in &self.states {
+                    state.window.request_redraw();
+                }
+            }
+            AppEvent::PlaylistSavePath(path) => {
+                self.dialog_open = false;
+                log::info!("Save dialog: {} chosen", path.display());
+                self.remember_dialog_dir(&path);
+                self.save_playlist_file(&path);
+            }
+            AppEvent::LibraryScanProgress { found, scanned } => {
+                self.library_found = found;
+                self.library_scanned = scanned;
+                self.update_library_status();
+            }
+            AppEvent::LibraryScanDone { folders } => {
+                self.library_scanning = false;
+                self.library_found = folders.len();
+                log::info!("Library scan done: {} folder(s)", folders.len());
+                self.library = folders;
+                save_library_cache(&self.library);
+                self.sync_library_ui();
+            }
+            AppEvent::DialogClosed => {
+                self.dialog_open = false;
+                log::info!("File dialog closed without selection");
+            }
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.states.is_empty() {
+            return;
+        }
+        // При старте создаём главное окно, а сразу после него открываем
+        // плейлист — плеер должен запускаться уже сложенным «стопкой».
+        // Кассета по-прежнему инициализируется лениво.
+        match create_state(event_loop, &self.gpu, WindowKind::Main) {
+            Ok(mut state) => {
+                if let Err(error) = state.render_frame() {
+                    log::warn!(
+                        "first render for {} failed: {error:?}",
+                        WindowKind::Main.title()
+                    );
+                }
+                state.window.set_visible(true);
+                state.window.request_redraw();
+                self.states.push(state);
+            }
+            Err(error) => log::error!("failed to create {}: {error:#}", WindowKind::Main.title()),
+        }
+        if self.states.is_empty() {
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        self.next_ticker = now + TICKER_INTERVAL;
+        self.next_spectrum = now + SPECTRUM_INTERVAL;
+        self.last_spectrum_tick = now;
+        self.next_clock = now + CLOCK_INTERVAL;
+        self.sync_playlist_ui();
+        self.sync_track_ui();
+        self.set_playback_ui();
+        let startup_paths = std::mem::take(&mut self.startup_paths);
+        if !startup_paths.is_empty() {
+            // Файлы из командной строки: плейлист пуст, поэтому первый трек
+            // загрузится в «деку» по правилу `was_empty` в `add_audio_files`.
+            self.add_paths(&startup_paths, FileIntent::AddOnly);
+        }
+        // Открываем плейлист под главным окном и центрируем всю группу.
+        self.toggle_window(event_loop, WindowKind::Playlist);
+        self.arrange_startup_windows(event_loop);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_spectrum));
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut redraw = false;
+
+        self.process_dropped_files(now);
+        // Катушки «Ноты» рисуются только при непустом плейлисте: состояние
+        // сверяется здесь, чтобы не расходиться с любым способом его правки.
+        self.sync_nota_tracks();
+        self.handle_track_end();
+        // Изменение размера применяется с троттлингом: доводим его до
+        // последнего положения курсора, пока мышь ещё удерживается.
+        let resizing = self.flush_window_resize();
+        if resizing {
+            // Мышь могла замереть на месте: `WM_PAINT` приходит только при
+            // изменении размера окна, поэтому досылаем запрос кадра, когда
+            // интервал [`RESIZE_FRAME`] истёк.
+            for index in 0..self.states.len() {
+                if self.states[index].resize.is_some() {
+                    self.request_resize_frame(index);
+                }
+            }
+        }
+        // Отпускание мыши могло не дойти до окна (потеря фокуса посреди
+        // ресайза): доделываем пересборку надписей, как только перетаскивание
+        // перестало быть активным.
+        for state in &mut self.states {
+            if state.resize.is_none() && state.renderer.needs_text_rebake() {
+                state.renderer.finalize_resize();
+                state.window.request_redraw();
+            }
+        }
+
+        // Анимация питания: пока прибор разгорается или гаснет, продвигаем
+        // переход и просим следующий кадр, пока он не завершится.
+        let power_dt = now
+            .saturating_duration_since(self.last_power_tick)
+            .as_secs_f32();
+        self.last_power_tick = now;
+        let mut power_busy = false;
+        let mut power_settled = None;
+        for state in &mut self.states {
+            if state.kind == WindowKind::Main && state.renderer.power_animating() {
+                state.renderer.advance_power(power_dt);
+                power_busy = true;
+                if !state.renderer.power_animating() {
+                    power_settled = Some(state.renderer.power_state());
+                }
+            }
+        }
+        if power_busy {
+            redraw = true;
+        }
+        if let Some(power) = power_settled {
+            // Анимация питания закончилась: магнитофон узнаёт об этом первым,
+            // чтобы подхватить ленту ровно в момент, когда прибор включился.
+            self.sync_nota_power(power == PowerState::On);
+            if power == PowerState::On {
+                self.nota_on_power_up();
+            }
+        }
+
+        // Оверлей полноэкранного видео: плавное всплывание/скрытие идёт по
+        // общим часам, а по истечении таймера управление прячется вместе с
+        // курсором. Пока идёт затухание, цикл просыпается на каждый кадр.
+        let mut fullscreen_busy = false;
+        if self.video_fullscreen.is_some() {
+            if let Some(until) = self.fullscreen_controls_until
+                && now >= until
+            {
+                self.hide_fullscreen_controls();
+            }
+            let dt = now
+                .saturating_duration_since(self.last_fullscreen_tick)
+                .as_secs_f32()
+                .min(FULLSCREEN_CONTROLS_FRAME.as_secs_f32() * 2.0);
+            self.last_fullscreen_tick = now;
+            if let Some(fullscreen) = self.video_fullscreen.as_mut()
+                && fullscreen.surface.advance_controls(dt)
+            {
+                fullscreen.window.request_redraw();
+                fullscreen_busy = true;
+            }
+        }
+
+        // Автоповтор удержания кнопки: ступенчатые регуляторы продолжают
+        // шагать (VOL/BALANCE/BASS/TREBLE), а NEXT/PREV перематывают трек.
+        let mut repeat = None;
+        if let Some(hold) = self.hold.as_mut()
+            && now >= hold.next
+        {
+            let interval = if HoldRepeat::is_seek(hold.action) {
+                SEEK_HOLD_REPEAT
+            } else {
+                HOLD_REPEAT
+            };
+            hold.next = now + interval;
+            hold.repeated = true;
+            repeat = Some((hold.window, hold.action));
+        }
+        if let Some((window, action)) = repeat {
+            if HoldRepeat::is_seek(action) {
+                self.seek_hold(window, action);
+            } else {
+                self.step_control(window, action);
+            }
+            redraw = true;
+        }
+
+        if now >= self.next_ticker {
+            // Строку прокручивает только главное окно; короткий заголовок
+            // помещается в поле целиком, и тогда перерисовки не нужны.
+            let mut scrolled = false;
+            for state in &mut self.states {
+                if state.renderer.advance_ticker() {
+                    scrolled = true;
+                }
+            }
+            if scrolled {
+                redraw = true;
+            }
+            self.next_ticker = now + TICKER_INTERVAL;
+        }
+        if now >= self.next_spectrum {
+            let samples = self.audio.spectrum_samples(2048);
+            let (vu_left, vu_right) = self.audio.vu_channels();
+            if let Some(main) = self.main_mut()
+                && main
+                    .renderer
+                    .update_audio_spectrum(&samples, vu_left, vu_right)
+            {
+                redraw = true;
+            }
+            // Катушки кассеты и «Ноты» крутятся только во время
+            // воспроизведения; стрелки VU «Ноты» следуют за сигналом.
+            let playing = self.audio.state() == AudioPlaybackState::Playing;
+            // `dt` берём по фактическому времени, а не по номинальному
+            // интервалу: если цикл проснулся позже срока (перетаскивание,
+            // тяжёлый кадр), анимация не замедлится. Верхняя граница не даёт
+            // катушкам прыгнуть после долгой спячки.
+            let dt = now
+                .saturating_duration_since(self.last_spectrum_tick)
+                .as_secs_f32()
+                .min(SPECTRUM_INTERVAL.as_secs_f32() * 2.0);
+            self.last_spectrum_tick = now;
+            if self.nota_rewind.is_some() && self.tick_nota_rewind(dt) {
+                redraw = true;
+            }
+            for state in &mut self.states {
+                if state.window.is_visible() != Some(true) {
+                    continue;
+                }
+                let changed = match state.kind {
+                    WindowKind::Kassette => state.renderer.advance_kassette(dt, playing),
+                    WindowKind::Nota => state.renderer.tick_nota(dt, vu_left, vu_right),
+                    _ => false,
+                };
+                if changed {
+                    redraw = true;
+                }
+            }
+            self.next_spectrum = now + SPECTRUM_INTERVAL;
+        }
+        if now >= self.next_clock {
+            let position = self.audio.position_secs();
+            let duration = self.audio.duration_secs();
+            let volume = self.audio.volume();
+            let balance = self.audio.balance();
+            // Часы идут 4 раза в секунду: пока трек играет, обновляется
+            // позиция и стрелка seek, а на паузе показания не меняются.
+            // Кадр просим только при реальном изменении табло.
+            let mut clock_changed = false;
+            if let Some(main) = self.main_mut() {
+                clock_changed |= main.renderer.set_seek_from_audio(position, duration);
+                clock_changed |= main.renderer.set_mix_from_audio(volume, balance);
+                // Двоеточия времени мигают по тем же часам: 250-мс тик даёт
+                // ровную смену фазы раз в полсекунды без отдельного таймера.
+                clock_changed |= main
+                    .renderer
+                    .advance_lcd_blink(CLOCK_INTERVAL.as_secs_f32());
+            }
+            // Часы на панели времени плейлиста идут синхронно с аудио.
+            for state in &mut self.states {
+                if state.kind == WindowKind::Playlist
+                    && state.renderer.set_playlist_position(position)
+                {
+                    clock_changed = true;
+                }
+            }
+            // Обратная синхронизация тембра: значения могут меняться из
+            // аудиопотока/клавиатуры — UI должен видеть актуальные ручки.
+            clock_changed |= self.sync_audio_to_ui();
+            // Обновляем playback state (Playing/Paused/Stopped) — без этого
+            // UI-индикаторы (Play/Pause, VU‑метр) не реагируют на асинхронные
+            // смены состояния аудиопотока.
+            clock_changed |= self.set_playback_ui();
+            if clock_changed {
+                redraw = true;
+            }
+            // Таймеры оверлея полноэкранного видео идут по тем же часам.
+            if self.video_fullscreen.is_some() {
+                self.sync_fullscreen_controls();
+            }
+            self.next_clock = now + CLOCK_INTERVAL;
+        }
+        if now >= self.next_video {
+            if self.refresh_video() {
+                redraw = true;
+            }
+            self.next_video = now + VIDEO_INTERVAL;
+        }
+        // Регулировка громкости/баланса прячет кадр на секунду: когда пауза
+        // истекла, возвращаем последний кадр (текстура всё это время
+        // обновлялась декодером).
+        if let Some(until) = self.video_peek_until
+            && now >= until
+        {
+            self.video_peek_until = None;
+            log::info!("video: peek end, frame restored");
+            if let Some(main) = self.main_mut() {
+                main.renderer.set_video_suppressed(false);
+                main.window.request_redraw();
+            }
+            redraw = true;
+        }
+        if redraw {
+            for state in &self.states {
+                state.window.request_redraw();
+            }
+        }
+        let mut wake = self.next_ticker.min(self.next_clock);
+        if self.spectrum_active() {
+            // Спектр и стрелки двигаются только при воспроизведении и пока
+            // затухают: в тишине тик 30 мс приложению не нужен.
+            wake = wake.min(self.next_spectrum);
+        }
+        if let Some(deadline) = self.drop_deadline {
+            wake = wake.min(deadline);
+        }
+        if let Some(hold) = self.hold.as_ref() {
+            wake = wake.min(hold.next);
+        }
+        if power_busy {
+            wake = wake.min(Instant::now() + POWER_FRAME);
+        }
+        if let Some(until) = self.video_peek_until {
+            // Пока кадр скрыт, будим цикл ровно к моменту возврата.
+            wake = wake.min(until);
+        }
+        if let Some(until) = self.fullscreen_controls_until {
+            // Управление прячется ровно к сроку, даже если мышь замерла.
+            wake = wake.min(until);
+        }
+        if fullscreen_busy {
+            // Идёт всплывание/затухание оверлея — следующий кадр анимации.
+            wake = wake.min(Instant::now() + FULLSCREEN_CONTROLS_FRAME);
+        }
+        if self.video_live() {
+            // Пока открыт файл с видео, кадры забираются 60 раз в секунду:
+            // без этого `WaitUntil` спал бы до ближайшего тика часов (250 мс).
+            wake = wake.min(self.next_video);
+        }
+        if resizing {
+            // Пока окно тянется за угол, просыпаемся на каждый шаг троттлинга:
+            // последнее положение курсора должно примениться без задержки.
+            wake = wake.min(Instant::now() + RESIZE_STEP);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        // Полноэкранное видео — отдельное окно без WindowState: у него свои
+        // события (Esc/правый клик закрывают, resize меняет конфиг поверхности).
+        if self
+            .video_fullscreen
+            .as_ref()
+            .is_some_and(|fullscreen| fullscreen.window.id() == window_id)
+        {
+            self.fullscreen_event(event_loop, event);
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let control = self.modifiers.control_key();
+                let shift = self.modifiers.shift_key();
+
+                // Escape больше не закрывает приложение: выход только по Close.
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                    return;
+                }
+                if control
+                    && matches!(&event.logical_key, Key::Character(character) if character.eq_ignore_ascii_case("d"))
+                {
+                    self.toggle_double_size();
+                    return;
+                }
+
+                let kind = self
+                    .states
+                    .iter()
+                    .find(|state| state.window.id() == window_id)
+                    .map(|state| state.kind);
+
+                // Глобальные горячие клавиши референсного плеера.
+                if !control && let Key::Character(text) = &event.logical_key {
+                    let key = text.to_lowercase();
+                    let mut handled = true;
+                    match key.as_str() {
+                        "v" => {
+                            self.play_current();
+                        }
+                        "c" => {
+                            self.toggle_pause();
+                        }
+                        "x" => {
+                            self.stop_playback();
+                        }
+                        "z" => {
+                            self.previous_track();
+                        }
+                        "b" => {
+                            self.next_track();
+                        }
+                        "l" => {
+                            self.eject_file();
+                        }
+                        "s" => {
+                            self.toggle_shuffle();
+                        }
+                        "r" => {
+                            self.cycle_repeat();
+                        }
+                        _ => {
+                            handled = false;
+                        }
+                    }
+                    if handled {
+                        return;
+                    }
+                }
+
+                if matches!(event.logical_key, Key::Named(NamedKey::Space)) {
+                    self.toggle_pause();
+                    return;
+                }
+
+                // Действия списков, требующие &mut self.
+                if kind == Some(WindowKind::Playlist) {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            let selected = self
+                                .states
+                                .iter()
+                                .find(|state| state.window.id() == window_id)
+                                .and_then(|state| {
+                                    state.renderer.playlist_selection().first().copied()
+                                });
+                            if let Some(index) = selected {
+                                // Enter — то же, что клик по строке: если трек
+                                // играл, выбранный сразу начинает играть.
+                                let was_playing = self.audio.state() == AudioPlaybackState::Playing;
+                                self.open_entry(index, was_playing);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::Delete) => {
+                            self.remove_selected();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                // Enter в библиотеке добавляет отмеченные папки в плейлист.
+                if kind == Some(WindowKind::Library)
+                    && matches!(event.logical_key, Key::Named(NamedKey::Enter))
+                {
+                    self.add_library_selection();
+                    return;
+                }
+
+                let step = 0.02f32;
+                let key = event.logical_key.clone();
+                let mut changed = false;
+                let mut seek_changed = false;
+                {
+                    let Some(state) = self.state_mut(window_id) else {
+                        return;
+                    };
+                    match state.kind {
+                        WindowKind::Main => match key {
+                            Key::Named(NamedKey::ArrowLeft) if shift => {
+                                state.renderer.nudge_balance(-step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowRight) if shift => {
+                                state.renderer.nudge_balance(step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                state.renderer.nudge_seek(-step);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                state.renderer.nudge_seek(step);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowUp) => {
+                                state.renderer.nudge_volume(step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                state.renderer.nudge_volume(-step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::PageUp) => {
+                                state.renderer.nudge_seek(0.1);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::PageDown) => {
+                                state.renderer.nudge_seek(-0.1);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                state.renderer.nudge_seek(-1.0);
+                                seek_changed = true;
+                            }
+                            Key::Named(NamedKey::End) => {
+                                state.renderer.nudge_seek(1.0);
+                                seek_changed = true;
+                            }
+                            _ => {}
+                        },
+                        WindowKind::Playlist | WindowKind::Library => {
+                            let rows = state.renderer.playlist_row_count();
+                            // Шаг PageUp/PageDown — реально видимое число строк:
+                            // у растянутого окна их больше, чем константа макета.
+                            let page = state.renderer.page_rows().max(1) as i32;
+                            let selected = state.renderer.playlist_selection().first().copied();
+                            match key {
+                                Key::Named(NamedKey::ArrowUp) => {
+                                    let next =
+                                        selected.map(|index| index.saturating_sub(1)).unwrap_or(0);
+                                    state.renderer.select_row(next);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::ArrowDown) => {
+                                    let next = selected
+                                        .map(|index| (index + 1).min(rows.saturating_sub(1)))
+                                        .unwrap_or(0);
+                                    state.renderer.select_row(next);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::PageUp) => {
+                                    state.renderer.scroll_rows(-page);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::PageDown) => {
+                                    state.renderer.scroll_rows(page);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::Home) => {
+                                    state.renderer.scroll_rows(-i32::MAX / 2);
+                                    changed = true;
+                                }
+                                Key::Named(NamedKey::End) => {
+                                    state.renderer.scroll_rows(i32::MAX / 2);
+                                    changed = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // В мини-режиме нет ползунков: только перетаскивание
+                        // окна и изменение размера правым нижним углом.
+                        WindowKind::Kassette | WindowKind::Nota => {}
+                    }
+                    state.window.request_redraw();
+                }
+                if changed || seek_changed {
+                    self.sync_ui_to_audio(window_id, seek_changed);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (window_dragging, window_resizing) = self
+                    .state_mut(window_id)
+                    .map(|state| {
+                        state.cursor = position;
+                        (state.drag.is_some(), state.resize.is_some())
+                    })
+                    .unwrap_or((false, false));
+                if window_dragging {
+                    self.drag_window_move(window_id);
+                } else if window_resizing {
+                    self.resize_window_move(window_id);
+                } else {
+                    let mut redraw = false;
+                    let mut knob_drag = false;
+                    if let Some(state) = self.state_mut(window_id) {
+                        let size = state.window.inner_size();
+                        let dpi = state.window.scale_factor();
+                        let in_zone = resize_zone(state.kind, size, state.scale, dpi, position);
+                        if in_zone != state.resize_hover {
+                            state.resize_hover = in_zone;
+                            state.window.set_cursor(match in_zone {
+                                Some(ResizeEdge::Corner) => CursorIcon::NwseResize,
+                                Some(ResizeEdge::Bottom) => CursorIcon::NsResize,
+                                None => CursorIcon::Default,
+                            });
+                        }
+                        redraw = state.renderer.pointer_move(position);
+                        knob_drag = state.renderer.nota_knob_dragging();
+                    }
+                    if redraw && let Some(state) = self.state_mut(window_id) {
+                        state.window.request_redraw();
+                    }
+                    if knob_drag {
+                        // Регулятор «Ноты» в руке: уровень уходит в звук на
+                        // каждом движении мыши, иначе громкость канала менялась
+                        // бы только после отпускания кнопки.
+                        self.sync_ui_to_audio(window_id, false);
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hold = None;
+                if let Some(state) = self.state_mut(window_id)
+                    && state.drag.is_none()
+                    && state.resize.is_none()
+                {
+                    if state.resize_hover.is_some() {
+                        state.resize_hover = None;
+                        state.window.set_cursor(CursorIcon::Default);
+                    }
+                    state.renderer.pointer_cancel();
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: button_state,
+                button,
+                ..
+            } => {
+                if button == MouseButton::Right {
+                    if button_state == ElementState::Pressed {
+                        let kind = self
+                            .states
+                            .iter()
+                            .find(|state| state.window.id() == window_id)
+                            .map(|state| state.kind);
+                        match kind {
+                            // Правый клик по кассете открывает катушечный
+                            // магнитофон «Нота-202».
+                            Some(WindowKind::Kassette) => {
+                                self.open_nota_view(event_loop);
+                                return;
+                            }
+                            // Возврат к основному интерфейсу — правый клик по
+                            // табличке «НОТА» на корпусе магнитофона.
+                            Some(WindowKind::Nota) => {
+                                let on_logo = self
+                                    .state_mut(window_id)
+                                    .is_some_and(|state| state.renderer.nota_logo_at(state.cursor));
+                                if on_logo {
+                                    self.exit_kassette_mode();
+                                }
+                                return;
+                            }
+                            // Правый клик в любом месте главного окна открывает
+                            // или скрывает плейлист.
+                            Some(WindowKind::Main) => {
+                                self.toggle_window(event_loop, WindowKind::Playlist);
+                                return;
+                            }
+                            _ => {}
+                        }
+                        // Удаление правым кликом работает только в плейлисте:
+                        // в библиотеке индексы строк — это папки, а не треки.
+                        if kind != Some(WindowKind::Playlist) {
+                            return;
+                        }
+                        // Правый клик по строке — удалить её (или всё выделение,
+                        // если кликнули по одной из выделенных строк).
+                        let Some(state) = self.state_mut(window_id) else {
+                            return;
+                        };
+                        let cursor = state.cursor;
+                        let Some(index) = state.renderer.row_at_position(cursor) else {
+                            return;
+                        };
+                        let already_selected = state.renderer.playlist_selection().contains(&index);
+                        if !already_selected {
+                            state.renderer.set_playlist_selection(vec![index]);
+                        }
+                        self.remove_selected();
+                        if let Some(state) = self.state_mut(window_id) {
+                            state.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if button != MouseButton::Left {
+                    return;
+                }
+                if button_state == ElementState::Pressed {
+                    // Двойной клик по видеополю разворачивает видео на весь
+                    // экран (и не передаёт клик дальше как обычное нажатие).
+                    if self.video_double_click(window_id) {
+                        self.open_video_fullscreen(event_loop);
+                        return;
+                    }
+                    // Нажатие на кнопку-регулятор включает автоповтор: значения
+                    // продолжают шагать, пока кнопка удерживается.
+                    let outcome = {
+                        let Some(state) = self.state_mut(window_id) else {
+                            return;
+                        };
+                        let cursor = state.cursor;
+                        let size = state.window.inner_size();
+                        let dpi = state.window.scale_factor();
+                        let in_zone = resize_zone(state.kind, size, state.scale, dpi, cursor);
+                        let is_down = state.renderer.pointer_down(cursor);
+                        let titlebar =
+                            !is_down && in_zone.is_none() && state.renderer.is_titlebar(cursor);
+                        let hold_action = if is_down {
+                            state.window.request_redraw();
+                            state
+                                .renderer
+                                .pressed_action()
+                                .filter(|action| HoldRepeat::is_holdable(*action))
+                        } else {
+                            None
+                        };
+                        (is_down, in_zone, titlebar, hold_action)
+                    };
+                    let (is_down, in_zone, titlebar, hold_action) = outcome;
+                    self.hold = hold_action.map(|action| HoldRepeat {
+                        action,
+                        window: window_id,
+                        next: Instant::now() + HOLD_DELAY,
+                        repeated: false,
+                    });
+                    if is_down {
+                        // Состояние нажатия уже отрисовано в pointer_down.
+                    } else if let Some(edge) = in_zone {
+                        self.begin_window_resize(window_id, edge);
+                    } else if titlebar {
+                        self.begin_window_drag(window_id);
+                    }
+                } else {
+                    // Если автоповтор уже срабатывал, шаг от самого клика не
+                    // нужен — иначе значение прыгало бы на лишнюю ступень.
+                    let repeated = self.hold.take().is_some_and(|hold| hold.repeated);
+                    let dragging = self
+                        .state_mut(window_id)
+                        .is_some_and(|state| state.drag.is_some());
+                    let resizing = self
+                        .state_mut(window_id)
+                        .is_some_and(|state| state.resize.is_some());
+                    if dragging {
+                        // Для кассеты вся поверхность — titlebar, поэтому
+                        // каждый клик начинает drag. Клик без перемещения
+                        // мыши обрабатываем как переключение на следующий трек.
+                        let is_kassette_click = self
+                            .states
+                            .iter()
+                            .find(|state| state.window.id() == window_id)
+                            .is_some_and(|state| {
+                                state.kind == WindowKind::Kassette
+                                    && state.drag.as_ref().is_some_and(|d| !d.moved)
+                            });
+                        self.end_window_drag(window_id);
+                        if is_kassette_click {
+                            self.next_track();
+                        }
+                        if let Some(state) = self.state_mut(window_id) {
+                            state.window.request_redraw();
+                        }
+                    } else if resizing {
+                        self.end_window_resize(window_id);
+                        if let Some(state) = self.state_mut(window_id) {
+                            state.window.request_redraw();
+                        }
+                    } else {
+                        let action = self
+                            .state_mut(window_id)
+                            .and_then(|state| state.renderer.pointer_up());
+                        if let Some(action) = action {
+                            if repeated {
+                                // Значение уже догнал автоповтор — только
+                                // перерисовываем отпущенную кнопку.
+                                if let Some(state) = self.state_mut(window_id) {
+                                    state.window.request_redraw();
+                                }
+                            } else {
+                                self.handle_button_action(event_loop, window_id, action);
+                            }
+                        }
+                        // Фиксируем положение ползунков в аудиодвижке.
+                        self.sync_ui_to_audio(window_id, true);
+
+                        let (activation, row_move) = self
+                            .state_mut(window_id)
+                            .map(|state| {
+                                (
+                                    state.renderer.take_row_activation(),
+                                    state.renderer.take_row_move(),
+                                )
+                            })
+                            .unwrap_or((None, None));
+
+                        if let Some((from, to)) = row_move {
+                            // Перетаскивание строки: меняем порядок и сохраняем выделение.
+                            if self.playlist.move_entry(from, to) {
+                                self.sync_playlist_ui();
+                                if let Some(state) = self.state_mut(window_id) {
+                                    state.renderer.select_row(to);
+                                    state.window.request_redraw();
+                                }
+                                log::info!("Playlist: moved track {from} -> {to}");
+                            }
+                        } else if let Some(index) = activation {
+                            // Одиночный клик по строке выбирает и загружает трек.
+                            // Если музыка уже играла, новый трек сразу продолжает
+                            // играть; на паузе/остановке — только загружается.
+                            let was_playing = self.audio.state() == AudioPlaybackState::Playing;
+                            log::info!(
+                                "Playlist: click on track index {index}, loading (autoplay: {was_playing})"
+                            );
+                            self.open_entry(index, was_playing);
+                            if let Some(state) = self.state_mut(window_id) {
+                                state.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, vertical) => vertical,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / 40.0) as f32,
+                };
+                if amount.abs() < 0.01 {
+                    return;
+                }
+                let kind = self
+                    .states
+                    .iter()
+                    .find(|state| state.window.id() == window_id)
+                    .map(|state| state.kind);
+                if kind.is_some_and(|kind| kind.is_list())
+                    && let Some(state) = self.state_mut(window_id)
+                {
+                    let rows = if amount > 0.0 { -1 } else { 1 };
+                    state.renderer.scroll_rows(rows);
+                    state.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                // Референсный плеер принимает файлы и папки; папки разворачиваются рекурсивно.
+                if is_media_path(&path) || path.is_dir() {
+                    // Бросок только пополняет плейлист: текущий трек в «деке» не
+                    // меняется, звук сам не включается — и на магнитофоне тоже
+                    // (см. `process_dropped_files`).
+                    self.pending_drops.push(path);
+                    self.drop_deadline = Some(Instant::now() + DROP_DELAY);
+                    if let Some(state) = self.state_mut(window_id) {
+                        state.window.request_redraw();
+                    }
+                } else {
+                    log::warn!("Ignoring dropped file: {}", path.display());
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.pending_drops.clear();
+                self.drop_deadline = None;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::Resized(event_size) => {
+                if let Some(state) = self.state_mut(window_id) {
+                    // Размер берём у самого окна, а не из события: winit
+                    // присылает `Resized` и для «стартового» размера окна по
+                    // умолчанию (`CW_USEDEFAULT`, на 1920×1080 это 1440×759),
+                    // к моменту обработки окно уже настоящего размера. По
+                    // `event_size` поверхность и оконный регион настраивались
+                    // бы под чужой размер, а регион больше окна — это
+                    // вернувшиеся чёрные уголки.
+                    let actual = state.window.inner_size();
+                    let size = if actual.width == 0 || actual.height == 0 {
+                        event_size
+                    } else {
+                        actual
+                    };
+                    let dpi = state.window.scale_factor();
+                    let [base_width, _base_height] = state.base_size;
+                    // Масштаб определяем по ширине: высоту плейлиста можно
+                    // менять отдельно нижней гранью, не затрагивая ширину.
+                    let scale_x = size.width as f64 / (base_width as f64 * dpi);
+                    state.scale = scale_x.clamp(SCALE_MIN, SCALE_MAX);
+                    let live = state.resize.is_some();
+                    if live {
+                        // Идёт перетаскивание: пересобираем только раскладку.
+                        // Текстовая текстура пересоздаётся один раз в
+                        // end_window_resize — иначе на каждый шаг мыши
+                        // приходилась бы полная растеризация всех надписей.
+                        state.renderer.resize_live(size);
+                    } else {
+                        state.renderer.resize(size);
+                    }
+                    // Контур окна пересчитывается вместе с размером: у
+                    // плейлиста скошенные углы едут за нижней гранью. Пока
+                    // окно тянут, регион задаётся без перерисовки: видимый
+                    // результат всё равно даёт ближайший кадр, а
+                    // инвалидация всего окна на каждый шаг мыши заставляла бы
+                    // DWM перерисовывать его чаще, чем приложение успевает
+                    // собрать кадр.
+                    if let Some(spans) = state.renderer.window_shape() {
+                        apply_window_shape(&state.window, &spans, !live);
+                    }
+                }
+                if let Some(index) = self.state_index(window_id) {
+                    self.request_resize_frame(index);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(index) = self.state_index(window_id) else {
+                    return;
+                };
+                // Пока окно тянут за угол, `WM_PAINT` приходит на каждый
+                // `SetWindowPos`, но рисовать полный кадр на каждый шаг нельзя:
+                // пересоздание swapchain'а под новый размер, отрисовка и
+                // `present` занимают очередь событий, и приложение перестаёт
+                // успевать за курсором. Пропущенные кадры система показывает
+                // растянутыми — контур окна при этом уже на месте.
+                if !self.frame_due(index) {
+                    return;
+                }
+                let state = &mut self.states[index];
+                match state.render_frame() {
+                    Ok(()) => {}
+                    Err(RenderError::Lost | RenderError::Outdated) => {
+                        state.renderer.resize(state.window.inner_size());
+                        state.window.request_redraw();
+                    }
+                    Err(error) => log::warn!("render error: {error:?}"),
+                }
+            }
+            _ => {}
+        }
+    }
+}

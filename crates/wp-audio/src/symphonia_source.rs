@@ -79,13 +79,21 @@ impl SymphoniaSource {
         for track in format.tracks() {
             let params = track.codec_params.clone();
             if params.codec == CODEC_TYPE_NULL {
+                log::debug!("Symphonia: track {} has no codec type", track.id);
                 continue;
             }
-            if let Ok(decoder) =
-                symphonia::default::get_codecs().make(&params, &DecoderOptions { verify: true })
-            {
-                selected = Some((track.id, params, decoder));
-                break;
+            match symphonia::default::get_codecs().make(&params, &DecoderOptions { verify: true }) {
+                Ok(decoder) => {
+                    selected = Some((track.id, params, decoder));
+                    break;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Symphonia: track {} codec {:?} is not supported: {error}",
+                        track.id,
+                        params.codec
+                    );
+                }
             }
         }
         let (track_id, codec_params, decoder) =

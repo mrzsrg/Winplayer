@@ -15,7 +15,7 @@ fn main() {
     let path = std::env::args()
         .nth(1)
         .expect("usage: live_probe <audio file>");
-    let player = AudioPlayer::new().expect("audio player");
+    let mut player = AudioPlayer::new();
     let info = player.open(Path::new(&path)).expect("open");
     println!(
         "opened: {} ({:.1}s, {} Hz, {} ch, {})",

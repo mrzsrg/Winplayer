@@ -35,7 +35,7 @@ public class W6 {
 }
 public struct RECT { public int Left, Top, Right, Bottom; }
 "@
-$root = 'C:\Users\2007f\Desktop\дубль\winplayer'
+$root = Split-Path -Parent $PSScriptRoot
 $back = Start-Process -FilePath 'pwsh.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$root\tools\_backdrop.ps1",'-TopMost','-Color',$Color -PassThru
 Start-Sleep -Seconds 4
 $p = Start-Process -FilePath "$root\target\release\winplayer.exe" -PassThru

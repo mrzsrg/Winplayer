@@ -7,11 +7,17 @@
 #
 # Координаты кнопок взяты из design-пространства wp-ui (оно совпадает с
 # пикселями полотна 3007x1189) и масштабируются в клиентские пиксели окна.
+#
+# Скрипт ждёт в журнале `WINPLAYER ready`, а не фиксированную паузу: полная
+# загрузка спрайтов занимает десятки секунд, и клик «питания» до готовности
+# рендера терялся. Физический клиентский размер берётся из строки
+# `renderer ready: ... surface=WxH`: GetClientRect у DPI-виртуализированного
+# процесса отдаёт логические пиксели, и на 150 % DPI клики бьют мимо кнопок.
 
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\winplayer.exe'),
     [string]$Track = (Join-Path $PSScriptRoot '..\Depeche Mode - Personal Jesus.mp3'),
-    [int]$BootWaitMs = 6000,
+    [int]$ReadyTimeoutSec = 45,
     [int]$PowerWaitMs = 2600,
     [int]$PlayWaitMs = 5000,
     [int]$PauseWaitMs = 2500,
@@ -36,9 +42,23 @@ public static class WpWin {
     public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
 
     [DllImport("user32.dll")]
-    public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+    public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
 }
 '@
+
+# Без этого на 150 % DPI клиентские размеры приходят виртуализированными
+# (752x297 вместо 1128x446), и клики бьют мимо кнопок.
+[void][WpWin]::SetProcessDpiAwarenessContext([IntPtr]-4)
+[void][WpWin]::SetThreadDpiAwarenessContext([IntPtr]-4)
 
 # Design-прямоугольники кнопок (см. кнопки главного окна в wp-ui).
 $PowerButton = @(49.0, 50.0, 130.0, 48.0)
@@ -48,12 +68,54 @@ $DesignSize = @(3007.0, 1189.0)
 function Send-Click {
     param([IntPtr]$Hwnd, [int]$X, [int]$Y)
 
+    # SendMessage, а не PostMessage: в тесте окно может быть не в фокусе, и
+    # сообщение из очереди не доходит до обработчика. Синхронный вызов
+    # гарантирует, что клик обработан до возврата.
     $lparam = [IntPtr](($Y -shl 16) -bor ($X -band 0xFFFF))
-    [void][WpWin]::PostMessage($Hwnd, 0x0200, [IntPtr]::Zero, $lparam)  # WM_MOUSEMOVE
+    [void][WpWin]::SendMessage($Hwnd, 0x0200, [IntPtr]::Zero, $lparam)  # WM_MOUSEMOVE
     Start-Sleep -Milliseconds 120
-    [void][WpWin]::PostMessage($Hwnd, 0x0201, [IntPtr]1, $lparam)       # WM_LBUTTONDOWN
+    [void][WpWin]::SendMessage($Hwnd, 0x0201, [IntPtr]1, $lparam)       # WM_LBUTTONDOWN
     Start-Sleep -Milliseconds 80
-    [void][WpWin]::PostMessage($Hwnd, 0x0202, [IntPtr]0, $lparam)       # WM_LBUTTONUP
+    [void][WpWin]::SendMessage($Hwnd, 0x0202, [IntPtr]0, $lparam)       # WM_LBUTTONUP
+}
+
+function Wait-LogPattern {
+    param([string]$Path, [string]$Pattern, [int]$TimeoutSec)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path $Path) {
+            $m = Select-String -Path $Path -Pattern $Pattern -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($m) { return $m.Line }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $null
+}
+
+# Физический клиентский размер главного окна. На DPI-виртуализированном
+# процессе GetClientRect отдаёт логические пиксели, а приложение пишет в лог
+# фактический размер поверхности — по нему и считаем коэффициент.
+function Get-PhysicalMainSize {
+    param([IntPtr]$Hwnd, [string]$LogPath)
+
+    $rect = New-Object RECT
+    [void][WpWin]::GetClientRect($Hwnd, [ref]$rect)
+    $rawW = $rect.right - $rect.left
+    $rawH = $rect.bottom - $rect.top
+    $scaleX = 1.0
+    $scaleY = 1.0
+    if (Test-Path $LogPath) {
+        $line = Select-String -Path $LogPath -Pattern 'renderer ready:.*surface=(\d+)x(\d+)' |
+            Select-Object -First 1
+        if ($line -and $line.Matches.Count -gt 0) {
+            $physW = [int]$line.Matches[0].Groups[1].Value
+            $physH = [int]$line.Matches[0].Groups[2].Value
+            if ($rawW -gt 0) { $scaleX = $physW / $rawW }
+            if ($rawH -gt 0) { $scaleY = $physH / $rawH }
+        }
+    }
+    return @([int]($rawW * $scaleX), [int]($rawH * $scaleY), $scaleX, $scaleY)
 }
 
 function Click-DesignRect {
@@ -77,30 +139,46 @@ $env:RUST_LOG = 'wp=debug,wp_audio=debug,winplayer=info'
 Write-Host "launch: $Exe"
 Write-Host "track : $Track"
 $process = Start-Process -FilePath $Exe -ArgumentList "`"$Track`"" -WorkingDirectory (Split-Path $Exe) -PassThru
-Start-Sleep -Milliseconds $BootWaitMs
 
 $hwnd = [IntPtr]::Zero
-for ($i = 0; $i -lt 40 -and $hwnd -eq [IntPtr]::Zero; $i++) {
+for ($i = 0; $i -lt 100 -and $hwnd -eq [IntPtr]::Zero; $i++) {
     $hwnd = [WpWin]::FindWindow([IntPtr]::Zero, 'WINPLAYER')
-    if ($hwnd -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 250 }
+    if ($hwnd -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 200 }
 }
 if ($hwnd -eq [IntPtr]::Zero) {
     Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
     throw 'main window WINPLAYER not found'
 }
 
-$rect = New-Object RECT
-[void][WpWin]::GetClientRect($hwnd, [ref]$rect)
-$clientWidth = $rect.right - $rect.left
-$clientHeight = $rect.bottom - $rect.top
-Write-Host "client size: ${clientWidth}x${clientHeight}"
+# Ждём именно готовности рендера: фиксированная пауза после запуска на
+# медленной машине заканчивается раньше, чем окно начнёт принимать клики.
+if (-not (Wait-LogPattern -Path $logPath -Pattern 'WINPLAYER ready' -TimeoutSec $ReadyTimeoutSec)) {
+    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    throw 'main renderer did not become ready'
+}
+Start-Sleep -Milliseconds 800
+
+$mainSize = Get-PhysicalMainSize -Hwnd $hwnd -LogPath $logPath
+$clientWidth = $mainSize[0]
+$clientHeight = $mainSize[1]
+Write-Host "client size: ${clientWidth}x${clientHeight} (scale $($mainSize[2])x$($mainSize[3]))"
+[void][WpWin]::SetForegroundWindow($hwnd)
+Start-Sleep -Milliseconds 250
 
 Write-Host 'power on'
 Click-DesignRect -Hwnd $hwnd -Rect $PowerButton -ClientWidth $clientWidth -ClientHeight $clientHeight
+if (-not (Wait-LogPattern -Path $logPath -Pattern 'Power: on' -TimeoutSec 6)) {
+    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    throw 'power did not turn on'
+}
 Start-Sleep -Milliseconds $PowerWaitMs
 
 Write-Host 'play'
 Click-DesignRect -Hwnd $hwnd -Rect $PlayButton -ClientWidth $clientWidth -ClientHeight $clientHeight
+if (-not (Wait-LogPattern -Path $logPath -Pattern 'Playback: playing' -TimeoutSec 8)) {
+    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+    throw 'playback did not start'
+}
 Start-Sleep -Milliseconds $PlayWaitMs
 
 # Пауза и продолжение: exclusive-поток делает Stop/Reset, а затем снова Start —
@@ -128,13 +206,18 @@ Write-Host '--- end ---'
 # пропадал звук при идущем таймере.
 $logLines = Get-Content -LiteralPath $logPath
 $renderStarts = @($logLines | Select-String -Pattern 'render started').Count
-$frames = @($logLines | Select-String -Pattern 'frames rendered \((\d+\.\d)s\), peak (\d+\.\d+)' -AllMatches)
+$frames = @($logLines | Select-String -Pattern 'frames rendered \(\d+\.\d+s\).*peak \d+\.\d+' -AllMatches)
 $bad = @($logLines | Select-String -Pattern 'GetBuffer|giving up|0x8889|failed')
+$powerOn = @($logLines | Select-String -Pattern 'Power: on').Count
+$paused = @($logLines | Select-String -Pattern 'Playback: paused').Count
+$playing = @($logLines | Select-String -Pattern 'Playback: playing').Count
 Write-Host ''
-Write-Host ("summary: render starts = {0}, level reports = {1}, buffer errors = {2}" -f $renderStarts, $frames.Count, $bad.Count)
+Write-Host ("summary: power = {0}, playing = {1}, paused = {2}, render starts = {3}, level reports = {4}, buffer errors = {5}" -f $powerOn, $playing, $paused, $renderStarts, $frames.Count, $bad.Count)
 if ($bad.Count -gt 0) {
     Write-Host 'RESULT: FAIL (buffer errors)'
     $bad | ForEach-Object { $_.Line }
+} elseif ($powerOn -lt 1 -or $playing -lt 2 -or $paused -lt 1 -or $renderStarts -lt 2) {
+    Write-Host 'RESULT: FAIL (playback did not reach playing/paused/resumed state)'
 } else {
     Write-Host 'RESULT: OK (no buffer errors)'
 }

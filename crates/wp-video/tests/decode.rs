@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use wp_video::VideoPlayer;
 
 fn sample_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("WP_VIDEO_SAMPLE") {
+        return PathBuf::from(path);
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     [
         root.join("83d56827-28f1-4c0f-913f-6a45a66d850c.MP4"),
@@ -52,6 +55,12 @@ fn decodes_first_frame_and_seeks() {
     }
     let info = player.info().expect("video info");
     assert!(info.width >= 320 && info.height >= 200, "info: {info:?}");
+    // Длительность из MF нужна немому видеотреку: по ней строится тишина-часы.
+    assert!(
+        player.duration_secs().is_some_and(|seconds| seconds > 1.0),
+        "duration: {:?}",
+        player.duration_secs()
+    );
 
     player.set_playing(true);
     player.set_clock(1.0);

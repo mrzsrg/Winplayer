@@ -8,7 +8,7 @@ pub enum WindowKind {
     Main,
     Playlist,
     Kassette,
-    /// Катушечный магнитофон «Нота-202 стерео» — второй вид мини-режима.
+    /// Катушечный магнитофон «Нота-203 стерео» — второй вид мини-режима.
     /// Открывается правым кликом по кассете, возврат — правым кликом по
     /// логотипу «НОТА».
     Nota,
@@ -31,8 +31,8 @@ impl WindowKind {
             // У кассеты размер зависит от выбранного спрайта (canvas / 4).
             // Это значение — запасное, приложение уточняет его из рендерера.
             Self::Kassette => [376.0, 252.0],
-            // Полотно PSD «Нота-202» 2561×2705 / 5.
-            Self::Nota => [512.2, 541.0],
+            // Полотно PSD «Нота-203» 2564×2705 / 5.
+            Self::Nota => [512.8, 541.0],
         }
     }
 
@@ -41,7 +41,7 @@ impl WindowKind {
             Self::Main => "WINPLAYER",
             Self::Playlist => "WINPLAYER PLAYLIST",
             Self::Kassette => "WINPLAYER CASSETTE",
-            Self::Nota => "WINPLAYER NOTA-202",
+            Self::Nota => "WINPLAYER NOTA-203",
             Self::Library => "WINPLAYER LIBRARY",
         }
     }
@@ -57,7 +57,7 @@ impl WindowKind {
             // чтобы колёса могли быть под ней.
             Self::Kassette => "",
             // Корпус «Ноты» запечён в PNG, динамические узлы — спрайты.
-            Self::Nota => "assets/sprites/nota_202/nota_background.png",
+            Self::Nota => "assets/sprites/nota_203/nota_background.png",
         }
     }
 
@@ -69,7 +69,7 @@ impl WindowKind {
             // Уточняется из выбранного спрайта кассеты.
             Self::Kassette => [1504.0, 1008.0],
             // Непрозрачная часть полотна nota.psd после обрезки полей.
-            Self::Nota => [2561.0, 2705.0],
+            Self::Nota => [2564.0, 2705.0],
         }
     }
 }

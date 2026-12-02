@@ -20,9 +20,23 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Захват мьютекса, устойчивый к отравлению.
+///
+/// Содержимое `Inner` — очередь кадров и счётчики; паника воркера не делает
+/// их несогласованными, поэтому UI должен продолжить работу, а не упасть.
+trait LockExt<T> {
+    fn lock_ok(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for Mutex<T> {
+    fn lock_ok(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
 
 /// Сколько секунд видео разрешено декодировать вперёд от текущей позиции.
 /// Больше — лишняя память (кадр 1080p в BGRA занимает ~8 МБ), меньше —
@@ -56,6 +70,8 @@ pub struct VideoInfo {
     pub height: u32,
     /// Кадров в секунду (0, если контейнер не сообщил).
     pub fps: f64,
+    /// Длительность файла в секундах (0, если контейнер не сообщил).
+    pub duration_secs: f64,
 }
 
 /// Плеер видеопотока. Все методы можно вызывать с UI-потока, они не блокируют
@@ -86,6 +102,14 @@ impl VideoPlayer {
     pub fn open(&self, path: &Path) {
         self.shared.pending.store(true, Ordering::Relaxed);
         self.shared.begin_seek(0.0);
+        // Ошибка прошлого файла не должна мигать на новом: воркер сбросит
+        // её ещё раз при обработке команды, но UI успеет прочитать состояние
+        // до этого.
+        {
+            let mut inner = self.shared.inner.lock_ok();
+            inner.error = None;
+            inner.codec_missing = false;
+        }
         self.shared.push(Command::Open(path.to_path_buf()));
     }
 
@@ -125,23 +149,32 @@ impl VideoPlayer {
     /// Есть ли в текущем файле видеопоток. Становится `true` асинхронно,
     /// после того как фоновый поток откроет файл.
     pub fn has_video(&self) -> bool {
-        self.shared.inner.lock().unwrap().info.is_some()
+        self.shared.inner.lock_ok().info.is_some()
     }
 
     /// Параметры видеопотока (ширина/высота/fps).
     pub fn info(&self) -> Option<VideoInfo> {
-        self.shared.inner.lock().unwrap().info
+        self.shared.inner.lock_ok().info
     }
 
     /// Текст последней ошибки открытия/декодирования.
     pub fn error(&self) -> Option<String> {
-        self.shared.inner.lock().unwrap().error.clone()
+        self.shared.inner.lock_ok().error.clone()
+    }
+
+    /// Media Foundation не нашла декодер для видеопотока.
+    ///
+    /// Самый частый случай — HEVC/H.265 без системного расширения
+    /// `HEVC Video Extensions`: контейнер открывается, звук играет, а кадров
+    /// нет. Приложение показывает в видеополе подсказку вместо пустого экрана.
+    pub fn codec_missing(&self) -> bool {
+        self.shared.inner.lock_ok().codec_missing
     }
 
     /// Кадр для текущей позиции. Возвращает последний кадр, время которого
     /// ещё не превысило `clock_secs`; кадры до него уже не нужны и удаляются.
     pub fn frame_at(&self, clock_secs: f64) -> Option<Arc<VideoFrame>> {
-        let mut inner = self.shared.inner.lock().unwrap();
+        let mut inner = self.shared.inner.lock_ok();
         if inner.frames.is_empty() {
             return None;
         }
@@ -159,17 +192,33 @@ impl VideoPlayer {
         let frame = Arc::clone(&inner.frames[index]);
         inner.frames.drain(0..index);
         inner.presented = frame.pts_secs;
+        inner.last = Some(Arc::clone(&frame));
         Some(frame)
+    }
+
+    /// Последний показанный кадр — даже если очередь уже опустела.
+    ///
+    /// Нужен, когда новых кадров нет: конец файла, пауза, только что
+    /// выполненная перемотка. Полноэкранное окно показывает его вместо
+    /// чёрного экрана, пока не придёт следующий кадр.
+    pub fn last_frame(&self) -> Option<Arc<VideoFrame>> {
+        self.shared.inner.lock_ok().last.as_ref().map(Arc::clone)
+    }
+
+    /// Длительность текущего файла в секундах, если контейнер её сообщил.
+    pub fn duration_secs(&self) -> Option<f64> {
+        let seconds = self.shared.inner.lock_ok().info?.duration_secs;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
     }
 
     /// Время последнего отданного кадра.
     pub fn position_secs(&self) -> f64 {
-        self.shared.inner.lock().unwrap().presented
+        self.shared.inner.lock_ok().presented
     }
 
     /// Декодер дошёл до конца файла.
     pub fn ended(&self) -> bool {
-        self.shared.inner.lock().unwrap().ended
+        self.shared.inner.lock_ok().ended
     }
 }
 
@@ -193,8 +242,13 @@ enum Command {
 struct Inner {
     commands: VecDeque<Command>,
     frames: VecDeque<Arc<VideoFrame>>,
+    /// Последний выданный кадр: очередь может опустеть (конец файла, пауза,
+    /// только что сделанная перемотка), а показать хоть что-то нужно.
+    last: Option<Arc<VideoFrame>>,
     info: Option<VideoInfo>,
     error: Option<String>,
+    /// Ошибка открытия означает отсутствие декодера (`MF_E_TOPO_CODEC_NOT_FOUND`).
+    codec_missing: bool,
     presented: f64,
     ended: bool,
 }
@@ -217,8 +271,10 @@ impl Default for Shared {
             inner: Mutex::new(Inner {
                 commands: VecDeque::new(),
                 frames: VecDeque::new(),
+                last: None,
                 info: None,
                 error: None,
+                codec_missing: false,
                 presented: 0.0,
                 ended: false,
             }),
@@ -233,7 +289,7 @@ impl Default for Shared {
 
 impl Shared {
     fn push(&self, command: Command) {
-        self.inner.lock().unwrap().commands.push_back(command);
+        self.inner.lock_ok().commands.push_back(command);
         self.wake.notify_all();
     }
 
@@ -244,7 +300,7 @@ impl Shared {
     /// Очищает очередь и помечает все кадры «в полёте» устаревшими.
     fn begin_seek(&self, position: f64) {
         self.epoch.fetch_add(1, Ordering::Relaxed);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_ok();
         inner.frames.clear();
         inner.presented = position;
         inner.ended = false;
@@ -275,7 +331,7 @@ impl Worker {
         let mut reader: Option<Reader> = None;
         loop {
             let commands: Vec<Command> = {
-                let mut inner = self.shared.inner.lock().unwrap();
+                let mut inner = self.shared.inner.lock_ok();
                 inner.commands.drain(..).collect()
             };
             let mut quit = false;
@@ -290,7 +346,7 @@ impl Worker {
                         if let Some(reader) = reader.as_mut() {
                             reader.seek(secs);
                         }
-                        let mut inner = self.shared.inner.lock().unwrap();
+                        let mut inner = self.shared.inner.lock_ok();
                         inner.frames.clear();
                         inner.presented = secs;
                         inner.ended = false;
@@ -299,7 +355,7 @@ impl Worker {
                         if let Some(reader) = reader.as_mut() {
                             reader.seek(0.0);
                         }
-                        let mut inner = self.shared.inner.lock().unwrap();
+                        let mut inner = self.shared.inner.lock_ok();
                         inner.frames.clear();
                         inner.presented = 0.0;
                         inner.ended = false;
@@ -323,7 +379,7 @@ impl Worker {
             let clock = self.shared.clock_secs();
             let playing = self.shared.playing();
             let (len, ahead) = {
-                let inner = self.shared.inner.lock().unwrap();
+                let inner = self.shared.inner.lock_ok();
                 let ahead = inner
                     .frames
                     .back()
@@ -351,18 +407,18 @@ impl Worker {
                     if self.shared.epoch.load(Ordering::Relaxed) != epoch {
                         continue;
                     }
-                    let mut inner = self.shared.inner.lock().unwrap();
+                    let mut inner = self.shared.inner.lock_ok();
                     inner.frames.push_back(Arc::new(frame));
                 }
                 Ok(Decoded::End) => {
-                    let mut inner = self.shared.inner.lock().unwrap();
+                    let mut inner = self.shared.inner.lock_ok();
                     inner.ended = true;
                     reader.finished = true;
                 }
                 Ok(Decoded::Gap) => self.wait(5),
                 Err(error) => {
                     log::warn!("video: decode error: {error}");
-                    let mut inner = self.shared.inner.lock().unwrap();
+                    let mut inner = self.shared.inner.lock_ok();
                     inner.error = Some(format!("{error}"));
                     inner.info = None;
                     reader.finished = true;
@@ -379,7 +435,7 @@ impl Worker {
     }
 
     fn wait(&self, millis: u64) {
-        let guard = self.shared.inner.lock().unwrap();
+        let guard = self.shared.inner.lock_ok();
         let _ = self
             .shared
             .wake
@@ -389,10 +445,12 @@ impl Worker {
     fn open(&mut self, path: &Path, slot: &mut Option<Reader>) {
         log::info!("video: opening {}", path.display());
         {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = self.shared.inner.lock_ok();
             inner.info = None;
             inner.error = None;
+            inner.codec_missing = false;
             inner.frames.clear();
+            inner.last = None;
             inner.presented = 0.0;
             inner.ended = false;
         }
@@ -403,7 +461,7 @@ impl Worker {
                 Err(error) => {
                     let message = format!("MFStartup: {error}");
                     log::error!("video: {message}");
-                    self.shared.inner.lock().unwrap().error = Some(message);
+                    self.shared.inner.lock_ok().error = Some(message);
                     self.shared.pending.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -416,15 +474,17 @@ impl Worker {
                     width: reader.width,
                     height: reader.height,
                     fps: reader.fps,
+                    duration_secs: reader.duration_secs,
                 };
                 log::info!(
-                    "video: {}x{} {:.3} fps, stride {}",
+                    "video: {}x{} {:.3} fps, {:.2}s, stride {}",
                     reader.width,
                     reader.height,
                     reader.fps,
+                    reader.duration_secs,
                     reader.stride
                 );
-                let mut inner = self.shared.inner.lock().unwrap();
+                let mut inner = self.shared.inner.lock_ok();
                 inner.info = Some(info);
                 *slot = Some(reader);
             }
@@ -433,7 +493,10 @@ impl Worker {
             }
             Err(error) => {
                 log::warn!("video: cannot open {}: {error}", path.display());
-                self.shared.inner.lock().unwrap().error = Some(format!("{error}"));
+                let codec_missing = is_codec_missing(&error);
+                let mut inner = self.shared.inner.lock_ok();
+                inner.error = Some(format!("{error}"));
+                inner.codec_missing = codec_missing;
             }
         }
         self.shared.pending.store(false, Ordering::Relaxed);
@@ -442,29 +505,49 @@ impl Worker {
 }
 
 /// `CoInitializeEx`/`CoUninitialize` для потока-воркера.
-struct ComGuard;
+struct ComGuard {
+    /// Удалось ли инициализировать COM именно на этом потоке.
+    ///
+    /// `CoUninitialize` должен вызываться только в паре с успешным
+    /// `CoInitializeEx`: при `RPC_E_CHANGED_MODE` поток уже принадлежит
+    /// другому апартаменту, и разбалансировка счётчика ломает COM.
+    initialized: bool,
+}
 
 impl ComGuard {
     fn init() -> Self {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
+        // S_FALSE (уже MTA) — тоже успех.
+        let initialized = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_MULTITHREADED,
-            );
-        }
-        Self
+            )
+            .is_ok()
+        };
+        Self { initialized }
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        if self.initialized {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
     }
 }
 
 fn mf_startup() -> windows::core::Result<()> {
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
+}
+
+/// Media Foundation не нашла подходящий декодер для видеопотока.
+///
+/// `MF_E_TOPO_CODEC_NOT_FOUND` — единственная ошибка, по которой приложение
+/// показывает подсказку об установке системного кодека, а не просто пишет
+/// строку в журнал.
+fn is_codec_missing(error: &windows::core::Error) -> bool {
+    error.code() == MF_E_TOPO_CODEC_NOT_FOUND
 }
 
 enum Decoded {
@@ -482,24 +565,37 @@ struct Reader {
     /// Шаг строки из `MF_MT_DEFAULT_STRIDE`; отрицательный — кадр снизу вверх.
     stride: i32,
     fps: f64,
+    /// Длительность контейнера в секундах (0, если MF её не сообщил).
+    duration_secs: f64,
     seq: u64,
     finished: bool,
 }
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    IMFAttributes, IMFSourceReader, MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Variant::VT_I8;
+use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, Interface, PCWSTR};
 
 impl Reader {
     fn open(path: &Path) -> windows::core::Result<Option<Self>> {
         use std::os::windows::ffi::OsStrExt;
+        // Media Foundation ждёт URL/абсолютный путь: относительный аргумент
+        // командной строки иначе может не открыться. `canonicalize` не
+        // используем — префикс `\\?\` MF не понимает.
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
         let wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -561,6 +657,22 @@ impl Reader {
                 })
                 .unwrap_or(0.0);
 
+            // Длительность нужна, чтобы сыграть видео без звуковой дорожки:
+            // тишина-часы должна кончиться ровно вместе с картинкой.
+            // Презентационный атрибут источника отдаётся в 100-нс тиках.
+            let duration_secs = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .ok()
+                .and_then(|value| {
+                    let inner = &value.Anonymous.Anonymous;
+                    if inner.vt != VT_UI8 {
+                        return None;
+                    }
+                    let seconds = inner.Anonymous.uhVal as f64 / 10_000_000.0;
+                    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+                })
+                .unwrap_or(0.0);
+
             Ok(Some(Self {
                 reader,
                 stream,
@@ -568,6 +680,7 @@ impl Reader {
                 height,
                 stride,
                 fps,
+                duration_secs,
                 seq: 0,
                 finished: false,
             }))
@@ -669,5 +782,23 @@ impl Reader {
             pts_secs,
             pixels: Arc::new(pixels),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::MediaFoundation::MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+
+    #[test]
+    fn missing_codec_is_recognized() {
+        let error = windows::core::Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND);
+        assert!(is_codec_missing(&error));
+    }
+
+    #[test]
+    fn other_open_errors_are_not_missing_codec() {
+        let error = windows::core::Error::from_hresult(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        assert!(!is_codec_missing(&error));
     }
 }

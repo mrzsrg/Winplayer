@@ -97,7 +97,7 @@ fn main() {
 
     println!("setup: pause={pause} effect={effect_on} seek={seek_on} speed={speed}x hold={hold:?}");
 
-    let player = AudioPlayer::new().expect("audio player");
+    let mut player = AudioPlayer::new();
     let info = player.open(Path::new(&track)).expect("open");
     println!(
         "opened: {} ({:.1}s, {} Hz, {} ch, {})",
