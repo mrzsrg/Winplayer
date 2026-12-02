@@ -1,0 +1,6 @@
+# Зависимости Python-инструментов пайплайна скинов (tools/*.py).
+# Установка: py -3.11 -m pip install -r tools/requirements.txt
+Pillow>=10.0
+numpy>=1.26
+psd-tools>=1.10
+opencv-python>=4.9

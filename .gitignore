@@ -13,6 +13,19 @@ dist/
 # Runtime logs and captured console output
 *.log
 
+# Тестовые медиа и скриншоты в корне проекта (ручные прогоны).
+# Шаблоны с `/` в начале действуют только на корень и не трогают assets/.
+/*.MP4
+/*.mp4
+/*.MOV
+/*.mov
+/*.mp3
+/*.m4a
+/*.wav
+/*.flac
+/*.png
+/gitlog.txt
+
 # OS files
 .DS_Store
 Thumbs.db
@@ -30,3 +43,6 @@ tools/_tmp/
 # остаются tracked.
 assets/sprites/kassettes/**/*.psd
 assets/sprites/vinyl_record_player/*.psd
+# «Нота-203»: nota.psd (~46 МБ) и его локальная копия (~30 МБ) — только
+# для export_nota_window.py, в репозиторий не попадают.
+assets/sprites/nota_203/*.psd
