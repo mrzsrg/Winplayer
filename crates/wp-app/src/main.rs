@@ -16,7 +16,9 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 // по умолчанию выключено и включается отдельным флагом.
 use winit::platform::windows::WindowAttributesExtWindows;
 
-use wp_audio::{AudioDriver, AudioPlaylist, PlaybackState as AudioPlaybackState, RepeatMode};
+use wp_audio::{
+    AudioDriver, AudioPlaylist, PlaybackState as AudioPlaybackState, PlaylistEntry, RepeatMode,
+};
 use wp_core::WindowKind;
 use wp_ui::{
     ButtonAction, GpuContext, NotaStatus, NotaTransport, PlaylistRow, PowerState, RenderError,
@@ -150,6 +152,14 @@ enum AppEvent {
     LibraryScanProgress { found: usize, scanned: usize },
     /// Поиск завершён: найденные папки с числом аудиофайлов.
     LibraryScanDone { folders: Vec<LibraryFolder> },
+    /// Метаданные добавленных файлов прочитаны в фоне, записи готовы к вставке.
+    TracksPrepared {
+        entries: Vec<PlaylistEntry>,
+        intent: FileIntent,
+        from_drop: bool,
+    },
+    /// Прогресс чтения метаданных при добавлении файлов.
+    TracksAddProgress { done: usize, total: usize },
     /// Диалог закрыт без выбора.
     DialogClosed,
 }
@@ -221,6 +231,12 @@ struct App {
     library_found: usize,
     /// Сколько каталогов уже просмотрено в текущем обходе.
     library_scanned: usize,
+    /// Сколько фоновых задач добавления файлов сейчас выполняется.
+    add_pending: usize,
+    /// Сколько файлов уже обработано в последней задаче добавления.
+    add_done: usize,
+    /// Сколько всего файлов в последней задаче добавления (0 — ещё считаем).
+    add_total: usize,
     /// Декодер видеопотока текущего файла (Media Foundation).
     video: VideoPlayer,
     /// Главное окно сейчас показывает видео: показания ЖК-дисплея в поле
@@ -448,6 +464,9 @@ impl App {
             library_scanning: false,
             library_found: 0,
             library_scanned: 0,
+            add_pending: 0,
+            add_done: 0,
+            add_total: 0,
             video: VideoPlayer::new(),
             video_active: false,
             video_notice: false,

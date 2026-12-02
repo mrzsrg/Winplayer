@@ -103,6 +103,19 @@ impl App {
             }
             return "SCANNING DISKS…".to_owned();
         }
+        // Пока в фоне читаются теги добавленных файлов, показываем прогресс:
+        // обход папок и lofty больше не блокируют окно, и без строки статуса
+        // большая папка выглядела бы как «ничего не происходит».
+        if self.add_pending > 0 {
+            if self.add_total > 0 {
+                return format!(
+                    "ADDING… {}/{} FILES",
+                    self.add_done.min(self.add_total),
+                    self.add_total
+                );
+            }
+            return "ADDING TRACKS…".to_owned();
+        }
         if self.library.is_empty() {
             return "NO MUSIC FOLDERS — PRESS RESCAN".to_owned();
         }

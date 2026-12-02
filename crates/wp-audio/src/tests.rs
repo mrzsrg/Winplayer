@@ -150,3 +150,15 @@ fn move_entry_keeps_the_current_track_selected() {
     );
     assert_eq!(list.current_index(), Some(2));
 }
+
+#[test]
+fn append_entries_selects_the_first_track_in_an_empty_list() {
+    let mut list = AudioPlaylist::new();
+    let indices = list.append_entries(vec![entry("a"), entry("b")]);
+    assert_eq!(indices, vec![0, 1]);
+    assert_eq!(list.current_index(), Some(0));
+    // Повторная вставка не переключает текущий трек.
+    let indices = list.append_entries(vec![entry("c")]);
+    assert_eq!(indices, vec![2]);
+    assert_eq!(list.current_index(), Some(0));
+}

@@ -45,6 +45,21 @@ impl ApplicationHandler<AppEvent> for App {
                 save_library_cache(&self.library);
                 self.sync_library_ui();
             }
+            AppEvent::TracksAddProgress { done, total } => {
+                self.add_done = done;
+                self.add_total = total;
+                self.update_library_status();
+            }
+            AppEvent::TracksPrepared {
+                entries,
+                intent,
+                from_drop,
+            } => {
+                self.apply_prepared_tracks(entries, intent, from_drop);
+                for state in &self.states {
+                    state.window.request_redraw();
+                }
+            }
             AppEvent::DialogClosed => {
                 self.dialog_open = false;
                 log::info!("File dialog closed without selection");
@@ -88,7 +103,8 @@ impl ApplicationHandler<AppEvent> for App {
         let startup_paths = std::mem::take(&mut self.startup_paths);
         if !startup_paths.is_empty() {
             // Файлы из командной строки: плейлист пуст, поэтому первый трек
-            // загрузится в «деку» по правилу `was_empty` в `add_audio_files`.
+            // загрузится в «деку» по правилу `was_empty` в
+            // `apply_prepared_tracks`.
             self.add_paths(&startup_paths, FileIntent::AddOnly);
         }
         // Открываем плейлист под главным окном и центрируем всю группу.

@@ -35,6 +35,47 @@ pub struct PlaylistEntry {
 }
 
 impl PlaylistEntry {
+    /// Читает запись плейлиста из файла: теги и длительность через lofty.
+    ///
+    /// Публичная, чтобы тяжёлое чтение метаданных можно было выполнять в
+    /// фоновом потоке: цикл событий получает уже готовые записи и только
+    /// вставляет их в список.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        // Файл должен открываться: без этого в плейлист его класть незачем.
+        let mut file = std::fs::File::open(path).with_context(|| format!("open {path:?}"))?;
+        let fallback_title = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| stem.to_string());
+        // Теги — необязательны. У видео без звуковой дорожки lofty
+        // возвращает ошибку («no audio tracks»), хотя файл нормально
+        // играет картинкой: такой трек должен попасть в плейлист с именем
+        // из имени файла. Длительность подставит слой воспроизведения при
+        // открытии (у видео — из Media Foundation).
+        let Ok(tagged_file) = lofty::read_from(&mut file, true) else {
+            return Ok(Self {
+                path: path.to_path_buf(),
+                title: fallback_title,
+                artist: None,
+                duration_secs: 0.0,
+            });
+        };
+        let properties = tagged_file.properties();
+        let tags = tagged_file.tags();
+        let first_tag = tags.first();
+        Ok(Self {
+            path: path.to_path_buf(),
+            title: first_tag
+                .and_then(|tag| tag.title())
+                .map(|value| value.to_string())
+                .or(fallback_title),
+            artist: first_tag
+                .and_then(|tag| tag.artist())
+                .map(|value| value.to_string()),
+            duration_secs: properties.duration().as_secs_f64(),
+        })
+    }
+
     /// `Исполнитель - Название`, иначе название, иначе имя файла.
     pub fn display_title(&self) -> String {
         match (&self.artist, &self.title) {
@@ -133,13 +174,7 @@ impl AudioPlaylist {
     /// Добавляет трек в плейлист, читая метаданные через lofty.
     /// Возвращает индекс добавленного трека.
     pub fn add(&mut self, path: &Path) -> Result<usize> {
-        let info = Self::read_entry_metadata(path)?;
-        let entry = PlaylistEntry {
-            path: path.to_path_buf(),
-            title: info.title,
-            artist: info.artist,
-            duration_secs: info.duration_secs,
-        };
+        let entry = PlaylistEntry::from_path(path)?;
         let was_empty = self.entries.is_empty();
         self.entries.push(entry);
         let index = self.entries.len() - 1;
@@ -156,6 +191,22 @@ impl AudioPlaylist {
             match self.add(path) {
                 Ok(index) => indices.push(index),
                 Err(error) => log::warn!("Skipping {}: {error:#}", path.display()),
+            }
+        }
+        indices
+    }
+
+    /// Добавляет готовые записи, метаданные которых уже прочитаны (например,
+    /// в фоновом потоке). Возвращает индексы новых треков.
+    pub fn append_entries(&mut self, entries: Vec<PlaylistEntry>) -> Vec<usize> {
+        let mut indices = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let was_empty = self.entries.is_empty();
+            self.entries.push(entry);
+            let index = self.entries.len() - 1;
+            indices.push(index);
+            if was_empty {
+                self.current_index = Some(index);
             }
         }
         indices
@@ -306,41 +357,5 @@ impl AudioPlaylist {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.current_index = None;
-    }
-
-    fn read_entry_metadata(path: &Path) -> Result<PlaylistEntry> {
-        // Файл должен открываться: без этого в плейлист его класть незачем.
-        let mut file = std::fs::File::open(path).with_context(|| format!("open {path:?}"))?;
-        let fallback_title = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(|stem| stem.to_string());
-        // Теги — необязательны. У видео без звуковой дорожки lofty
-        // возвращает ошибку («no audio tracks»), хотя файл нормально
-        // играет картинкой: такой трек должен попасть в плейлист с именем
-        // из имени файла. Длительность подставит слой воспроизведения при
-        // открытии (у видео — из Media Foundation).
-        let Ok(tagged_file) = lofty::read_from(&mut file, true) else {
-            return Ok(PlaylistEntry {
-                path: path.to_path_buf(),
-                title: fallback_title,
-                artist: None,
-                duration_secs: 0.0,
-            });
-        };
-        let properties = tagged_file.properties();
-        let tags = tagged_file.tags();
-        let first_tag = tags.first();
-        Ok(PlaylistEntry {
-            path: path.to_path_buf(),
-            title: first_tag
-                .and_then(|tag| tag.title())
-                .map(|value| value.to_string())
-                .or(fallback_title),
-            artist: first_tag
-                .and_then(|tag| tag.artist())
-                .map(|value| value.to_string()),
-            duration_secs: properties.duration().as_secs_f64(),
-        })
     }
 }

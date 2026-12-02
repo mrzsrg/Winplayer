@@ -487,20 +487,88 @@ impl App {
         });
     }
 
+    /// Ставит пути в очередь фонового добавления.
     pub(crate) fn add_paths(&mut self, paths: &[PathBuf], intent: FileIntent) {
-        self.add_audio_files(expand_media_paths(paths), intent);
+        self.add_paths_from(paths, intent, false);
     }
 
-    /// Добавляет готовый список аудиофайлов в плейлист.
+    /// То же, что [`Self::add_paths`], но помечает партию как пришедшую
+    /// перетаскиванием: когда она станет первым содержимым плейлиста,
+    /// транспорт «Ноты» останавливается (крутившаяся пустая лента).
+    pub(crate) fn add_paths_from(
+        &mut self,
+        paths: &[PathBuf],
+        intent: FileIntent,
+        from_drop: bool,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        self.add_pending += 1;
+        self.add_done = 0;
+        self.add_total = 0;
+        self.update_library_status();
+        let paths = paths.to_vec();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            // Обход папок и чтение тегов lofty — тяжёлая часть: выполняем её
+            // вне цикла событий, чтобы окно продолжало перерисовываться и
+            // закрываться даже на большой папке.
+            let files = expand_media_paths(&paths);
+            let total = files.len();
+            let mut entries = Vec::with_capacity(total);
+            for (index, file) in files.iter().enumerate() {
+                match PlaylistEntry::from_path(file) {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) => log::warn!("Skipping {}: {error:#}", file.display()),
+                }
+                // Прогресс шлём порциями: событие на каждый файл забило бы
+                // очередь цикла при добавлении тысяч треков.
+                if total > 0 && ((index + 1) % 16 == 0 || index + 1 == total) {
+                    let event = AppEvent::TracksAddProgress {
+                        done: index + 1,
+                        total,
+                    };
+                    if proxy.send_event(event).is_err() {
+                        return;
+                    }
+                }
+            }
+            let event = AppEvent::TracksPrepared {
+                entries,
+                intent,
+                from_drop,
+            };
+            if proxy.send_event(event).is_err() {
+                log::warn!("Failed to send prepared tracks: event loop is closed");
+            }
+        });
+        log::info!("Adding {count} path(s) in background");
+    }
+
+    /// Применяет готовые записи, прочитанные в фоновом потоке.
     ///
     /// Новые строки только появляются в списке: текущий трек в «деке» не
     /// меняется и звук не включается. Исключения — пустой плейлист (первому
     /// добавленному треку нужно быть готовым к Play) и открытие через
     /// EJECT/OPEN (`FileIntent::LoadFirst`).
-    pub(crate) fn add_audio_files(&mut self, files: Vec<PathBuf>, intent: FileIntent) {
+    pub(crate) fn apply_prepared_tracks(
+        &mut self,
+        entries: Vec<PlaylistEntry>,
+        intent: FileIntent,
+        from_drop: bool,
+    ) {
+        self.add_pending = self.add_pending.saturating_sub(1);
+        if entries.is_empty() {
+            log::info!("Background add finished: no playable tracks");
+            self.update_library_status();
+            return;
+        }
         let was_empty = self.playlist.is_empty();
-        let indices = self.playlist.add_many(&files);
+        let indices = self.playlist.append_entries(entries);
         let Some(&first) = indices.first() else {
+            self.update_library_status();
             return;
         };
         // EJECT/OPEN загружает выбранный трек в «деку»: иначе там оставался
@@ -509,17 +577,24 @@ impl App {
             // Список был пуст: первый добавленный трек становится текущим и
             // загружается (но не играет), Play запустит именно его.
             self.open_entry(first, false);
-            return;
+        } else {
+            self.sync_playlist_ui();
+            if let Some(state) = self
+                .states
+                .iter_mut()
+                .find(|state| state.kind == WindowKind::Playlist)
+            {
+                state.renderer.select_row(first);
+            }
+            self.set_playback_ui();
         }
-        self.sync_playlist_ui();
-        if let Some(state) = self
-            .states
-            .iter_mut()
-            .find(|state| state.kind == WindowKind::Playlist)
-        {
-            state.renderer.select_row(first);
+        // Перетаскивание в пустой плейлист останавливает «Ноту», крутившую
+        // пустую ленту: трек появился, но в деку не заправляется.
+        if from_drop && was_empty {
+            self.stop_nota_transport();
         }
-        self.set_playback_ui();
+        log::info!("Background add finished: {} track(s)", indices.len());
+        self.update_library_status();
     }
 
     pub(crate) fn remove_selected(&mut self) {
@@ -775,14 +850,8 @@ impl App {
         // Перетаскивание только добавляет треки в плейлист: ни автозапуска, ни
         // подмены текущего трека в «деке» нет. Магнитофон «Нота» не исключение:
         // брошенный на него файл просто пополняет список, ленту в деку кладёт
-        // пользователь (EJECT/OPEN или выбор строки).
-        let was_empty = self.playlist.is_empty();
-        self.add_paths(&paths, FileIntent::AddOnly);
-        // Магнитофон, крутивший пустую ленту, останавливается: трек появился,
-        // катушки встают на место, а лента в деку не заправляется — Play
-        // остаётся за пользователем.
-        if was_empty && !self.playlist.is_empty() {
-            self.stop_nota_transport();
-        }
+        // пользователь (EJECT/OPEN или выбор строки). Остановку пустой ленты
+        // делает `apply_prepared_tracks`, когда партия реально появится.
+        self.add_paths_from(&paths, FileIntent::AddOnly, true);
     }
 }
