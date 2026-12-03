@@ -34,11 +34,14 @@ mod library_ui;
 mod nota;
 mod playback;
 mod session;
+mod single_instance;
+mod smtc;
 mod video;
 mod win32;
 mod window;
 
 use session::{Session, load_session};
+use smtc::Smtc;
 
 pub(crate) use layout::{
     SNAP_DISTANCE, asset_root, pin_window_origin, resize_zone, snap_candidates, sprite_dir,
@@ -176,6 +179,21 @@ enum AppEvent {
     TracksAddProgress { done: usize, total: usize },
     /// Диалог закрыт без выбора.
     DialogClosed,
+    /// Команда из системного оверлея Windows (SMTC): кнопки и перемотка.
+    MediaControl(MediaControl),
+}
+
+/// Действие, пришедшее из системного оверлея мультимедиа.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MediaControl {
+    Play,
+    /// Только пауза: если трек уже стоит, команда ничего не меняет.
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    /// Абсолютная позиция в секундах (полоса перемотки оверлея).
+    Seek(f64),
 }
 
 /// Форматы, которые плеер умеет открыть в плейлисте.
@@ -209,6 +227,11 @@ struct App {
     modifiers: ModifiersState,
     audio: AudioDriver,
     playlist: AudioPlaylist,
+    /// Системный оверлей Windows (System Media Transport Controls).
+    ///
+    /// `None` — WinRT/SMTC недоступны или окно ещё не создано: плеер работает
+    /// без оверлея и мультимедийных клавиш.
+    smtc: Option<Smtc>,
     pending_drops: Vec<PathBuf>,
     drop_deadline: Option<Instant>,
     /// Пути из командной строки, добавляются после создания окон.
@@ -485,6 +508,7 @@ impl App {
             modifiers: ModifiersState::default(),
             audio,
             playlist,
+            smtc: None,
             pending_drops: Vec::new(),
             drop_deadline: None,
             startup_paths,
@@ -909,6 +933,20 @@ fn report_fatal(error: &anyhow::Error) {
 }
 
 fn run() -> Result<()> {
+    // Один экземпляр: проверяем до открытия журнала, чтобы второй запуск не
+    // обрезал лог уже работающего плеера. Дескриптор мьютекса живёт до конца
+    // `run`, иначе следующий запуск снова посчитает себя первым.
+    let instance = match single_instance::acquire() {
+        single_instance::Acquire::Primary(guard) => Some(guard),
+        single_instance::Acquire::AlreadyRunning => {
+            // Логгер ещё не поднят: второй экземпляр только активирует окно
+            // первого и сразу завершается.
+            single_instance::activate_existing();
+            return Ok(());
+        }
+        single_instance::Acquire::Unavailable => None,
+    };
+
     // Логирование в файл winplayer.log и в консоль.
     use std::io::Write;
     // Пытаемся создать лог рядом с exe, иначе — в temp.
@@ -942,6 +980,9 @@ fn run() -> Result<()> {
 
     log::info!("=== winplayer started ===");
     log::info!("Log file: {}", log_file.display());
+    if instance.is_none() {
+        log::warn!("single instance: проверка недоступна, продолжаю запуск");
+    }
 
     // Event loop с пользовательскими событиями: диалоги выбора файлов работают
     // в фоновом потоке и возвращают результат через AppEvent, не блокируя

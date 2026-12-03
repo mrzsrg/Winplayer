@@ -4307,6 +4307,7 @@ dependencies = [
  "pollster 1.0.1",
  "rfd",
  "wgpu",
+ "windows 0.62.2",
  "winit",
  "wp-audio",
  "wp-core",

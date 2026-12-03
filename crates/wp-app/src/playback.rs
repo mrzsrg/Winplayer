@@ -215,6 +215,7 @@ impl App {
         if let Some(state) = self.state_mut(window_id) {
             state.window.request_redraw();
         }
+        self.sync_smtc_position();
     }
 
     /// Перемотка на `delta` секунд (стрелки в полноэкранном видео).
@@ -237,6 +238,34 @@ impl App {
         if let Some(main) = self.main_mut() {
             main.renderer.set_seek_from_audio(target, duration);
             main.window.request_redraw();
+        }
+        self.sync_smtc_position();
+    }
+
+    /// Перемотка в абсолютную позицию (полоса перемотки системного оверлея).
+    pub(crate) fn seek_to(&mut self, target: f64) {
+        if !self.is_power_on() || !self.audio.has_track() {
+            return;
+        }
+        let duration = self.audio.duration_secs();
+        if duration <= 0.0 {
+            return;
+        }
+        let target = target.clamp(0.0, duration);
+        self.audio.seek_secs(target);
+        self.video.seek(target);
+        self.last_seek = Instant::now();
+        if let Some(main) = self.main_mut() {
+            main.renderer.set_seek_from_audio(target, duration);
+            main.window.request_redraw();
+        }
+        self.sync_smtc_position();
+    }
+
+    /// Передаёт текущую позицию в системный оверлей (SMTC).
+    pub(crate) fn sync_smtc_position(&mut self) {
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.update_position(self.audio.position_secs(), self.audio.duration_secs());
         }
     }
 
@@ -718,12 +747,18 @@ impl App {
             state.renderer.set_shuffle(next);
             state.window.request_redraw();
         }
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.set_shuffle(next);
+        }
         log::info!("Shuffle: {}", if next { "on" } else { "off" });
     }
 
     pub(crate) fn cycle_repeat(&mut self) {
         let mode = self.playlist.repeat().cycle();
         self.playlist.set_repeat(mode);
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.set_repeat(mode);
+        }
         log::info!("Repeat: {mode:?}");
     }
 
@@ -777,6 +812,35 @@ impl App {
         {
             state.renderer.set_playlist_position(position);
         }
+        // Системный оверлей Windows: заголовок берём из тегов, а если их нет —
+        // из строки «Исполнитель - Название» или имени файла. Пустая «дека»
+        // очищает оверлей, чтобы там не висел прошлый трек.
+        if let Some(smtc) = self.smtc.as_mut() {
+            if self.audio.has_track() {
+                // У видео и файлов без тегов `TrackInfo` пуст: в оверлее
+                // показываем имя файла, а не «unknown».
+                let path_title = self.audio.current_path().and_then(|path| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::to_owned)
+                });
+                let media_title = info
+                    .title
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .or(path_title.as_deref())
+                    .unwrap_or(title.as_str());
+                let media_artist = info.artist.as_deref().filter(|value| !value.is_empty());
+                let media_duration = if duration > 0.0 {
+                    duration
+                } else {
+                    info.duration_secs
+                };
+                smtc.update_track(media_title, media_artist, media_duration);
+            } else {
+                smtc.clear();
+            }
+        }
         self.sync_kassette_title(&title);
     }
 
@@ -792,6 +856,9 @@ impl App {
             if state.kind == WindowKind::Playlist {
                 state.renderer.set_playlist_position(0.0);
             }
+        }
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.clear();
         }
         self.sync_kassette_title("");
     }
@@ -828,7 +895,8 @@ impl App {
     }
 
     pub(crate) fn set_playback_ui(&mut self) -> bool {
-        let state = match self.audio.state() {
+        let audio_state = self.audio.state();
+        let state = match audio_state {
             AudioPlaybackState::Playing => wp_ui::PlaybackState::Playing,
             AudioPlaybackState::Paused => wp_ui::PlaybackState::Paused,
             AudioPlaybackState::Stopped => wp_ui::PlaybackState::Stopped,
@@ -846,6 +914,12 @@ impl App {
             {
                 changed = true;
             }
+        }
+        // Статус и позиция уходят в системный оверлей на каждом тике часов;
+        // внутри SMTC есть троттлинг, поэтому лишних вызовов WinRT нет.
+        if let Some(smtc) = self.smtc.as_mut() {
+            smtc.set_status(audio_state);
+            smtc.update_position(self.audio.position_secs(), self.audio.duration_secs());
         }
         changed
     }

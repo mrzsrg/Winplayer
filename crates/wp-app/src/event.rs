@@ -65,6 +65,26 @@ impl ApplicationHandler<AppEvent> for App {
                 self.dialog_open = false;
                 log::info!("File dialog closed without selection");
             }
+            AppEvent::MediaControl(command) => {
+                log::info!("SMTC: {command:?}");
+                match command {
+                    // Play запускает текущий трек; Pause только ставит на
+                    // паузу и не начинает воспроизведение с нуля.
+                    MediaControl::Play => self.play_current(),
+                    MediaControl::Pause => {
+                        if self.audio.state() == AudioPlaybackState::Playing {
+                            self.toggle_pause();
+                        }
+                    }
+                    MediaControl::Stop => self.stop_playback(),
+                    MediaControl::Next => self.next_track(),
+                    MediaControl::Previous => self.previous_track(),
+                    MediaControl::Seek(position) => self.seek_to(position),
+                }
+                for state in &self.states {
+                    state.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -92,6 +112,21 @@ impl ApplicationHandler<AppEvent> for App {
         if self.states.is_empty() {
             event_loop.exit();
             return;
+        }
+        // Системный оверлей Windows привязывается к HWND главного окна.
+        // Недоступность WinRT/SMTC не фатальна: плеер просто работает без
+        // мультимедийных клавиш и оверлея.
+        self.smtc = self
+            .states
+            .iter()
+            .find(|state| state.kind == WindowKind::Main)
+            .and_then(|state| window_hwnd(&state.window))
+            .and_then(|hwnd| Smtc::new(hwnd, self.proxy.clone()));
+        if let Some(smtc) = self.smtc.as_mut() {
+            // Восстановленные из сессии RANDOM/REPEAT должны сразу совпадать
+            // с тем, что показывает оверлей.
+            smtc.set_shuffle(self.playlist.shuffle());
+            smtc.set_repeat(self.playlist.repeat());
         }
         let now = Instant::now();
         self.next_ticker = now + TICKER_INTERVAL;
