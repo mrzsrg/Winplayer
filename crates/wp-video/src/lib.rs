@@ -39,11 +39,27 @@ impl<T> LockExt<T> for Mutex<T> {
 }
 
 /// Сколько секунд видео разрешено декодировать вперёд от текущей позиции.
-/// Больше — лишняя память (кадр 1080p в BGRA занимает ~8 МБ), меньше —
-/// риск пропусков, если декодер не успевает.
-const AHEAD_SECS: f64 = 0.4;
-/// Максимум кадров в очереди (дополнительный предохранитель к [`AHEAD_SECS`]).
-const MAX_FRAMES: usize = 4;
+/// Больше — лишняя память, меньше — риск пропусков, если декодер не успевает.
+const AHEAD_SECS: f64 = 0.5;
+/// Бюджет памяти на очередь кадров.
+///
+/// Кадр 1080p в BGRA занимает ~8 МБ, а 4K — ~33 МБ. Фиксированное число
+/// кадров означало бы либо слишком маленький буфер для HD, либо сотни
+/// мегабайт для 4K, поэтому число кадров считается от размера кадра.
+const FRAME_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+/// Верхний предел кадров в очереди: для маленьких роликов хватает и этого.
+const MAX_FRAMES: usize = 24;
+/// Длинная сторона кадра, которую отдаёт Media Foundation.
+///
+/// Декодирование 4K занимает миллисекунды (обычно аппаратное), а вот
+/// конвертация в RGB32, копирование и установка альфы у кадра 2160×3840 —
+/// около 20 мс. Для видео 60 fps это максимум ~46 кадров/с: картинка
+/// отстаёт от звука и выглядит замедленной. Видеополе главного окна
+/// (1212×564 design-пикселя) и полноэкранный режим на обычном мониторе
+/// не нуждаются в 4K: кадр уменьшается до 1920 по длинной стороне, и
+/// конвертация укладывается в бюджет 60 fps. Декодер при этом по-прежнему
+/// работает с исходным потоком — страдает только лишняя детализация.
+const MAX_VIDEO_SIDE: u32 = 1920;
 /// Насколько часто воркер просыпается, когда очередь заполнена.
 const IDLE_WAIT: Duration = Duration::from_millis(8);
 
@@ -387,10 +403,16 @@ impl Worker {
                     .unwrap_or(f64::NEG_INFINITY);
                 (inner.frames.len(), ahead)
             };
+            // Сколько кадров влезает в бюджет памяти. Для 1080p это ~11
+            // кадров (около 0,18 с при 60 fps) — достаточно, чтобы пережить
+            // короткие подвисания чтения с флешки; для 4K, если масштабирование
+            // не поддержано, остаются хотя бы два кадра.
+            let frame_bytes = reader.width as usize * reader.height as usize * 4;
+            let max_frames = (FRAME_BUDGET_BYTES / frame_bytes.max(1)).clamp(2, MAX_FRAMES);
             // На паузе держим ровно один кадр (чтобы поле не осталось пустым),
-            // при воспроизведении — не больше MAX_FRAMES и AHEAD_SECS вперёд.
+            // при воспроизведении — не больше max_frames и AHEAD_SECS вперёд.
             let want_more = if playing {
-                len < MAX_FRAMES && ahead < AHEAD_SECS
+                len < max_frames && ahead < AHEAD_SECS
             } else {
                 len == 0
             };
@@ -632,7 +654,46 @@ impl Reader {
             let output = MFCreateMediaType()?;
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            reader.SetCurrentMediaType(stream, None, &output)?;
+            // Просим Media Foundation уменьшить кадр: см. [`MAX_VIDEO_SIDE`].
+            // Декодер по-прежнему разбирает исходный поток, но RGB32-кадр
+            // получается меньше, и его конвертация не съедает бюджет кадра.
+            let mut scaled = false;
+            if let Ok(native) = reader.GetNativeMediaType(stream, 0)
+                && let Ok(packed) = native.GetUINT64(&MF_MT_FRAME_SIZE)
+            {
+                let native_width = (packed >> 32) as u32;
+                let native_height = (packed & 0xFFFF_FFFF) as u32;
+                if native_width > 0 && native_height > 0 {
+                    let scale =
+                        (MAX_VIDEO_SIDE as f64 / native_width.max(native_height) as f64).min(1.0);
+                    // Чётные размеры: к RGB32 это не обязательно, но Video
+                    // Processor MFT исторически капризен к нечётным высотам.
+                    let width = (((native_width as f64) * scale).round() as u32).max(2) & !1;
+                    let height = (((native_height as f64) * scale).round() as u32).max(2) & !1;
+                    if width != native_width || height != native_height {
+                        output
+                            .SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
+                        scaled = true;
+                        log::info!(
+                            "video: output scaled {native_width}x{native_height} -> {width}x{height}"
+                        );
+                    }
+                }
+            }
+            if let Err(error) = reader.SetCurrentMediaType(stream, None, &output) {
+                if !scaled {
+                    return Err(error);
+                }
+                // Не все декодеры/Video Processor MFT умеют менять размер
+                // выходного кадра. Тогда открываем поток как раньше, в
+                // исходном разрешении: лучше замедленное видео, чем его
+                // отсутствие.
+                log::debug!("video: scaled output rejected ({error}); retrying with native size");
+                let fallback = MFCreateMediaType()?;
+                fallback.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                fallback.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+                reader.SetCurrentMediaType(stream, None, &fallback)?;
+            }
 
             let current = reader.GetCurrentMediaType(stream)?;
             let attributes: IMFAttributes = current.cast()?;
