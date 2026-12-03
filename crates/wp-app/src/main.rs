@@ -932,6 +932,41 @@ fn report_fatal(error: &anyhow::Error) {
         .show();
 }
 
+/// Перехватывает паники и записывает их в журнал.
+///
+/// Сборка идёт как GUI-приложение без консоли: стандартное сообщение паники
+/// уходит в никуда, и приложение просто исчезает. Свой hook фиксирует место и
+/// причину в `winplayer.log`, а затем вызывает стандартный обработчик — он
+/// печатает backtrace при `RUST_BACKTRACE=1`.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            String::from("неизвестная причина")
+        };
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| String::from("неизвестное место"));
+        log::error!("PANIC {location}: {message}");
+        if std::env::var_os("RUST_BACKTRACE").is_some() {
+            log::error!("{}", std::backtrace::Backtrace::force_capture());
+        }
+        previous(info);
+    }));
+}
+
 fn run() -> Result<()> {
     // Один экземпляр: проверяем до открытия журнала, чтобы второй запуск не
     // обрезал лог уже работающего плеера. Дескриптор мьютекса живёт до конца
@@ -977,6 +1012,9 @@ fn run() -> Result<()> {
     )
     .target(log_target)
     .init();
+
+    // Паники должны попадать в файл: консоли у GUI-сборки нет.
+    install_panic_hook();
 
     log::info!("=== winplayer started ===");
     log::info!("Log file: {}", log_file.display());

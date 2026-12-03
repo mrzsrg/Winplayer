@@ -372,11 +372,7 @@ impl AudioState {
 
     /// Метаданные текущего трека (кэшированные).
     pub fn track_info(&self) -> TrackInfo {
-        self.current_info
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_default()
+        self.current_info.lock_ok().clone().unwrap_or_default()
     }
 
     /// Возвращает сэмплы для спектра (последние N сэмплов, моно, -1.0..1.0).

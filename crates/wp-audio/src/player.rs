@@ -431,8 +431,7 @@ impl AudioPlayer {
         let empty = self
             .state
             .sink
-            .lock()
-            .unwrap()
+            .lock_ok()
             .as_ref()
             .map(|sink| sink.empty())
             .unwrap_or(true);

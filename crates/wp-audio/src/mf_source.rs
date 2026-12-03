@@ -132,7 +132,7 @@ impl Iterator for MfAudioSource {
                 .shared
                 .wake
                 .wait_timeout(state, deadline - now)
-                .unwrap();
+                .unwrap_or_else(|error| error.into_inner());
             state = guard;
         }
     }
@@ -182,7 +182,7 @@ impl Source for MfAudioSource {
                 .shared
                 .wake
                 .wait_timeout(state, deadline - now)
-                .unwrap();
+                .unwrap_or_else(|error| error.into_inner());
             state = guard;
         }
         if let Some(error) = &state.error {
@@ -426,7 +426,8 @@ impl Reader {
         let mut attribute_store = None;
         unsafe { MFCreateAttributes(&mut attribute_store, 1) }
             .context("MFCreateAttributes for audio reader")?;
-        let attribute_store = attribute_store.expect("MFCreateAttributes");
+        let attribute_store =
+            attribute_store.context("MFCreateAttributes returned no attribute store")?;
 
         let reader: IMFSourceReader =
             unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attribute_store) }

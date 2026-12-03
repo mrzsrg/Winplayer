@@ -608,7 +608,9 @@ impl Reader {
         // MF_E_INVALIDMEDIATYPE.
         let mut attribute_store = None;
         unsafe { MFCreateAttributes(&mut attribute_store, 1)? };
-        let attribute_store = attribute_store.expect("MFCreateAttributes");
+        let attribute_store = attribute_store.ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+        })?;
         unsafe {
             attribute_store.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
         }
