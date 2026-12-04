@@ -232,6 +232,26 @@ impl VideoPlayer {
         self.shared.inner.lock_ok().presented
     }
 
+    /// Сколько секунд осталось до следующего ещё не показанного кадра.
+    ///
+    /// Приложение по этому значению решает, когда проснуться, чтобы отдать
+    /// кадр ровно к его времени. Фиксированный шаг 16 мс не совпадает с
+    /// периодом 59,94 fps (16,68 мс), и раз в несколько кадров картинка
+    /// дёргается. Кадры, которые уже можно показать (их время не больше
+    /// текущих часов), пропускаются: обычно это только что отданный кадр,
+    /// который `frame_at` оставляет в очереди. `None` — новых кадров пока
+    /// нет, декодер ещё не успел: тогда вызывающий использует обычный
+    /// интервал опроса.
+    pub fn next_frame_delay(&self) -> Option<f64> {
+        let inner = self.shared.inner.lock_ok();
+        let clock = self.shared.clock_secs();
+        let next = inner
+            .frames
+            .iter()
+            .find(|frame| frame.pts_secs > clock + 0.005)?;
+        Some((next.pts_secs - clock).max(0.0))
+    }
+
     /// Декодер дошёл до конца файла.
     pub fn ended(&self) -> bool {
         self.shared.inner.lock_ok().ended
@@ -578,6 +598,194 @@ enum Decoded {
     Gap,
 }
 
+/// Аппаратное декодирование через D3D11.
+///
+/// Media Foundation отдаёт кадры в GPU-памяти, если при создании SourceReader
+/// передать ей `IMFDXGIDeviceManager`. Тогда декодер и цветовая конвертация
+/// работают на видеокарте: для 4K HEVC это разница между 30–40 мс
+/// программного декодирования и долями миллисекунды на кадр. Кадр приходит
+/// текстурой DXGI; чтобы отдать его в программный рендер, копируем её в
+/// staging-текстуру и читаем построчно (на 1080p — около 5 мс).
+///
+/// Если устройство или менеджер создать не удалось, плеер молча работает
+/// программным путём, как раньше. То же самое происходит, если декодер вообще
+/// не отдаёт DXGI-кадры: проверка делается на первом сэмпле.
+struct GpuContext {
+    #[allow(dead_code)]
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// Должен жить столько же, сколько SourceReader: декодер держится за него.
+    #[allow(dead_code)]
+    manager: IMFDXGIDeviceManager,
+    staging: Option<StagingTexture>,
+}
+
+/// Staging-текстура под текущий размер кадра, из которой читает CPU.
+struct StagingTexture {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+impl GpuContext {
+    /// Создаёт D3D11-устройство с поддержкой видео и менеджер для MF.
+    /// `None` — аппаратный путь недоступен, используем программный.
+    fn create() -> Option<Self> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            if let Err(error) = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            ) {
+                log::debug!("video: D3D11 device unavailable ({error}); software decoding");
+                return None;
+            }
+            let (Some(device), Some(context)) = (device, context) else {
+                return None;
+            };
+            // Декодер работает в своих потоках: без этой защиты D3D11 может
+            // уронить процесс при одновременном доступе к контексту.
+            if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
+            let mut token = 0u32;
+            let mut manager: Option<IMFDXGIDeviceManager> = None;
+            if let Err(error) = MFCreateDXGIDeviceManager(&mut token, &mut manager) {
+                log::debug!("video: MFCreateDXGIDeviceManager failed ({error})");
+                return None;
+            }
+            let manager = manager?;
+            if let Err(error) = manager.ResetDevice(&device, token) {
+                log::debug!("video: DXGI device manager ResetDevice failed ({error})");
+                return None;
+            }
+            Some(Self {
+                device,
+                context,
+                manager,
+                staging: None,
+            })
+        }
+    }
+
+    /// Копирует DXGI-текстуру кадра в системную память.
+    fn copy_frame(
+        &mut self,
+        resource: &ID3D11Texture2D,
+        subresource: u32,
+        width: usize,
+        height: usize,
+        pixels: &mut [u8],
+    ) -> windows::core::Result<()> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { resource.GetDesc(&mut desc) };
+        // Кадр должен быть ровно того размера, который мы просили у MF.
+        // Если драйвер отдал меньше — копируем пересечение, остальное
+        // останется чёрным; больше — лишние строки просто не нужны.
+        let copy_width = width.min(desc.Width as usize);
+        let copy_height = height.min(desc.Height as usize);
+        if copy_width == 0 || copy_height == 0 {
+            return Ok(());
+        }
+
+        let needs_new = self.staging.as_ref().is_none_or(|staging| {
+            staging.width != desc.Width
+                || staging.height != desc.Height
+                || staging.format != desc.Format
+        });
+        if needs_new {
+            let texture_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&texture_desc, None, Some(&mut texture))?
+            };
+            let texture = texture.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+            })?;
+            self.staging = Some(StagingTexture {
+                texture,
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+            });
+        }
+        let staging = self.staging.as_ref().expect("staging texture");
+        unsafe {
+            self.context.CopySubresourceRegion(
+                &staging.texture,
+                0,
+                0,
+                0,
+                0,
+                resource,
+                subresource,
+                None,
+            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            if !mapped.pData.is_null() {
+                let row = width * 4;
+                let pitch = mapped.RowPitch as usize;
+                // RGB32 всегда 4 байта на пиксель. Если драйвер отдал другой
+                // формат (например, NV12), построчное копирование испортило бы
+                // картинку — лучше оставить кадр чёрным и не падать.
+                if pitch >= row {
+                    let source_row = copy_width * 4;
+                    for y in 0..copy_height {
+                        let source = (mapped.pData as *const u8).add(y * pitch);
+                        let target = pixels.as_mut_ptr().add(y * row);
+                        std::ptr::copy_nonoverlapping(source, target, source_row);
+                    }
+                } else {
+                    log::debug!("video: unexpected DXGI frame pitch {pitch} for width {width}");
+                }
+            }
+            self.context.Unmap(&staging.texture, 0);
+        }
+        Ok(())
+    }
+
+    /// Достаёт текстуру из DXGI-буфера MF и копирует её в `pixels`.
+    fn read_into(
+        &mut self,
+        buffer: &IMFDXGIBuffer,
+        width: usize,
+        height: usize,
+        pixels: &mut [u8],
+    ) -> windows::core::Result<()> {
+        let mut resource = std::ptr::null_mut();
+        unsafe { buffer.GetResource(&ID3D11Texture2D::IID, &mut resource)? };
+        let texture = unsafe { ID3D11Texture2D::from_raw(resource) };
+        let subresource = unsafe { buffer.GetSubresourceIndex() }.unwrap_or(0);
+        self.copy_frame(&texture, subresource, width, height, pixels)
+    }
+}
+
 /// Открытый видеопоток: SourceReader + параметры текущего выходного формата.
 struct Reader {
     reader: IMFSourceReader,
@@ -591,15 +799,29 @@ struct Reader {
     duration_secs: f64,
     seq: u64,
     finished: bool,
+    /// Аппаратный путь; `None` — программное декодирование.
+    gpu: Option<GpuContext>,
+    /// Диагностическая строка про GPU-кадры печатается один раз.
+    gpu_frame_logged: bool,
 }
 
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFSourceReader, MF_E_TOPO_CODEC_NOT_FOUND, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFVideoFormat_RGB32,
+    IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSourceReader, MF_E_TOPO_CODEC_NOT_FOUND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+    MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
@@ -624,17 +846,72 @@ impl Reader {
             .chain(std::iter::once(0))
             .collect();
 
-        // Атрибут advanced processing должен быть установлен ДО создания
-        // SourceReader: иначе Video Processor MFT не вставляется и запрос
-        // RGB32 у H.264-декодера (он отдаёт только NV12) падает с
-        // MF_E_INVALIDMEDIATYPE.
+        // Для аудиофайлов (а их в плейлисте большинство) незачем поднимать
+        // D3D11-устройство: проверяем наличие видеопотока обычным SourceReader.
+        if !Self::has_video_stream(&wide)? {
+            return Ok(None);
+        }
+
+        // Сначала пробуем аппаратный путь: он снимает основную нагрузку с CPU
+        // на 4K HEVC/H.264. Если D3D11-устройство недоступно или декодер
+        // отказался открыться в этом режиме — повторяем открытие программно.
+        let gpu = GpuContext::create();
+        let hardware = gpu.is_some();
+        match Self::open_with(&wide, gpu) {
+            Ok(reader) => Ok(reader),
+            Err(error) if hardware => {
+                log::warn!(
+                    "video: hardware decoding unavailable ({error}); using software decoder"
+                );
+                Self::open_with(&wide, None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Есть ли в файле видеопоток.
+    ///
+    /// Открывает контейнер без D3D11 и сразу закрывает: полноценный Reader
+    /// создаётся отдельно. Так музыка не трогает видеокарту.
+    fn has_video_stream(wide: &[u16]) -> windows::core::Result<bool> {
+        let mut attributes = None;
+        unsafe { MFCreateAttributes(&mut attributes, 1)? };
+        let attributes = attributes.ok_or_else(|| {
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+        })?;
+        unsafe {
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        }
+        let reader: IMFSourceReader =
+            unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes)? };
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let all = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+        unsafe {
+            let _ = reader.SetStreamSelection(all, false);
+            Ok(reader.SetStreamSelection(stream, true).is_ok()
+                && reader.GetNativeMediaType(stream, 0).is_ok())
+        }
+    }
+
+    /// Открывает поток с готовым (или отключённым) GPU-контекстом.
+    ///
+    /// Атрибут advanced processing должен быть установлен ДО создания
+    /// SourceReader: иначе Video Processor MFT не вставляется и запрос
+    /// RGB32 у H.264-декодера (он отдаёт только NV12) падает с
+    /// MF_E_INVALIDMEDIATYPE. Менеджер DXGI, наоборот, включает аппаратный
+    /// декодер: кадры остаются в GPU-памяти, а цветовую конвертацию делает
+    /// видеокарта.
+    fn open_with(wide: &[u16], gpu: Option<GpuContext>) -> windows::core::Result<Option<Self>> {
         let mut attribute_store = None;
-        unsafe { MFCreateAttributes(&mut attribute_store, 1)? };
+        unsafe { MFCreateAttributes(&mut attribute_store, 3)? };
         let attribute_store = attribute_store.ok_or_else(|| {
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
         })?;
         unsafe {
             attribute_store.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            if let Some(gpu) = gpu.as_ref() {
+                attribute_store.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.manager)?;
+            }
         }
         let reader: IMFSourceReader =
             unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attribute_store)? };
@@ -746,6 +1023,8 @@ impl Reader {
                 duration_secs,
                 seq: 0,
                 finished: false,
+                gpu,
+                gpu_frame_logged: false,
             }))
         }
     }
@@ -796,39 +1075,64 @@ impl Reader {
             }
         };
 
-        let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut length = 0u32;
-        unsafe { buffer.Lock(&mut ptr, None, Some(&mut length))? };
-        if length == 0 {
-            length = unsafe { buffer.GetCurrentLength().unwrap_or(0) };
-        }
         let width = self.width as usize;
         let height = self.height as usize;
         let row = width * 4;
         let mut pixels = vec![0u8; row * height];
-        if !ptr.is_null() && length as usize > 0 {
-            let data = unsafe { std::slice::from_raw_parts(ptr, length as usize) };
-            let abs_stride = self.stride.unsigned_abs() as usize;
-            let strided = abs_stride >= row
-                && length as usize >= abs_stride * height.saturating_sub(1).max(1);
-            if strided {
-                for y in 0..height {
-                    // Отрицательный stride — кадр хранится снизу вверх.
-                    let source_row = if self.stride < 0 { height - 1 - y } else { y };
-                    let offset = source_row * abs_stride;
-                    let end = (offset + row).min(data.len());
-                    if offset < end {
-                        let count = end - offset;
-                        pixels[y * row..y * row + count]
-                            .copy_from_slice(&data[offset..offset + count]);
+
+        // Аппаратный декодер отдаёт кадр текстурой DXGI: в системную память
+        // его можно получить только через staging-текстуру. Если буфер
+        // оказался обычным, работаем по старому пути.
+        let mut gpu_frame = false;
+        if let Some(gpu) = self.gpu.as_mut() {
+            let buffer = unsafe { sample.GetBufferByIndex(0)? };
+            if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
+                if !self.gpu_frame_logged {
+                    self.gpu_frame_logged = true;
+                    log::info!("video: frames arrive as DXGI textures (hardware decoding)");
+                }
+                match gpu.read_into(&dxgi, width, height, &mut pixels) {
+                    Ok(()) => gpu_frame = true,
+                    Err(error) => {
+                        log::warn!(
+                            "video: GPU frame copy failed ({error}); retrying in system memory"
+                        );
                     }
                 }
-            } else if data.len() >= row * height {
-                pixels.copy_from_slice(&data[..row * height]);
             }
         }
-        let _ = unsafe { buffer.Unlock() };
+
+        if !gpu_frame {
+            let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut length = 0u32;
+            unsafe { buffer.Lock(&mut ptr, None, Some(&mut length))? };
+            if length == 0 {
+                length = unsafe { buffer.GetCurrentLength().unwrap_or(0) };
+            }
+            if !ptr.is_null() && length as usize > 0 {
+                let data = unsafe { std::slice::from_raw_parts(ptr, length as usize) };
+                let abs_stride = self.stride.unsigned_abs() as usize;
+                let strided = abs_stride >= row
+                    && length as usize >= abs_stride * height.saturating_sub(1).max(1);
+                if strided {
+                    for y in 0..height {
+                        // Отрицательный stride — кадр хранится снизу вверх.
+                        let source_row = if self.stride < 0 { height - 1 - y } else { y };
+                        let offset = source_row * abs_stride;
+                        let end = (offset + row).min(data.len());
+                        if offset < end {
+                            let count = end - offset;
+                            pixels[y * row..y * row + count]
+                                .copy_from_slice(&data[offset..offset + count]);
+                        }
+                    }
+                } else if data.len() >= row * height {
+                    pixels.copy_from_slice(&data[..row * height]);
+                }
+            }
+            let _ = unsafe { buffer.Unlock() };
+        }
 
         // RGB32 от Media Foundation обычно приходит с нулевым четвёртым
         // байтом (X, а не альфа). Принудительно делаем кадр непрозрачным,

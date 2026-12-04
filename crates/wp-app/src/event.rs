@@ -387,7 +387,21 @@ impl ApplicationHandler<AppEvent> for App {
             if self.refresh_video() {
                 redraw = true;
             }
-            self.next_video = now + VIDEO_INTERVAL;
+            // Следующий показ — не по фиксированной сетке, а к моменту, когда
+            // следующий кадр станет актуальным. Для 59,94 fps это 16,68 мс:
+            // шаг 16 мс «бьётся» с ним, очередь то опережает часы, то
+            // отстаёт — отсюда рывки. Небольшой запас (3 мс) — на дрожание
+            // таймера: `frame_at` допускает кадр за 5 мс до его времени.
+            let playing = self.audio.state() == AudioPlaybackState::Playing;
+            self.next_video = now
+                + if playing {
+                    self.video
+                        .next_frame_delay()
+                        .map(|secs| Duration::from_secs_f64((secs - 0.003).clamp(0.001, 0.040)))
+                        .unwrap_or(VIDEO_INTERVAL)
+                } else {
+                    VIDEO_INTERVAL
+                };
         }
         // Регулировка громкости/баланса прячет кадр на секунду: когда пауза
         // истекла, возвращаем последний кадр (текстура всё это время
