@@ -8,6 +8,8 @@
 # Раскладка дистрибутива (по умолчанию dist\winplayer):
 #
 #     winplayer.exe
+#     run.bat                                 (launcher with a fallback to OpenGL)
+#     README.txt                              (how to launch: exe vs run.bat)
 #     assets\sprites\main_window\...
 #     assets\sprites\playlist\...
 #     assets\sprites\library\...
@@ -64,6 +66,10 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "не найден $exe" }
 # Рабочий бинарник всегда один — в корне проекта, рядом с assets\.
 $rootExe = Join-Path $root 'winplayer.exe'
 Copy-Item -LiteralPath $exe -Destination $rootExe -Force
+# Лаунчер с фолбэком на OpenGL кладём и в корень: на машинах со сломанным
+# Vulkan-драйвером winplayer.exe падает до появления окна, а run.bat
+# автоматически перезапускает плеер с WP_BACKEND=gl.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run.bat') -Destination (Join-Path $root 'run.bat') -Force
 Write-Host "рабочий бинарник: $rootExe"
 
 if ($ExeOnly) { return }
@@ -73,6 +79,9 @@ if (Test-Path -LiteralPath $Destination) {
 }
 New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination $Destination
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run.bat') -Destination (Join-Path $Destination 'run.bat')
+# Инструкция для пользователей дистрибутива: exe vs run.bat.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README-dist.txt') -Destination (Join-Path $Destination 'README.txt')
 
 # Только PNG, layout.txt и mp3-эффекты: PSD-исходники весят больше 60 МБ
 # и в рантайме не нужны. `vinyl_record_player` не читается кодом вовсе,
@@ -99,4 +108,4 @@ foreach ($dir in $spriteDirs) {
 
 $bytes = (Get-ChildItem -LiteralPath $Destination -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ("готово: {0} ({1:N1} МБ)" -f $Destination, ($bytes / 1MB))
-Write-Host 'запуск на чужой машине: winplayer.exe из этой папки'
+Write-Host 'запуск на чужой машине: run.bat из этой папки (winplayer.exe — при здоровом Vulkan-драйвере)'
