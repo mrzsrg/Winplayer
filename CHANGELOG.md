@@ -143,6 +143,12 @@ All notable changes to this project will be documented in this file.
   В имени больше нет пробела и устаревшего года; путь обновлён в
   `NOTA_AUDIO_DIR` (`crates/wp-app/src/main.rs`) и в списке каталогов
   `tools/make_dist.ps1`, в README добавлено описание каталога.
+- **Релиз `v0.1.0` перезалит.** Тег указывал на коммит до переписывания
+  истории, поэтому через него оставались достижимы старые блобы PSD: клон
+  с `--tags` тянул их обычным git мимо LFS. Тег перевешен на текущий
+  `master`, архив `Winplayer-0.1.0-win64.zip` пересобран из свежего `dist`
+  (внутри `assets/sprites/audio_nota_203` и новый `winplayer.exe`), в теле
+  релиза обновлена контрольная сумма SHA256.
 
 ### Аудио
 
