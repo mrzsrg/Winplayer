@@ -131,7 +131,7 @@ const RESIZE_FRAME: Duration = Duration::from_millis(16);
 const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Звуки «Ноты» лежат рядом со спрайтами, в отдельной папке.
-const NOTA_AUDIO_DIR: &str = "assets/sprites/audio for nota_202";
+const NOTA_AUDIO_DIR: &str = "assets/sprites/audio_nota_203";
 /// Скорость быстрой перемотки «Ноты» относительно реального времени:
 /// за секунду удержания Prev/Next плёнка проходит 16 секунд записи.
 const NOTA_REWIND_SPEED: f64 = 16.0;

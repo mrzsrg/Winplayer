@@ -24,7 +24,14 @@ dist/
 /*.wav
 /*.flac
 /*.png
+
+# Снимок истории из старого репозитория (`git log > gitlog.txt`) с искажённой
+# кодировкой: источник — GitHub, в git не храним.
 /gitlog.txt
+
+# Локальный остаток снятого с проекта окна vinyl_record_player (~63 МБ PSD):
+# код его не читает, в LFS ему тоже не место.
+assets/sprites/vinyl_record_player/
 
 # OS files
 .DS_Store
@@ -38,11 +45,10 @@ tmp_*.py
 # Временные скрипты и кадры проверки (tools/_tmp): снимки окон, кропы, превью
 tools/_tmp/
 
-# PSD-исходники новых скинов: лежат локально для пайплайна tools/*.py,
-# в git не кладём (тяжёлые). Закоммиченные main_window.psd / playlist.psd
-# остаются tracked.
+# PSD-исходники: закоммиченные main_window.psd / playlist.psd /
+# video_control.psd хранятся в Git LFS, а локальные копии для пайплайна
+# tools/*.py — только на диске (в git не кладём).
 assets/sprites/kassettes/**/*.psd
-assets/sprites/vinyl_record_player/*.psd
 # «Нота-203»: nota.psd (~46 МБ) и его локальная копия (~30 МБ) — только
 # для export_nota_window.py, в репозиторий не попадают.
 assets/sprites/nota_203/*.psd

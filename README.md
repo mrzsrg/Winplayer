@@ -40,12 +40,13 @@ pwsh tools/make_dist.ps1 -Destination E:\WINPLAYER   # сразу на флеш�
 Корневой `winplayer.exe` при этом всё равно обновляется — так что рабочий
 бинарник один, а `dist\` нужен только для переноски и его можно удалить.
 
-Копируется `winplayer.exe`, `run.bat` и только PNG/`layout.txt` из
-`assets/sprites/{main_window,playlist,library,kassettes}` (около 67 МБ вместо
-263 МБ — PSD-исходники и неиспользуемый `vinyl_record_player` не попадают в
-дистрибутив). На другом компьютере лучше запускать **`run.bat`** из этой папки,
-а не exe напрямую: интерпретатор не нужен, VC++ Redistributable тоже не нужен —
-CRT вшита в бинарник статически (`.cargo/config.toml`, `+crt-static`), поэтому
+Копируется `winplayer.exe`, `run.bat` и только PNG/`layout.txt`/mp3 из
+`assets/sprites/{main_window, playlist, library, kassettes, nota_203,
+video_control, audio_nota_203}` (около 70 МБ спрайтов вместо 349 МБ всего
+каталога `assets/sprites`): PSD-исходники в дистрибутив не попадают.
+На другом компьютере лучше запускать **`run.bat`** из этой папки, а не exe
+напрямую: интерпретатор не нужен, VC++ Redistributable тоже не нужен — CRT
+вшита в бинарник статически (`.cargo/config.toml`, `+crt-static`), поэтому
 импортируются только системные DLL Windows 10/11.
 
 **Зачем `run.bat`.** На части машин драйвер Vulkan старый или сломанный: при
@@ -72,8 +73,8 @@ GPU-драйвера нет, плеер переключается на прог
 
 ## Звук
 
-Основной тракт: Symphonia (декодирование) → тембр Bass/Treble (`tone.rs`) →
-**WASAPI exclusive** (`exclusive.rs`) на нативной частоте
+Основной тракт: Symphonia (декодирование) → тембр Bass/Treble (`tone/`) →
+**WASAPI exclusive** (`exclusive/`) на нативной частоте
 файла. Микшер Windows в тракт не попадает: нет ни приведения к частоте
 микшера, ни ресемплинга.
 
@@ -194,7 +195,7 @@ Symphonia (AAC/ALAC/MP3/FLAC/Vorbis/PCM в MP4/MOV/MKV/WebM), а если код
 включении и отжимается при выключении (`on_powered_btn.mp3` и
 `off_powered_btn.mp3`, как у «СЕТИ»), а регулятор
 «СШП» задаёт глубину. Фильтр — высокочастотная полка на 2 кГц с ослаблением
-до −10 дБ (`NOISE_SHELF_HZ`, `NOISE_MAX_DB` в `crates/wp-audio/src/tone.rs`):
+до −10 дБ (`NOISE_SHELF_HZ`, `NOISE_MAX_DB` в `crates/wp-audio/src/tone/`):
 это кривая декодера Dolby B, по которой работают ленточные системы
 шумопонижения — около −2 дБ на 1 кГц и до −10 дБ выше 5–6 кГц при полной
 глубине. СШП звучит только в мини-режиме: при возврате в главное окно фильтр
@@ -206,7 +207,7 @@ Symphonia (AAC/ALAC/MP3/FLAC/Vorbis/PCM в MP4/MOV/MKV/WebM), а если код
 | ---------------- | ---------- |
 | `crates/wp-core` | Общие константы: `WindowKind`, дизайн-размеры окон (`DESIGN_SCALE = 4`), число видимых строк плейлиста |
 | `crates/wp-ui`   | Рендерер `wgpu`: фоны окон, спрайты, текстовый слой (`fontdue`), раскладка в дизайн-единицах PSD, кнопки `ButtonSpec` |
-| `crates/wp-audio`| Вывод звука: WASAPI exclusive (`exclusive.rs`) с откатом на shared `cpal`/`rodio`, sinc-ресемплер (`convert.rs`), декодирование AAC/ALAC/MP4/MKV (`symphonia`) и запасной путь через Media Foundation для AC-3/WMA/Opus и ALAC в MOV (`mf_source.rs`), тембр Bass/Treble (`tone.rs`) с линейным pre-gain |
+| `crates/wp-audio`| Вывод звука: WASAPI exclusive (`exclusive/`) с откатом на shared `cpal`/`rodio`, sinc-ресемплер (`convert.rs`), декодирование AAC/ALAC/MP4/MKV (`symphonia`) и запасной путь через Media Foundation для AC-3/WMA/Opus и ALAC в MOV (`mf_source.rs`), тембр Bass/Treble (`tone/`) с линейным pre-gain |
 | `crates/wp-video`| Декодирование видеопотока через Windows Media Foundation (рабочий поток, очередь кадров, перемотка) |
 | `crates/wp-app`  | Точка входа: event loop (`winit`), создание окон, перетаскивание/ресайз, обработка действий UI |
 
@@ -236,10 +237,27 @@ CHANGELOG.md              история изменений
 * `kassettes/kassette_N/` — `kassette_N.png`, `wheel_1.png`, `wheel_2.png`,
   опционально `title_N.png` и `layout.txt`. Подробности формата —
   `assets/sprites/kassettes/README.md`, папки находятся автоматически.
+* `nota_203/` — спрайты магнитофона «Нота-203» (`nota_background.png`,
+  `nota_key_*`, `nota_reel_*`, `nota_spool_*`, `nota_vu_dial_*`, ручки
+  `nota_*_reg`), экспорт — `tools/export_nota_window.py`.
+* `video_control/` — оверлей полноэкранного видео (`video_play`,
+  `video_pause`, `video_prev`, `video_next`, `video_track`, `video_fill`,
+  `video_handle*`, `video_volume_*`), экспорт — `tools/export_video_controls.py`.
+* `library/` — фон окна библиотеки `library_background.png`.
+* `audio_nota_203/` — mp3-эффекты клавиш «Ноты» (`on_powered_btn`,
+  `off_powered_btn`, `pressed`, `rewind`, `stop`); каталог задан константой
+  `NOTA_AUDIO_DIR` в `crates/wp-app/src/main.rs`.
 
 Рядом с PNG лежат `*.psd` — это исходники для дизайнера и инструментов;
 сам плеер их не читает. Шрифт берётся из системы: первый найденный из
 `bahnschrift.ttf`, `segoeui.ttf`, `arial.ttf`, `tahoma.ttf`, `verdana.ttf`.
+
+PSD-исходники и mp3-эффекты «Ноты» хранятся в **Git LFS**
+(`.gitattributes`: `*.psd`, `*.mp3`), поэтому в репозитории от них лежат
+только указатели. Для работы с ними нужен установленный `git-lfs`:
+`git lfs install` один раз на машине, затем обычный `git clone`/`git pull`
+(или `git lfs pull`, если клон делался без LFS). CI качает файлы через
+`actions/checkout` с `lfs: true`.
 
 Спрайты окон рисуются по альфа-каналу: из текстуры берётся только видимая
 (непрозрачная) часть и ставится 1:1 со сдвигом на прозрачное поле полотна.

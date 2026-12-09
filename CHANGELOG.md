@@ -122,6 +122,28 @@ All notable changes to this project will be documented in this file.
   Неподдерживаемые `.ape`/`.wv` и защищённый DRM `.m4p` убраны: раньше они
   появлялись в плейлисте и «молча не открывались».
 
+### Репозиторий
+
+- **Тяжёлые бинарники — в Git LFS.** PSD-исходники скинов
+  (`main_window.psd`, `playlist.psd`, `video_control.psd`) и mp3-эффекты
+  клавиш «Ноты» переведены на LFS фильтрами `*.psd` / `*.mp3` в
+  `.gitattributes`, история переписана (`git lfs migrate import
+  --everything`). В репозитории от них остались указатели, а не блобы на
+  сотни мегабайт; CI качает файлы `actions/checkout` с `lfs: true`, для
+  локальной работы нужен `git lfs install` и `git lfs pull`.
+- **`gitlog.txt` удалён** из репозитория: снимок истории старого workspace
+  с искажённой кодировкой и двумя старыми коммитами ничего не
+  документировал. Файл остался в `.gitignore` и больше не отслеживается.
+- **README сверен с кодом.** `exclusive` и `tone` в `wp-audio` — это
+  каталоги-модули (`crates/wp-audio/src/exclusive/`, `.../tone/`), а не
+  файлы; убраны упоминания несуществующего крейта `wp-platform` и
+  удалённой папки `vinyl_record_player`; размеры дистрибутива уточнены по
+  факту (~70 МБ спрайтов против 349 МБ всего `assets/sprites`).
+- **`assets/sprites/audio for nota_202` → `assets/sprites/audio_nota_203`.**
+  В имени больше нет пробела и устаревшего года; путь обновлён в
+  `NOTA_AUDIO_DIR` (`crates/wp-app/src/main.rs`) и в списке каталогов
+  `tools/make_dist.ps1`, в README добавлено описание каталога.
+
 ### Аудио
 
 - **WASAPI exclusive — прямой вывод на устройство без микшера Windows** (`crates/wp-audio/src/exclusive.rs`).
@@ -397,7 +419,8 @@ All notable changes to this project will be documented in this file.
   на 3 px по катушке), поэтому `WindowKind::Nota::design_size`/`base_size` и
   окно при запуске стали 2564×2705 → 513×541. Заголовок окна —
   `WINPLAYER NOTA-203`; путь ассетов и `make_dist.ps1` обновлены, звуки клавиш
-  остались в `assets/sprites/audio for nota_202` (папка не переименовывалась).
+  остались в `assets/sprites/audio for nota_202` (папка не переименовывалась;
+  позже переехала в `assets/sprites/audio_nota_203`, см. Unreleased).
   Дерево слоёв нового PSD печатает `python tools/_nota_tree.py
   assets/sprites/nota_203/nota.psd`, таблицу draw-rect'ов —
   `python tools/export_nota_window.py --table-only`.

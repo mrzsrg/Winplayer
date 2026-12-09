@@ -2,6 +2,7 @@
 # Windows-скрипты — CRLF. Бинарные форматы git не трогает.
 
 * text=auto
+
 *.rs text eol=lf
 *.toml text eol=lf
 *.md text eol=lf
@@ -13,12 +14,11 @@
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
 *.png binary
 *.jpg binary
 *.jpeg binary
 *.ico binary
-*.psd binary
-*.mp3 binary
 *.m4a binary
 *.wav binary
 *.flac binary
@@ -30,5 +30,13 @@
 *.wmv binary
 *.exe binary
 *.dll binary
+
+# Git LFS: тяжёлые бинарники — PSD-исходники скинов и mp3-эффекты клавиш
+# «Ноты». В репозитории лежат только указатели, сами файлы — в LFS.
+# Блок стоит последним: в .gitattributes побеждает последнее совпавшее
+# правило, иначе `* text=auto` выше снова включил бы нормализацию EOL
+# для mp3/psd. Без установленного git-lfs (`git lfs install`) клон
+# получит указатели вместо файлов.
 *.psd filter=lfs diff=lfs merge=lfs -text
 *.mp3 filter=lfs diff=lfs merge=lfs -text
+
