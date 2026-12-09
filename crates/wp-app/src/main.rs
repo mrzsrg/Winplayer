@@ -21,8 +21,8 @@ use wp_audio::{
 };
 use wp_core::WindowKind;
 use wp_ui::{
-    ButtonAction, GpuContext, NotaStatus, NotaTransport, PlaylistRow, PowerState, RenderError,
-    Renderer, VideoControlHit, VideoNotice, VideoSurface,
+    ButtonAction, GpuContext, NotaPress, NotaStatus, NotaTransport, PlaylistRow, PowerState,
+    RenderError, Renderer, VideoControlHit, VideoNotice, VideoSurface,
 };
 use wp_video::VideoPlayer;
 
@@ -119,6 +119,16 @@ const RESIZE_STEP: Duration = Duration::from_millis(4);
 /// ~120 раз в секунду вместо ~110. Более редкие кадры (33–100 мс) дают ещё
 /// десяток шагов, но картинка начинает заметно отставать от курсора.
 const RESIZE_FRAME: Duration = Duration::from_millis(16);
+
+/// Порог ротации `winplayer.log` при следующем запуске (1 МБ).
+///
+/// Лог открывается в режиме append и не затирает историю предыдущих
+/// запусков: при разборе «чужих» машин это часто единственный след
+/// падения. Проверка и ротация происходят только на старте: если файл
+/// уже больше порога, он уезжает в `winplayer.old.log`
+/// (перезаписывается), а новый начинается чистым. Жёсткого максимума
+/// нет: за одну долгую сессию лог может вырасти сильнее.
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Звуки «Ноты» лежат рядом со спрайтами, в отдельной папке.
 const NOTA_AUDIO_DIR: &str = "assets/sprites/audio for nota_202";
@@ -247,6 +257,10 @@ struct App {
     last_track_change: Instant,
     /// Кнопка, которую пользователь держит нажатой (автоповтор/перемотка).
     hold: Option<HoldRepeat>,
+    /// Результат нажатия клавиши «Ноты», сыгранный на pointer_down
+    /// (`nota_press_down`): при отпускании `handle_nota_action` берёт защёлки
+    /// и звуки отсюда, чтобы щелчок не ждал конца удержания кнопки.
+    nota_pending_press: Option<(ButtonAction, NotaPress)>,
     /// Активная перемотка «Ноты» (Prev/Next) по общему таймлайну плейлиста.
     nota_rewind: Option<NotaRewind>,
     /// Корень ресурсов (каталог, внутри которого лежит `assets`).
@@ -334,8 +348,10 @@ struct App {
 struct HoldRepeat {
     action: ButtonAction,
     window: WindowId,
-    /// Момент следующего срабатывания автоповтора.
-    next: Instant,
+    /// Момент следующего срабатывания автоповтора. `None` — повтор больше
+    /// не нужен (например, удержание дошло до конца плейлиста), но кнопка
+    /// ещё нажата: отпускание не должно выполнить действие второй раз.
+    next: Option<Instant>,
     /// Был ли уже хотя бы один автоповтор (тогда клик при отпускании не считается).
     repeated: bool,
 }
@@ -364,6 +380,34 @@ impl HoldRepeat {
     /// Кнопки, для которых удержание имеет собственное действие.
     fn is_holdable(action: ButtonAction) -> bool {
         Self::is_repeatable(action) || Self::is_seek(action)
+    }
+}
+
+/// Куда ведёт очередной шаг перемотки удержанием NEXT/PREV.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SeekHoldStep {
+    /// Новая позиция в текущем треке.
+    Within(f64),
+    /// Текущий трек пройден до конца; значение — перелёт за конец, секунды.
+    NextTrack(f64),
+    /// Начало текущего трека пройдено; значение — недостача до начала, секунды.
+    PreviousTrack(f64),
+}
+
+/// Выбирает шаг перемотки: остаться в треке или перейти на соседний.
+///
+/// Удержание NEXT/PREV не должно упираться в границу файла: когда стрелка
+/// проходит конец трека, перемотка продолжается уже в следующем (для PREV —
+/// в предыдущем), пока кнопка остаётся нажатой. Поэтому граница не просто
+/// обрезается по `duration`/нулю, а сообщает вызывающему коду о переходе.
+fn seek_hold_step(position: f64, duration: f64, direction: f64, step_secs: f64) -> SeekHoldStep {
+    let target = position + direction * step_secs;
+    if direction > 0.0 && target >= duration {
+        SeekHoldStep::NextTrack((target - duration).max(0.0))
+    } else if direction < 0.0 && target < 0.0 {
+        SeekHoldStep::PreviousTrack((-target).max(0.0))
+    } else {
+        SeekHoldStep::Within(target.clamp(0.0, duration))
     }
 }
 
@@ -518,6 +562,7 @@ impl App {
             kassette_hidden: Vec::new(),
             last_track_change: Instant::now(),
             hold: None,
+            nota_pending_press: None,
             nota_rewind: None,
             assets: asset_root(),
             dialog_open: false,
@@ -990,8 +1035,23 @@ fn run() -> Result<()> {
         .and_then(|p| p.parent().map(|d| d.join("winplayer.log")))
         .unwrap_or_else(|| std::env::temp_dir().join("winplayer.log"));
 
-    // Пробуем создать логгер, пишущий и в файл, и в stdout.
-    let log_target = match std::fs::File::create(&log_file) {
+    // Ротация на старте: слишком большой лог уходит в `winplayer.old.log`,
+    // текущий начинается заново. Ошибка rename (файл занят, нет прав) не
+    // мешает запуску: просто дописываем в существующий файл.
+    if let Ok(meta) = std::fs::metadata(&log_file)
+        && meta.len() > LOG_MAX_BYTES
+    {
+        let old = log_file.with_file_name("winplayer.old.log");
+        let _ = std::fs::rename(&log_file, &old);
+    }
+
+    // Пробуем создать логгер, пишущий и в файл, и в stdout. Append —
+    // чтобы журнал переживал перезапуски (см. `LOG_MAX_BYTES`).
+    let log_target = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
         Ok(mut file) => {
             let _ = writeln!(file, "=== winplayer started ===");
             let _ = writeln!(file, "Log file: {}", log_file.display());

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use rodio::Source;
 use rodio::source::SeekError;
 
-use crate::LockExt;
+use wp_core::LockExt;
 
 mod dsp;
 mod filter;

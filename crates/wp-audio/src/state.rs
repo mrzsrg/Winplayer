@@ -110,6 +110,11 @@ pub struct AudioState {
 
 impl AudioState {
     /// Возвращает текущее состояние.
+    ///
+    /// Только что открытый трек (пауза в нулевой позиции, ещё не начавший
+    /// играть) сообщается как `Stopped`, а не `Paused`: условие
+    /// требует ненулевую позицию. На транспорт это не влияет — `Play`
+    /// из этого состояния запускает трек с нуля.
     pub fn state(&self) -> PlaybackState {
         if self.playing.load(Ordering::Relaxed) && !self.paused.load(Ordering::Relaxed) {
             PlaybackState::Playing

@@ -330,7 +330,14 @@ fn handle_cmd(player: &mut AudioPlayer, cmd: AudioCmd) {
         AudioCmd::Unload => player.unload(),
         AudioCmd::Restart => player.restart(),
         AudioCmd::SeekSecs(secs) => player.seek_secs(secs),
-        AudioCmd::Effect { path, looped } => player.play_effect(&path, looped),
+        AudioCmd::Effect { path, looped } => {
+            log::info!(
+                "Effect cmd recv: {} (latency {})",
+                path.display(),
+                super::latency::since_press_ms()
+            );
+            player.play_effect(&path, looped)
+        }
         AudioCmd::ClearEffects => player.clear_effects(),
         AudioCmd::ClearLoopedEffects => player.clear_looped_effects(),
         AudioCmd::SetVolume(v) => player.set_volume(v as f64),

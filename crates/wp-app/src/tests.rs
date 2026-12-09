@@ -104,7 +104,9 @@ fn media_path_check_is_case_insensitive_and_rejects_unknown() {
     assert!(is_media_path(Path::new("Track.MP3")));
     assert!(is_media_path(Path::new("movie.MoV")));
     assert!(is_media_path(Path::new("album.flac")));
-    assert!(!is_media_path(Path::new("cover.png")));
+    // Изображения показываются в видеополе и живут в том же списке.
+    assert!(is_media_path(Path::new("cover.png")));
+    assert!(is_media_path(Path::new("photo.JPG")));
     assert!(!is_media_path(Path::new("notes.txt")));
     assert!(!is_media_path(Path::new("without-extension")));
     // DRM-защищённый и не поддерживаемый кодеками ape/wv не должны
@@ -128,7 +130,7 @@ fn collect_media_files_walks_subdirs_sorted_and_skips_other_files() {
 
     assert_eq!(
         names(&found),
-        vec!["one.mp3", "two.flac", "deep.mp4"],
+        vec!["one.mp3", "two.flac", "cover.png", "deep.mp4"],
         "recursive walk must be deterministic"
     );
 }
@@ -138,12 +140,77 @@ fn expand_media_paths_accepts_files_and_folders_but_filters_files() {
     let tree = TempTree::new("expand");
     let direct = tree.write("direct.m4a");
     let nested = tree.write("folder/nested.wav");
-    let ignored = tree.write("folder/art.png");
+    let photo = tree.write("folder/photo.jpg");
+    let ignored = tree.write("folder/notes.txt");
 
     let expanded = expand_media_paths(&[direct.clone(), tree.0.join("folder")]);
-    assert_eq!(names(&expanded), vec!["direct.m4a", "nested.wav"]);
+    assert_eq!(
+        names(&expanded),
+        vec!["direct.m4a", "nested.wav", "photo.jpg"]
+    );
 
     let ignored_only = expand_media_paths(&[ignored]);
     assert!(ignored_only.is_empty());
     assert!(nested.is_file());
+    assert!(photo.is_file());
+}
+
+#[test]
+fn image_extensions_are_declared_media() {
+    // Картинки декодирует wp-video, а фильтрует плеер по общему списку
+    // MEDIA_EXTENSIONS: если расширения разойдутся, файл откроется
+    // только из диалога и исчезнет из плейлиста/обхода папок.
+    for extension in wp_video::IMAGE_EXTENSIONS {
+        assert!(
+            MEDIA_EXTENSIONS.contains(extension),
+            "{extension} is missing from MEDIA_EXTENSIONS"
+        );
+    }
+    for path in ["photo.jpg", "cover.png", "scan.tiff", "icon.ico"] {
+        assert!(is_media_path(Path::new(path)));
+    }
+}
+
+#[test]
+fn seek_hold_steps_stay_inside_the_track() {
+    assert_eq!(
+        seek_hold_step(10.0, 100.0, 1.0, 1.0),
+        SeekHoldStep::Within(11.0)
+    );
+    assert_eq!(
+        seek_hold_step(10.0, 100.0, -1.0, 1.0),
+        SeekHoldStep::Within(9.0)
+    );
+    assert_eq!(
+        seek_hold_step(50.0, 100.0, -1.0, 1.0),
+        SeekHoldStep::Within(49.0)
+    );
+}
+
+#[test]
+fn seek_hold_steps_cross_track_boundaries() {
+    // NEXT за концом: перелёт 0,5 с станет позицией в следующем треке.
+    assert_eq!(
+        seek_hold_step(99.5, 100.0, 1.0, 1.0),
+        SeekHoldStep::NextTrack(0.5)
+    );
+    // Ровно на конце файла следующий шаг целиком уходит в новый трек.
+    assert_eq!(
+        seek_hold_step(99.0, 100.0, 1.0, 1.0),
+        SeekHoldStep::NextTrack(0.0)
+    );
+    // Позиция уже на конце: шаг продолжает движение с 1 с нового трека.
+    assert_eq!(
+        seek_hold_step(100.0, 100.0, 1.0, 1.0),
+        SeekHoldStep::NextTrack(1.0)
+    );
+    // PREV до начала: недостачу 0,75 с отмеряем от конца предыдущего трека.
+    assert_eq!(
+        seek_hold_step(0.25, 100.0, -1.0, 1.0),
+        SeekHoldStep::PreviousTrack(0.75)
+    );
+    assert_eq!(
+        seek_hold_step(0.0, 100.0, -1.0, 1.0),
+        SeekHoldStep::PreviousTrack(1.0)
+    );
 }

@@ -15,6 +15,18 @@ use std::time::Duration;
 
 use rodio::Source;
 
+/// Порог, ниже которого сэмпл считается тишиной при обрезке начала эффекта.
+///
+/// Это уровень около −60 дБFS: настоящий щелчок начинается заметно выше, а
+/// шум декодера MP3 не мешает найти первую атаку.
+const SILENCE_THRESHOLD: f32 = 0.001;
+
+/// Сколько миллисекунд сигнала оставить перед найденной атакой.
+///
+/// Атака у щелчка короткая, но резкая; небольшой запас не даёт обрезать её
+/// фронт и при этом не слышен как задержка.
+const PRE_ROLL_MS: u32 = 2;
+
 /// Декодированный звуковой эффект.
 pub struct EffectData {
     /// Межканальные сэмплы `f32` в диапазоне −1..1.
@@ -26,6 +38,31 @@ pub struct EffectData {
 impl EffectData {
     fn frames(&self) -> usize {
         self.samples.len().checked_div(self.channels).unwrap_or(0)
+    }
+
+    /// Обрезает ведущую тишину, сохраняя пару миллисекунд перед атакой.
+    ///
+    /// Эффекты идут поверх трека через буфер вывода, поэтому записанная в
+    /// файле тишина прибавляется к задержке нажатия. У `stop.mp3` и
+    /// `off_powered_btn.mp3` её до ~75 мс — это и была «задумчивость» кнопок.
+    pub fn trim_leading_silence(&mut self) {
+        let frames = self.frames();
+        if frames == 0 {
+            return;
+        }
+        let first = (0..frames).find(|&frame| {
+            (0..self.channels).any(|channel| self.sample(frame, channel).abs() > SILENCE_THRESHOLD)
+        });
+        let Some(first) = first else {
+            // Эффект целиком тихий: играть нечего.
+            self.samples.clear();
+            return;
+        };
+        let preroll = (self.sample_rate as usize * PRE_ROLL_MS as usize) / 1000;
+        let start = first.saturating_sub(preroll);
+        if start > 0 {
+            self.samples.drain(..start * self.channels);
+        }
     }
 
     fn sample(&self, frame: usize, channel: usize) -> f32 {
@@ -94,6 +131,8 @@ impl Effect {
 pub struct EffectMixer {
     effects: Vec<Effect>,
     gain: f32,
+    /// Метка: первый кадр нового эффекта уже засмешан (для лога задержки).
+    mix_logged: bool,
 }
 
 impl Default for EffectMixer {
@@ -108,6 +147,7 @@ impl EffectMixer {
             effects: Vec::new(),
             // Эффекты не должны перекрывать музыку даже на пиках.
             gain: 0.9,
+            mix_logged: true,
         }
     }
 
@@ -121,6 +161,8 @@ impl EffectMixer {
             looped,
             finished: false,
         });
+        // Новый эффект: следующий mix — его первый кадр, его и замеряем.
+        self.mix_logged = false;
     }
 
     pub fn clear(&mut self) {
@@ -143,6 +185,13 @@ impl EffectMixer {
         let mut r = 0.0;
         for effect in &mut self.effects {
             effect.mix(out_rate, &mut l, &mut r);
+        }
+        if !self.mix_logged && !self.effects.is_empty() {
+            self.mix_logged = true;
+            log::info!(
+                "Effect first sample mixed (latency {})",
+                crate::latency::since_press_ms()
+            );
         }
         self.effects.retain(|effect| !effect.finished);
         *left += l * self.gain;
@@ -208,5 +257,66 @@ impl Source for EffectsSource {
 
     fn total_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(samples: Vec<f32>, channels: usize, sample_rate: u32) -> EffectData {
+        EffectData {
+            samples,
+            channels,
+            sample_rate,
+        }
+    }
+
+    #[test]
+    fn trim_leading_silence_keeps_a_short_preroll() {
+        // 1 кГц: один сэмпл = 1 мс. Десять кадров тишины, затем сигнал.
+        let mut samples = vec![0.0; 10 * 2];
+        samples.extend_from_slice(&[0.5, 0.5, 0.6, 0.6]);
+        let mut data = effect(samples, 2, 1000);
+        data.trim_leading_silence();
+        // PRE_ROLL_MS = 2 мс => остаются два тихих кадра и два сигнальных.
+        assert_eq!(data.frames(), 4);
+        assert_eq!(data.sample(0, 0), 0.0);
+        assert_eq!(data.sample(1, 1), 0.0);
+        assert_eq!(data.sample(2, 0), 0.5);
+        assert_eq!(data.sample(3, 1), 0.6);
+    }
+
+    #[test]
+    fn trim_leading_silence_leaves_immediate_attack_intact() {
+        let samples = vec![0.3, -0.3, 0.4, -0.4];
+        let mut data = effect(samples.clone(), 2, 44_100);
+        data.trim_leading_silence();
+        assert_eq!(data.samples, samples);
+    }
+
+    #[test]
+    fn trim_leading_silence_drops_a_fully_silent_effect() {
+        let mut data = effect(vec![0.0; 64], 2, 44_100);
+        data.trim_leading_silence();
+        assert_eq!(data.frames(), 0);
+        assert!(data.samples.is_empty());
+    }
+
+    #[test]
+    fn trim_detects_an_attack_in_any_channel() {
+        // Правый канал оживает раньше левого — обрезка идёт по первому
+        // ненулевому сэмплу любого канала.
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            samples.extend_from_slice(&[0.0, 0.0]);
+        }
+        samples.extend_from_slice(&[0.0, 0.6, 0.3, 0.2]);
+        let mut data = effect(samples, 2, 1000);
+        data.trim_leading_silence();
+        // first = 20, preroll = 2 => остаётся 4 кадра.
+        assert_eq!(data.frames(), 4);
+        assert_eq!(data.sample(0, 1), 0.0);
+        assert_eq!(data.sample(2, 1), 0.6);
     }
 }

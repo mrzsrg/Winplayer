@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ mod driver;
 mod effects;
 #[cfg(windows)]
 mod exclusive;
+pub mod latency;
 #[cfg(windows)]
 mod mf_source;
 mod player;
@@ -52,6 +53,7 @@ use mf_source::MfAudioSource;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use silence::SilenceSource;
 use symphonia_source::SymphoniaSource;
+use wp_core::LockExt;
 
 pub use driver::{AudioCmd, AudioDriver};
 pub use player::AudioPlayer;
@@ -59,27 +61,12 @@ pub use playlist::{AudioPlaylist, PlaylistEntry, RepeatMode};
 pub(crate) use state::PlayerSink;
 pub use state::{AudioReader, AudioState};
 
-/// Захват мьютекса, устойчивый к отравлению.
-///
-/// Паника одного потока (например, декодера) не должна ронять UI: все
-/// защищённые этим мьютексом данные — простые скаляры, слоты и кэши, которые
-/// остаются согласованными и после `into_inner`. Поэтому вместо
-/// `.lock().unwrap()` используется этот метод.
-pub(crate) trait LockExt<T> {
-    fn lock_ok(&self) -> MutexGuard<'_, T>;
-}
-
-impl<T> LockExt<T> for Mutex<T> {
-    fn lock_ok(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|error| error.into_inner())
-    }
-}
-
-/// Расширения файлов, которые плеер умеет открыть (звук или видео).
+/// Расширения файлов, которые плеер умеет открыть (звук, видео или картинка).
 ///
 /// Единый список для плейлиста, диалогов и обхода папок: UI не должен
 /// показывать файл, который затем не откроется. Маршрут декодирования
-/// (Symphonia, rodio или Media Foundation) выбирается внутри `open_source`.
+/// (Symphonia, rodio, Media Foundation или крейт `image` в wp-video)
+/// выбирается внутри `open_source` и воркера видео.
 pub const MEDIA_EXTENSIONS: &[&str] = &[
     // Аудио.
     "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "m4b", "m4r", "aac", "wma", "aiff", "aif",
@@ -88,6 +75,10 @@ pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mkv",
     "webm", // Прочие контейнеры, которые открывает Media Foundation.
     "avi", "wmv", "asf", "mpg", "mpeg", "m2ts", "mts", "ts", "vob", "divx", "flv",
+    // Изображения: неподвижный кадр в видеополе (декодирует wp-video).
+    // Дублирует `wp_video::IMAGE_EXTENSIONS`; пересечение проверяет тест
+    // в wp-app.
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "ico", "avif",
 ];
 
 /// Контейнеры, которые открываются напрямую, минуя `rodio::Decoder`.
@@ -153,8 +144,8 @@ const SPECTRUM_WINDOW_SAMPLES: usize = 8192;
 ///
 /// Усиление сглаживается с τ ≈ 3 мс, поэтому 20 мс хватает, чтобы уйти
 /// ниже −55 дБ. Для WASAPI exclusive дополнительно выжидается реальная
-/// длительность буфера устройства (она может быть ~100 мс): иначе Stop
-/// срезал бы ещё не затухший звук. См. `with_fade_out`.
+/// длительность буфера устройства (около 45 мс): иначе Stop срезал бы ещё
+/// не затухший звук. См. `with_fade_out`.
 const FADE_OUT_MS: u64 = 20;
 
 /// Сколько раз пробовать открыть shared-выход для эффектов.

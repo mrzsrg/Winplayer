@@ -267,14 +267,15 @@ impl ApplicationHandler<AppEvent> for App {
         // шагать (VOL/BALANCE/BASS/TREBLE), а NEXT/PREV перематывают трек.
         let mut repeat = None;
         if let Some(hold) = self.hold.as_mut()
-            && now >= hold.next
+            && let Some(next) = hold.next
+            && now >= next
         {
             let interval = if HoldRepeat::is_seek(hold.action) {
                 SEEK_HOLD_REPEAT
             } else {
                 HOLD_REPEAT
             };
-            hold.next = now + interval;
+            hold.next = Some(now + interval);
             hold.repeated = true;
             repeat = Some((hold.window, hold.action));
         }
@@ -431,8 +432,10 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(deadline) = self.drop_deadline {
             wake = wake.min(deadline);
         }
-        if let Some(hold) = self.hold.as_ref() {
-            wake = wake.min(hold.next);
+        if let Some(hold) = self.hold.as_ref()
+            && let Some(next) = hold.next
+        {
+            wake = wake.min(next);
         }
         if power_busy {
             wake = wake.min(Instant::now() + POWER_FRAME);
@@ -838,11 +841,25 @@ impl ApplicationHandler<AppEvent> for App {
                     self.hold = hold_action.map(|action| HoldRepeat {
                         action,
                         window: window_id,
-                        next: Instant::now() + HOLD_DELAY,
+                        next: Some(Instant::now() + HOLD_DELAY),
                         repeated: false,
                     });
                     if is_down {
                         // Состояние нажатия уже отрисовано в pointer_down.
+                        // «Нота»: щелчок клавиши играем сразу на нажатии, а не
+                        // на отпускании — иначе звук опаздывает за пальцем на
+                        // всё время удержания кнопки. Действие (защёлка, мотор,
+                        // питание) остаётся за отпусканием: `handle_nota_action`
+                        // берёт результат защёлок из `nota_pending_press`.
+                        if self
+                            .state_mut(window_id)
+                            .is_some_and(|state| state.kind == WindowKind::Nota)
+                            && let Some(action) = self
+                                .state_mut(window_id)
+                                .and_then(|state| state.renderer.pressed_action())
+                        {
+                            self.nota_press_down(window_id, action);
+                        }
                     } else if let Some(edge) = in_zone {
                         self.begin_window_resize(window_id, edge);
                     } else if titlebar {

@@ -1,3 +1,19 @@
+/// Захват мьютекса, устойчивый к отравлению.
+///
+/// Паника одного потока (например, декодера) не должна ронять UI: данные,
+/// защищённые таким мьютексом (скаляры, слоты, очереди, кэши), как правило
+/// остаются согласованными и после `into_inner`. Поэтому общий код крейтов
+/// вместо `.lock().unwrap()` использует этот метод.
+pub trait LockExt<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for std::sync::Mutex<T> {
+    fn lock_ok(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
 pub const DESIGN_SCALE: f32 = 4.0;
 
 /// Сколько строк плейлиста помещается в окне.

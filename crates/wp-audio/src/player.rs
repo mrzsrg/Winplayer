@@ -47,6 +47,17 @@ impl AudioPlayer {
     /// возвращаем обычную ошибку, чтобы плеер мог продолжить работу.
     /// (MPEG-4 теперь декодируется своим источником и до этого места не
     /// доходит, но защита остаётся для прочих форматов и битых файлов.)
+    ///
+    /// `AssertUnwindSafe` здесь осознанно: после паники `&mut self` может
+    /// остаться в половинном состоянии (частично установленный sink, старые
+    /// счётчики). В командном пути это безопасно: вызывающая сторона
+    /// (`handle_cmd`) сразу после ошибки делает `stop()` и
+    /// `mark_open_failed()`, а внешний `catch_unwind` в `audio_thread`
+    /// подстрахует от паники уже в самом обработчике. У путей
+    /// переоткрытия (`reload_current`, `reopen_keeping_position`) такого
+    /// сброса нет: они только логируют или фиксируют `open_failed`, а
+    /// полное согласованное состояние восстанавливает следующий успешный
+    /// `open()` — он перезаписывает все слоты целиком.
     pub fn open(&mut self, path: &Path) -> Result<TrackInfo> {
         self.state.opening.store(true, Ordering::Release);
         let result = match catch_unwind(AssertUnwindSafe(|| self.open_inner(path))) {
@@ -160,6 +171,10 @@ impl AudioPlayer {
     /// чтобы у картинки были часы, перемотка и автопереход. `path` — путь
     /// видеофайла: он хранится как текущий трек (для UI и повторного
     /// открытия), хотя звука в нём нет.
+    ///
+    /// `catch_unwind` и его `AssertUnwindSafe` пояснены в [`Self::open`]:
+    /// после паники состояние сбрасывает вызывающая сторона (`stop()` +
+    /// `mark_open_failed()`).
     pub fn open_silence(&mut self, path: &Path, duration_secs: f64) -> Result<TrackInfo> {
         self.state.opening.store(true, Ordering::Release);
         let result = match catch_unwind(AssertUnwindSafe(|| {
@@ -187,29 +202,22 @@ impl AudioPlayer {
     ///
     /// `duration_override` задаёт длительность в обход метаданных: lofty не
     /// разбирает видеофайлы, а часы немого трека должны совпадать с видео.
-    fn install_source(
-        &mut self,
-        path: &Path,
+    /// Собирает полную цепочку источника под темп `speed`: лентопротяжка
+    /// (sinc-ресемплер) + DSP (тембр, лимитер, громкость, VU, спектр).
+    ///
+    /// Общается для двух путей: полного открытия трека (`install_source`) и
+    /// живой подмены источника при смене темпа (`try_swap_source_for_speed`),
+    /// чтобы DSP-обвязка и метры были идентичны в обоих случаях.
+    fn build_source_chain(
+        &self,
         source: Box<dyn Source<Item = f32> + Send>,
-        duration_override: Option<f64>,
-    ) -> Result<TrackInfo> {
+        speed: f32,
+    ) -> Box<dyn Source<Item = f32> + Send> {
         // Темп ленты: замедление делает sinc-ресемплер ещё до DSP, поэтому
         // VU и спектр видят то, что реально слышно. При 1.0x обёртки нет и
-        // поток остаётся bit-perfect.
-        let source = convert::with_speed(source, self.speed());
-        let native_rate = source.sample_rate().max(1);
-        let native_channels = source.channels().max(1) as u32;
-
-        // Устройство должно быть свободно до открытия нового клиента:
-        // WASAPI exclusive не примет второй клиент, даже если это мы сами.
-        // Заодно shared-поток rodio закрывается, чтобы не мешать exclusive.
-        self.detach_current_output();
-
-        // DSP (тембр, лимитер, громкость, VU) работает на нативной частоте
-        // файла. В exclusive сигнал уходит в устройство как есть, без
-        // ресемплинга; в shared-ветке уже обработанный поток конвертируется
-        // в частоту устройства нашим sinc-фильтром.
-        let dsp = tone::DspSource::new(
+        // поток остаётся bit-perfect. DSP работает на нативной частоте файла.
+        let source = convert::with_speed(source, speed);
+        Box::new(tone::DspSource::new(
             source,
             self.state.tone.clone(),
             self.state.spectrum.clone(),
@@ -219,10 +227,32 @@ impl AudioPlayer {
             self.state.right_level_bits.clone(),
             self.state.meter_l.clone(),
             self.state.meter_r.clone(),
-        );
-        let decoder_duration = dsp.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        ))
+    }
 
-        let mut source = Some(Box::new(dsp) as Box<dyn Source<Item = f32> + Send>);
+    fn install_source(
+        &mut self,
+        path: &Path,
+        source: Box<dyn Source<Item = f32> + Send>,
+        duration_override: Option<f64>,
+    ) -> Result<TrackInfo> {
+        let source = self.build_source_chain(source, self.speed());
+        let native_rate = source.sample_rate().max(1);
+        let native_channels = source.channels().max(1) as u32;
+
+        // Устройство должно быть свободно до открытия нового клиента:
+        // WASAPI exclusive не примет второй клиент, даже если это мы сами.
+        // Заодно shared-поток rodio закрывается, чтобы не мешать exclusive.
+        let t_detach = Instant::now();
+        self.detach_current_output();
+        let t_detach_ms = t_detach.elapsed().as_secs_f64() * 1000.0;
+
+        let decoder_duration = source
+            .total_duration()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+
+        let mut source = Some(source);
         let mut sink: Option<PlayerSink> = None;
 
         #[cfg(windows)]
@@ -234,11 +264,18 @@ impl AudioPlayer {
             // закрываем его до открытия клиента. При откате `ensure_shared_output`
             // создаст поток заново.
             self.release_shared_output();
-            match exclusive::Prepared::start(
+            let t_device = Instant::now();
+            let started = exclusive::Prepared::start(
                 native_rate,
                 native_channels,
                 Arc::clone(&self.state.effect_mixer),
-            ) {
+            );
+            let t_device_ms = t_device.elapsed().as_secs_f64() * 1000.0;
+            log::info!(
+                "Open phases: detach {t_detach_ms:.1} ms, device {:.1} ms",
+                t_device_ms
+            );
+            match started {
                 Ok(prepared) => {
                     let fed = source.take().expect("source is fed once");
                     match prepared.feed(fed) {
@@ -474,10 +511,15 @@ impl AudioPlayer {
 
     /// Останавливает воспроизведение и сбрасывает позицию в начало.
     pub fn stop(&self) {
-        let sink = self.with_fade_out(|| self.state.sink.lock_ok().take());
-        if let Some(sink) = sink {
-            sink.stop();
-        }
+        // Останавливаем sink внутри фейда: `with_fade_out` возвращает
+        // громкость только после действия. Если вынести `stop()` за его
+        // пределы, поток рендера успел бы записать кусок трека на уже
+        // восстановленной громкости — слышимый всплеск в самом конце.
+        self.with_fade_out(|| {
+            if let Some(sink) = self.state.sink.lock_ok().take() {
+                sink.stop();
+            }
+        });
         self.state.playing.store(false, Ordering::Relaxed);
         self.state.paused.store(true, Ordering::Relaxed);
         self.state.loaded.store(false, Ordering::Relaxed);
@@ -498,8 +540,14 @@ impl AudioPlayer {
     /// без ступеньки, и пауза/остановка не щёлкают. После действия громкость
     /// возвращается; если пользователь успел подвинуть ручку, его значение
     /// не затирается (compare_exchange).
+    ///
+    /// На паузе основной трек уже не звучит, а exclusive-цикл пишет цифровую
+    /// тишину: гасить нечего. Раньше здесь всё равно выжидалась длительность
+    /// буфера, и повторное нажатие клавиши при остановленном треке замирало
+    /// на десятки миллисекунд.
     fn with_fade_out<T>(&self, action: impl FnOnce() -> T) -> T {
         let saved = self.state.volume_bits.load(Ordering::Relaxed);
+        let already_paused = self.state.paused.load(Ordering::Relaxed);
         // Уже закончившийся трек (или пустой sink) гасить не нужно.
         let (fading, latency_ms) = {
             let slot = self
@@ -509,7 +557,7 @@ impl AudioPlayer {
                 .unwrap_or_else(|error| error.into_inner());
             match slot.as_ref() {
                 Some(sink) => (
-                    saved != 0.0f32.to_bits() && !sink.empty(),
+                    !already_paused && saved != 0.0f32.to_bits() && !sink.empty(),
                     sink.latency_ms(),
                 ),
                 None => (false, 0),
@@ -556,11 +604,17 @@ impl AudioPlayer {
         let channels = decoder.channels().max(1) as usize;
         let sample_rate = decoder.sample_rate().max(1);
         let samples: Vec<f32> = decoder.convert_samples::<f32>().collect();
-        let data = Arc::new(EffectData {
+        let mut data = EffectData {
             samples,
             channels,
             sample_rate,
-        });
+        };
+        // У части ассетов перед щелчком записана тишина (до ~75 мс): без
+        // обрезки она складывается с задержкой буфера, и нажатие звучит
+        // заметно позже. Небольшой запас перед атакой сохраняется, чтобы не
+        // срезать мягкое начало.
+        data.trim_leading_silence();
+        let data = Arc::new(data);
         self.state
             .effect_cache
             .lock()
@@ -575,6 +629,7 @@ impl AudioPlayer {
     /// не снимут [`Self::clear_looped_effects`] или [`Self::clear_effects`].
     /// Новый зацикленный эффект заменяет предыдущий (переключение Prev/Next).
     pub fn play_effect(&mut self, path: &Path, looped: bool) {
+        let before = super::latency::since_press_us().unwrap_or(0);
         let data = match self.effect_data(path) {
             Ok(data) => data,
             Err(error) => {
@@ -582,6 +637,16 @@ impl AudioPlayer {
                 return;
             }
         };
+        let load_us = super::latency::since_press_us()
+            .unwrap_or(0)
+            .saturating_sub(before);
+        if load_us > 2_000 {
+            log::info!(
+                "Effect {} loaded in {:.3} ms",
+                path.display(),
+                load_us as f64 / 1000.0
+            );
+        }
         {
             let mut mixer = self
                 .state
@@ -752,8 +817,78 @@ impl AudioPlayer {
         if !self.state.loaded.load(Ordering::Relaxed) {
             return;
         }
+        // Быстрый путь: если exclusive-устройство живо, меняем источник на
+        // месте, не переоткрывая клиент. Это экономит ~200 мс (затухание +
+        // join рендер-потока + WASAPI `Initialize`): темп не меняет ни частоту,
+        // ни каналы устройства, поэтому переоткрывать его не нужно.
+        #[cfg(windows)]
+        {
+            let t_swap = Instant::now();
+            if self.try_swap_source_for_speed(speed) {
+                info!(
+                    "Playback speed: {previous:.2}x -> {speed:.2}x, swapped in place at {position:.2}s ({:.1} ms)",
+                    t_swap.elapsed().as_secs_f64() * 1000.0
+                );
+                return;
+            }
+        }
         if self.reopen_keeping_position() {
             info!("Playback speed: {previous:.2}x -> {speed:.2}x, reopened at {position:.2}s");
+        }
+    }
+
+    /// Быстрый путь смены темпа ленты: подменяет цепочку источника в живом
+    /// exclusive-sink, не переоткрывая устройство.
+    ///
+    /// Темп не меняет частоту и каналы устройства, поэтому WASAPI-клиент может
+    /// продолжать работать — рендер-потоку достаточно передать новую цепочку
+    /// `декодер + ресемплер + DSP`, отseekированную на текущую позицию.
+    /// Возвращает `false`, если быстрый путь недоступен (shared-вывод, тихий
+    /// трек, мёртвый поток, ошибка открытия/перемотки) — тогда вызывающий
+    /// откатывается на полное переоткрытие.
+    #[cfg(windows)]
+    fn try_swap_source_for_speed(&self, speed: f32) -> bool {
+        // Для тихих треков (видео без звука) менять нечего: источник — тишина,
+        // а темп обрабатывает видео.
+        if self.state.silent.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(path) = self
+            .state
+            .current_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+
+        // Открываем новый декодер. Занимает несколько миллисекунд; аудиопоток
+        // это время продолжает играть старым источником, поэтому блокировку
+        // sink не держим.
+        let mut raw = match Self::open_source(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                log::debug!("Speed swap: cannot open {}: {error:#}", path.display());
+                return false;
+            }
+        };
+        // Позицию берём «сейчас», уже после открытия декодера: старый источник
+        // всё ещё потребляется рендер-потоком до момента подмены, и seek на
+        // позицию, снятую на входе, повторил бы уже проигранные миллисекунды.
+        let seek_pos = self.compute_position();
+        if seek_pos > 0.0 && raw.try_seek(Duration::from_secs_f64(seek_pos)).is_err() {
+            return false;
+        }
+        let chained = self.build_source_chain(raw, speed);
+
+        // Передаём цепочку sink. Если поток за это время умер или режим вывода
+        // сменился, `replace_source` вернёт `false`, и вызывающий откатится на
+        // полное переоткрытие.
+        let sink = self.state.sink.lock_ok();
+        match sink.as_ref() {
+            Some(PlayerSink::Exclusive(exclusive)) => exclusive.replace_source(chained),
+            _ => false,
         }
     }
 
@@ -808,10 +943,14 @@ impl AudioPlayer {
     /// Shared-поток rodio здесь не закрывается: если exclusive не подойдёт,
     /// он будет переиспользован без переоткрытия устройства.
     fn detach_current_output(&self) {
-        let old = self.with_fade_out(|| self.state.sink.lock_ok().take());
-        if let Some(sink) = old {
-            sink.stop();
-        }
+        // Как и в `stop`: гасим звук и останавливаем sink до восстановления
+        // громкости, иначе последний буфер пойдёт в устройство на полной
+        // громкости.
+        self.with_fade_out(|| {
+            if let Some(sink) = self.state.sink.lock_ok().take() {
+                sink.stop();
+            }
+        });
     }
 
     /// Пересматривает режим вывода при появлении/закрытии программы записи.
@@ -897,6 +1036,10 @@ impl AudioPlayer {
         let was_playing = self.state.playing.load(Ordering::Relaxed)
             && !self.state.paused.load(Ordering::Relaxed);
 
+        // Тайминги фаз: смена скорости на «Ноте» переоткрывает трек, и важно
+        // знать, какая фаза съедает слышимую паузу (декодер+устройство, seek
+        // или запуск).
+        let t_open = Instant::now();
         if let Err(error) = self.reopen_path(&path) {
             log::error!(
                 "Output mode switch: cannot reopen {}: {error:#}",
@@ -905,13 +1048,24 @@ impl AudioPlayer {
             self.mark_open_failed(&path);
             return false;
         }
+        let t_open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
+        let t_seek = Instant::now();
         if position > 0.0 {
             self.seek_secs(position);
         }
+        let t_seek_ms = t_seek.elapsed().as_secs_f64() * 1000.0;
+
+        let t_play = Instant::now();
         if was_playing {
             self.play();
         }
+        let t_play_ms = t_play.elapsed().as_secs_f64() * 1000.0;
+
+        log::info!(
+            "Speed reopen timing: open {t_open_ms:.1} ms, seek {t_seek_ms:.1} ms, play {t_play_ms:.1} ms, total {:.1} ms",
+            t_open_ms + t_seek_ms + t_play_ms
+        );
         true
     }
 

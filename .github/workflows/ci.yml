@@ -39,3 +39,25 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --no-fail-fast
+
+  release:
+    name: release build (Windows)
+    runs-on: windows-latest
+    # Холодная сборка с thin LTO и codegen-units = 1 может быть долгой:
+    # запас вместо 30 минут.
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Проверка, что --release-сборка (thin LTO, crt-static) компилируется:
+      # этот профиль не покрывается ни fmt, ни clippy, ни debug-тестами.
+      - name: Build release
+        run: cargo build --release --locked -p wp-app

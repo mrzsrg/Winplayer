@@ -11,6 +11,7 @@ fn sink(alive: bool, ended: bool) -> ExclusiveSink {
         alive: AtomicBool::new(alive),
         seek_ms: AtomicU64::new(0),
         effects: Arc::new(Mutex::new(EffectMixer::new())),
+        replacement: Mutex::new(None),
     });
     ExclusiveSink {
         handle: Mutex::new(None),

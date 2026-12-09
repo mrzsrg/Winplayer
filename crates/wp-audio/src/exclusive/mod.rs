@@ -15,8 +15,11 @@
 //!   обмен с ним идёт через атомики и один `mpsc`-канал.
 //! * Тайминг — polling (`GetCurrentPadding`), а не event-driven: так больше
 //!   совместимых драйверов и нет stutter на USB-аудио.
-//! * Буфер ~50 мс; длительность округляется так, чтобы размер в байтах был
-//!   кратен 128 (требование части драйверов Intel HDA).
+//! * Буфер запрашивается коротким (~20 мс): драйвер округляет его до своего
+//!   минимального периода, и очередь не растягивается до ~100 мс. Если
+//!   драйвер не принимает короткий период, тот же формат пробуется с
+//!   запасной длительностью. Размер в байтах округляется до кратности 128
+//!   (требование части драйверов Intel HDA).
 //! * Поток сообщает о своей жизни флагом `Shared::alive`. Если WASAPI падает
 //!   (например, `AUDCLNT_E_BUFFER_TOO_LARGE` на `GetBuffer`), `ExclusiveSink`
 //!   перестаёт считаться рабочим: плеер видит конец трека и отправляет
@@ -37,7 +40,6 @@ use anyhow::{Context, Result, anyhow};
 use log::{debug, info, warn};
 use rodio::Source;
 
-use crate::LockExt;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_EXCLUSIVE, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eMultimedia,
@@ -47,6 +49,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::core::GUID;
+use wp_core::LockExt;
 
 use crate::effects::EffectMixer;
 
@@ -71,7 +74,18 @@ const SUBTYPE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b
 const AUDCLNT_E_BUFFER_TOO_LARGE: i32 = 0x8889_0006u32 as i32;
 
 /// Запрошенная длительность буфера, мс.
-const BUFFER_MS: u32 = 50;
+///
+/// Драйвер округляет её до своего минимального периода (на большинстве
+/// устройств это 2048 кадров ≈ 43–46 мс). Запрос на 50 мс округляется уже до
+/// 4096 кадров ≈ 93 мс, и каждый щелчок «Ноты» ждёт заполнения вдвое большей
+/// очереди.
+const BUFFER_MS: u32 = 20;
+/// Запасная длительность буфера, если драйвер не принимает короткий период.
+///
+/// Часть драйверов (USB-ЦАПы, старые HDA) отказывает в `Initialize` на
+/// слишком маленьком буфере. Тогда тот же формат пробуется с более длинным
+/// периодом, чтобы не потерять exclusive-вывод целиком.
+const FALLBACK_BUFFER_MS: u32 = 50;
 /// Сколько ждать, пока exclusive-устройство станет готово при открытии.
 ///
 /// Инициализация идёт в отдельном потоке; зависший драйвер не должен

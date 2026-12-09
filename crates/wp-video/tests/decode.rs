@@ -11,7 +11,15 @@ use wp_video::VideoPlayer;
 
 fn sample_path() -> PathBuf {
     if let Some(path) = std::env::var_os("WP_VIDEO_SAMPLE") {
-        return PathBuf::from(path);
+        let path = PathBuf::from(path);
+        // Явно заданный сэмпл обязан существовать: молчаливый пропуск
+        // здесь маскировал бы опечатку в пути под «зелёный» тест.
+        assert!(
+            path.is_file(),
+            "WP_VIDEO_SAMPLE={} не найден",
+            path.display()
+        );
+        return path;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     [
@@ -38,7 +46,11 @@ fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
 fn decodes_first_frame_and_seeks() {
     let path = sample_path();
     if !path.is_file() {
-        eprintln!("skip: {} not found", path.display());
+        // Файла нет и в корне проекта (CI, чужая машина): проверка
+        // пропускается. Учтите: обычный `cargo test` перехватывает вывод
+        // успешных тестов, так что это сообщение видно только с
+        // `-- --nocapture`; сам тест при этом покажет `ok`.
+        eprintln!("skip: sample not found ({})", path.display());
         return;
     }
     let player = VideoPlayer::new();

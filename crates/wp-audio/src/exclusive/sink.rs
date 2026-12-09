@@ -56,6 +56,12 @@ pub(super) struct Shared {
     /// Короткие эффекты «Ноты»: подмешиваются в каждый выходной кадр,
     /// поэтому звучат и на паузе основного трека.
     pub(super) effects: Arc<Mutex<EffectMixer>>,
+    /// Живая подмена источника (смена темпа ленты). Плеер кладёт сюда новую
+    /// цепочку декодер+ресемплер+DSP, а рендер-поток забирает её на ближайшем
+    /// тике — устройство при этом не переоткрывается. Смена темпа не меняет
+    /// ни частоту, ни каналы устройства, поэтому переоткрывать клиент не
+    /// нужно: раньше это давало ~200 мс паузы (fade + join + Initialize).
+    pub(super) replacement: Mutex<Option<Box<dyn Source<Item = f32> + Send>>>,
 }
 
 /// Сообщение рендер-потоку.
@@ -195,6 +201,7 @@ impl Prepared {
             alive: AtomicBool::new(false),
             seek_ms: AtomicU64::new(0),
             effects,
+            replacement: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Opened, String>>();
@@ -285,6 +292,19 @@ impl ExclusiveSink {
     /// Длительность выходного буфера в миллисекундах.
     pub fn latency_ms(&self) -> u64 {
         self.latency_ms
+    }
+
+    /// Подменить источник трека без переоткрытия устройства (смена темпа).
+    ///
+    /// Рендер-поток забирает новую цепочку на ближайшем тике. Возвращает
+    /// `false`, только если поток уже мёртв; иначе цепочка заменяет
+    /// предыдущую и будет использована при следующей записи буфера.
+    pub fn replace_source(&self, source: Box<dyn Source<Item = f32> + Send>) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        *self.shared.replacement.lock_ok() = Some(source);
+        true
     }
     /// Начать/продолжить воспроизведение.
     pub fn play(&self) {

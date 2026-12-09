@@ -53,20 +53,21 @@ fn nota_sprites_match_their_draw_rects() {
 }
 
 #[test]
-fn nota_knob_angle_starts_at_the_psd_zero_and_reaches_the_scale_end() {
+fn nota_knob_angle_starts_at_the_psd_zero_and_is_symmetric_about_the_apex() {
     // «0» в PSD — нулевой поворот: спрайт рисуется ровно как в макете.
     assert_eq!(nota_knob_angle(0.0), 0.0);
-    // Полный ход доходит до края шкалы «7».
+    // Полный ход симметричен верху дуги: минимум (~126°) и максимум (~28.5°)
+    // равноотстоят от верха (~257°) по обе стороны.
     assert!((nota_knob_angle(1.0) - NOTA_KNOB_SWEEP).abs() < 1e-6);
     assert!((nota_knob_angle(0.5) - NOTA_KNOB_SWEEP * 0.5).abs() < 1e-6);
     assert!(nota_knob_angle(0.25) < nota_knob_angle(0.75));
     // Уровень вне диапазона не выводит метку за шкалу.
     assert_eq!(nota_knob_angle(-1.0), 0.0);
     assert_eq!(nota_knob_angle(2.0), NOTA_KNOB_SWEEP);
-    // 220° — путь метки по напечатанной дуге: «0» (вниз-влево) → влево →
-    // вверх → «7» (вправо).
+    // 262.5° = 2 × (верх дуги 257° − положение метки в PSD 126°): точка
+    // максимума опущена симметрично минимуму, ниже последней цифры шкалы.
     let sweep_deg = NOTA_KNOB_SWEEP.to_degrees();
-    assert!((sweep_deg - 220.0).abs() < 1e-3, "sweep = {sweep_deg}");
+    assert!((sweep_deg - 262.5).abs() < 1e-3, "sweep = {sweep_deg}");
 }
 
 #[test]
@@ -174,9 +175,10 @@ fn nota_transport_is_latched_and_switches_with_stop_sound() {
     assert_eq!(stop.status.transport, NotaTransport::None);
     assert!(!stop.pressed && stop.stop && stop.changed);
 
-    // Stop без активных клавиш всё равно щёлкает stop.mp3.
+    // Stop без активных клавиш щёлкает тихим звуком «маленькой клавиши»
+    // (on_powered_btn.mp3): останавливать нечего.
     let idle_stop = nota_apply(&mut nota, ButtonAction::NotaStop);
-    assert!(idle_stop.stop && !idle_stop.changed);
+    assert!(idle_stop.on_powered && !idle_stop.stop && !idle_stop.changed);
 }
 
 #[test]
@@ -193,6 +195,14 @@ fn nota_record_is_independent_and_stop_releases_it() {
     let stop = nota_apply(&mut nota, ButtonAction::NotaStop);
     assert!(!stop.status.record && stop.status.transport == NotaTransport::None);
     assert!(stop.stop);
+
+    // Запись — тоже занятый механизм: Stop при защёлкнутой только записи
+    // щёлкает stop.mp3, а не тихим звуком свободного клавиш.
+    let mut record_only = NotaState::new();
+    nota_apply(&mut record_only, ButtonAction::NotaRecord);
+    let release = nota_apply(&mut record_only, ButtonAction::NotaStop);
+    assert!(!record_only.recording);
+    assert!(release.stop && !release.on_powered && release.changed);
 }
 
 #[test]

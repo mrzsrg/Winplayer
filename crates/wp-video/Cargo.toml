@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Декодирование изображений (JPEG/PNG/GIF/WebM/BMP/TIFF/ICO/AVIF) в
+# неподвижный кадр: картинки показываются в видеополе тем же пайплайном.
+image = { workspace = true }
 log.workspace = true
+wp-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

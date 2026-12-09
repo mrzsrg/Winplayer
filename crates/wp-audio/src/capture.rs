@@ -22,6 +22,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use wp_core::LockExt;
 
 /// Как часто пересматривать список процессов.
 ///
@@ -65,7 +66,7 @@ static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
 /// удался, возвращается `None` (плеер останется на exclusive-выводе, как
 /// если бы проверки не было вовсе).
 pub fn recording_app() -> Option<String> {
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cache = CACHE.lock_ok();
     if let Some((stamp, app)) = cache.as_ref()
         && stamp.elapsed() < CACHE_TTL
     {

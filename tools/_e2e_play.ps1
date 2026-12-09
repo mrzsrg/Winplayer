@@ -181,8 +181,9 @@ if (-not (Wait-LogPattern -Path $logPath -Pattern 'Playback: playing' -TimeoutSe
 }
 Start-Sleep -Milliseconds $PlayWaitMs
 
-# Пауза и продолжение: exclusive-поток делает Stop/Reset, а затем снова Start —
-# именно на этом пути драйвер раньше отдавал AUDCLNT_E_BUFFER_TOO_LARGE.
+# Пауза и продолжение: exclusive-клиент теперь остаётся запущенным и на паузе
+# рендерит цифровую тишину. Перезапуска на этом пути быть не должно — раньше
+# Stop/Reset+Start и давали задержку щелчков «Ноты» и могли срезать эффект.
 Write-Host 'pause'
 Click-DesignRect -Hwnd $hwnd -Rect $PlayButton -ClientWidth $clientWidth -ClientHeight $clientHeight
 Start-Sleep -Milliseconds $PauseWaitMs
@@ -206,18 +207,19 @@ Write-Host '--- end ---'
 # пропадал звук при идущем таймере.
 $logLines = Get-Content -LiteralPath $logPath
 $renderStarts = @($logLines | Select-String -Pattern 'render started').Count
+$keptRunning = @($logLines | Select-String -Pattern 'device kept running').Count
 $frames = @($logLines | Select-String -Pattern 'frames rendered \(\d+\.\d+s\).*peak \d+\.\d+' -AllMatches)
 $bad = @($logLines | Select-String -Pattern 'GetBuffer|giving up|0x8889|failed')
 $powerOn = @($logLines | Select-String -Pattern 'Power: on').Count
 $paused = @($logLines | Select-String -Pattern 'Playback: paused').Count
 $playing = @($logLines | Select-String -Pattern 'Playback: playing').Count
 Write-Host ''
-Write-Host ("summary: power = {0}, playing = {1}, paused = {2}, render starts = {3}, level reports = {4}, buffer errors = {5}" -f $powerOn, $playing, $paused, $renderStarts, $frames.Count, $bad.Count)
+Write-Host ("summary: power = {0}, playing = {1}, paused = {2}, render starts = {3}, kept-running idle = {4}, level reports = {5}, buffer errors = {6}" -f $powerOn, $playing, $paused, $renderStarts, $keptRunning, $frames.Count, $bad.Count)
 if ($bad.Count -gt 0) {
     Write-Host 'RESULT: FAIL (buffer errors)'
     $bad | ForEach-Object { $_.Line }
-} elseif ($powerOn -lt 1 -or $playing -lt 2 -or $paused -lt 1 -or $renderStarts -lt 2) {
-    Write-Host 'RESULT: FAIL (playback did not reach playing/paused/resumed state)'
+} elseif ($powerOn -lt 1 -or $playing -lt 2 -or $paused -lt 1 -or $renderStarts -ne 1 -or $keptRunning -lt 1) {
+    Write-Host 'RESULT: FAIL (playback did not reach playing/paused/resumed state, or pause restarted the device)'
 } else {
-    Write-Host 'RESULT: OK (no buffer errors)'
+    Write-Host 'RESULT: OK (no buffer errors, pause kept the device running)'
 }

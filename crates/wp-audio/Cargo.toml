@@ -9,6 +9,7 @@ anyhow.workspace = true
 cpal.workspace = true
 lofty.workspace = true
 log.workspace = true
+wp-core.workspace = true
 rodio = { version = "0.18", features = ["symphonia-isomp4", "symphonia-aac"] }
 # Качественный ресемплер (sinc) вместо линейной интерполяции rodio.
 # FFT-ресемплер не нужен: частота источника фиксирована на трек.
@@ -33,6 +34,7 @@ symphonia = { version = "0.5.5", default-features = false, features = [
 # WASAPI exclusive: тот же `windows`, что и в wp-video.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Media",
     "Win32_Media_Audio",
     # `IKsFormatSupport` — дата-диапазоны KS-пина в обход движка
     # (диагностика в `examples/wasapi_probe.rs`).
@@ -48,4 +50,6 @@ windows = { version = "0.62", features = [
     # Снимок процессов (ToolHelp32) — автоопределение OBS для выбора
     # shared-вывода, без которого OBS пишет тишину.
     "Win32_System_Diagnostics_ToolHelp",
+    # Приоритет рендер-потока WASAPI (SetThreadPriority/GetCurrentThread).
+    "Win32_System_Threading",
 ] }

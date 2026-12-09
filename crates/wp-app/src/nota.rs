@@ -10,28 +10,25 @@ impl App {
     /// Play запускает трек, Prev/Next включают перемотку, Stop и выключение
     /// питания ставят звук на паузу.
     pub(crate) fn handle_nota_action(&mut self, window_id: WindowId, action: ButtonAction) {
-        let press = {
-            let Some(state) = self.state_mut(window_id) else {
-                return;
-            };
-            if state.kind != WindowKind::Nota {
-                return;
+        // Щелчок клавиши уже прозвучал в момент нажатия (`nota_press_down`),
+        // поэтому при отпускании берём результат защёлок оттуда. Программное
+        // нажатие (например, Stop при загрузке ленты) играет звук здесь же.
+        let press = match self.nota_pending_press.take() {
+            Some((pending_action, press)) if pending_action == action => press,
+            _ => {
+                // Метка нажатия для замера задержки звукового эффекта (см. `latency`).
+                wp_audio::latency::mark_press();
+                let Some(state) = self.state_mut(window_id) else {
+                    return;
+                };
+                if state.kind != WindowKind::Nota {
+                    return;
+                }
+                let press = state.renderer.nota_press(action);
+                self.play_nota_press_sounds(&press);
+                press
             }
-            state.renderer.nota_press(action)
         };
-
-        if press.stop {
-            self.play_nota_sound("stop.mp3", false);
-        }
-        if press.pressed {
-            self.play_nota_sound("pressed.mp3", false);
-        }
-        if press.on_powered {
-            self.play_nota_sound("on_powered_btn.mp3", false);
-        }
-        if press.off_powered {
-            self.play_nota_sound("off_powered_btn.mp3", false);
-        }
 
         // Повторное нажатие уже защёлкнутой клавиши обычно молчит и ничего не
         // меняет. Play — исключение: трек могли загрузить уже после того, как
@@ -98,6 +95,44 @@ impl App {
 
     pub(crate) fn play_nota_sound(&self, name: &str, looped: bool) {
         self.audio.play_effect(&self.nota_sound_path(name), looped);
+    }
+
+    /// Звуки, которые щёлкает результат нажатия клавиши «Ноты».
+    fn play_nota_press_sounds(&self, press: &NotaPress) {
+        if press.stop {
+            self.play_nota_sound("stop.mp3", false);
+        }
+        if press.pressed {
+            self.play_nota_sound("pressed.mp3", false);
+        }
+        if press.on_powered {
+            self.play_nota_sound("on_powered_btn.mp3", false);
+        }
+        if press.off_powered {
+            self.play_nota_sound("off_powered_btn.mp3", false);
+        }
+    }
+
+    /// Нажатие клавиши «Ноты»: щелчок звучит сразу, защёлка включается здесь.
+    ///
+    /// Раньше звук играл на отпускании кнопки: щелчок опаздывал за пальцем на
+    /// всё время удержания (обычно 50–150 мс) — это доминировало над задержкой
+    /// аудиопути. Теперь на pointer_down проигрывается щелчок, а результат
+    /// защёлок запоминается: при отпускании `handle_nota_action` применяет
+    /// побочные эффекты (питание, транспорт, перемотку) без повторного звука.
+    pub(crate) fn nota_press_down(&mut self, window_id: WindowId, action: ButtonAction) {
+        wp_audio::latency::mark_press();
+        let press = {
+            let Some(state) = self.state_mut(window_id) else {
+                return;
+            };
+            if state.kind != WindowKind::Nota {
+                return;
+            }
+            state.renderer.nota_press(action)
+        };
+        self.play_nota_press_sounds(&press);
+        self.nota_pending_press = Some((action, press));
     }
 
     /// Питание «Ноты» — это сеть всего прибора.
@@ -258,11 +293,21 @@ impl App {
         }
         match status.transport {
             NotaTransport::Play => {
-                self.cancel_nota_rewind(false);
-                if status.paused {
-                    self.audio.pause();
-                } else {
-                    self.play_current();
+                let rewind = self.nota_rewind.take();
+                self.audio.clear_looped_effects();
+                match (rewind, status.paused) {
+                    // Play сразу после перемотки: продолжаем с позиции ленты.
+                    // Открытие, seek и запуск уходят в аудиопоток одной
+                    // упорядоченной последовательностью команд.
+                    (Some(rewind), false) => self.start_nota_playback_at(rewind.position),
+                    // Пауза во время перемотки маловероятна (клавиша работает
+                    // только при защёлкнутом Play), но позицию применяем.
+                    (Some(rewind), true) => {
+                        self.apply_nota_rewind_position(rewind.position);
+                        self.audio.pause();
+                    }
+                    (None, false) => self.play_current(),
+                    (None, true) => self.audio.pause(),
                 }
             }
             NotaTransport::Prev => self.begin_nota_rewind(-1),
@@ -281,12 +326,75 @@ impl App {
     }
 
     /// Останавливает перемотку и снимает зацикленный `rewind.mp3`.
+    ///
+    /// Позиция ленты применяется здесь: во время перемотки трек не
+    /// переоткрывался (см. [`Self::tick_nota_rewind`]), поэтому конечный
+    /// файл и место на нём доводятся до деки одним заходом.
     pub(crate) fn cancel_nota_rewind(&mut self, pause: bool) {
-        self.nota_rewind = None;
+        let rewind = self.nota_rewind.take();
         self.audio.clear_looped_effects();
+        if let Some(rewind) = rewind {
+            self.apply_nota_rewind_position(rewind.position);
+        }
         if pause {
             self.audio.pause();
         }
+    }
+
+    /// Открывает трек, содержащий позицию перемотки, и ставит её в звук.
+    ///
+    /// Вызывается уже после снятия зацикленного `rewind.mp3`: переоткрытие
+    /// устройства (WASAPI exclusive пересоздаётся) слышно как паузу только в
+    /// звуке перемотки, которого к этому моменту уже нет.
+    fn apply_nota_rewind_position(&mut self, position: f64) {
+        let total = self.playlist.total_duration_secs().max(0.0);
+        if total <= 0.0 {
+            return;
+        }
+        let position = position.clamp(0.0, total);
+        let (index, local) = self.nota_split_position(position);
+        let path_matches = self.playlist.entries().get(index).is_some_and(|entry| {
+            self.audio.current_path().as_deref() == Some(entry.path.as_path())
+        });
+        if path_matches {
+            // дека уже на нужном файле — достаточно переставить позицию;
+            self.audio.seek_secs(local);
+        } else {
+            // Соседний файл открывается здесь, один раз за перемотку.
+            self.open_entry(index, false);
+            self.audio.seek_secs(local);
+        }
+        self.video.seek(local);
+        self.last_seek = Instant::now();
+    }
+
+    /// Запускает воспроизведение с позиции ленты после перемотки.
+    ///
+    /// Отличается от [`Self::play_current`] тем, что знает позицию: дека
+    /// может стоять не на том треке, и повторный `Open` сбросил бы её в ноль.
+    /// Здесь открытие, перемотка и запуск идут одной очерёдностью команд.
+    fn start_nota_playback_at(&mut self, position: f64) {
+        let total = self.playlist.total_duration_secs().max(0.0);
+        if total <= 0.0 {
+            self.play_current();
+            return;
+        }
+        let position = position.clamp(0.0, total);
+        let (index, local) = self.nota_split_position(position);
+        let path_matches = self.playlist.entries().get(index).is_some_and(|entry| {
+            self.audio.current_path().as_deref() == Some(entry.path.as_path())
+        });
+        if path_matches {
+            self.audio.seek_secs(local);
+            self.play_current();
+        } else {
+            // autoplay=true: если у файла нет звуковой дорожки (видео), тишина
+            // и запуск доделает `refresh_video` по флагу `silent_autoplay`.
+            self.open_entry(index, true);
+            self.audio.seek_secs(local);
+        }
+        self.video.seek(local);
+        self.last_seek = Instant::now();
     }
 
     /// Начинает быструю перемотку в заданную сторону.
@@ -306,6 +414,12 @@ impl App {
 
     /// Текущая позиция на общем таймлайне плейлиста (секунды).
     pub(crate) fn nota_timeline_position(&self) -> f64 {
+        // Во время перемотки позиция живёт в `nota_rewind`: позиция аудиотрека
+        // устарела (дека намеренно не переоткрывается), и смена направления
+        // Prev/Next должна продолжить именно с неё.
+        if let Some(rewind) = &self.nota_rewind {
+            return rewind.position;
+        }
         let entries = self.playlist.entries();
         if entries.is_empty() {
             return 0.0;
@@ -369,11 +483,23 @@ impl App {
         }
 
         if Some(index) != current && index < self.playlist.entries().len() {
-            // Пересекли границу трека: открываем соседний, но не запускаем
-            // его — перемотка продолжает двигать позицию через seek.
-            self.open_entry(index, false);
+            // Пересекли границу трека: меняем только выбор в плейлисте. Трек
+            // здесь не переоткрываем: reopen останавливает exclusive-вывод и
+            // пересоздаёт устройство (~0.5–1 с), а зацикленный `rewind.mp3`
+            // живёт в этом же рендер-цикле — на время reopen перемотка
+            // замолкала бы на каждой границе. Файл и позиция применятся при
+            // отпускании клавиши (`cancel_nota_rewind`).
+            self.playlist.select(index);
+            self.sync_playlist_ui();
         }
-        self.audio.seek_secs(local);
+        // Seek в звук имеет смысл только если дека уже стоит на этом треке;
+        // для соседнего он будет применён вместе с открытием.
+        let deck_matches = self.playlist.entries().get(index).is_some_and(|entry| {
+            self.audio.current_path().as_deref() == Some(entry.path.as_path())
+        });
+        if deck_matches {
+            self.audio.seek_secs(local);
+        }
         self.video.seek(local);
         self.last_seek = Instant::now();
         true

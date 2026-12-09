@@ -190,12 +190,13 @@ impl App {
 
     /// Перемотка удержанием NEXT/PREV. Один шаг — [`SEEK_HOLD_STEP_SECS`]
     /// вперёд для NEXT и назад для PREV; вызывается автоповтором удержания.
+    ///
+    /// На границе трека перемотка не останавливается: NEXT открывает
+    /// следующий трек и продолжает движение от его начала, PREV — предыдущий
+    /// и продолжает от его конца. Так удержание работает, пока его не отпустят
+    /// или пока не кончится плейлист.
     pub(crate) fn seek_hold(&mut self, window_id: WindowId, action: ButtonAction) {
-        if !self.is_power_on() || !self.audio.has_track() {
-            return;
-        }
-        let duration = self.audio.duration_secs();
-        if duration <= 0.0 {
+        if !self.is_power_on() {
             return;
         }
         let direction = match action {
@@ -203,8 +204,43 @@ impl App {
             ButtonAction::Previous => -1.0,
             _ => return,
         };
-        let target =
-            (self.audio.position_secs() + direction * SEEK_HOLD_STEP_SECS).clamp(0.0, duration);
+        // Пока дека открывает новый файл, `current_path`, позиция и
+        // длительность ещё относятся к прошлому треку. Перематывать в этот
+        // момент нельзя: seek с координатами старого файла уйдёт в новый
+        // декодер и может сразу перебросить его в конец.
+        if self.audio.opening() || !self.deck_on_current_track() || !self.audio.has_track() {
+            return;
+        }
+        let duration = self.audio.duration_secs();
+        if duration <= 0.0 {
+            return;
+        }
+        let position = self.audio.position_secs();
+        match seek_hold_step(position, duration, direction, SEEK_HOLD_STEP_SECS) {
+            SeekHoldStep::Within(target) => self.seek_hold_to(window_id, target, duration),
+            SeekHoldStep::NextTrack(overshoot) => {
+                self.seek_hold_change_track(window_id, true, overshoot);
+            }
+            SeekHoldStep::PreviousTrack(distance) => {
+                self.seek_hold_change_track(window_id, false, distance);
+            }
+        }
+    }
+
+    /// Совпадает ли файл в деке с выбранным треком плейлиста.
+    ///
+    /// `open_entry` сначала меняет выбор, а команда `Open` идёт в аудиопоток
+    /// асинхронно. Пока `current_path` не догнал выбор, позиция и длительность
+    /// принадлежат прошлому файлу — по ним нельзя ни перематывать, ни решать,
+    /// что трек закончился.
+    fn deck_on_current_track(&self) -> bool {
+        self.playlist
+            .current()
+            .is_some_and(|entry| self.audio.current_path().as_deref() == Some(entry.path.as_path()))
+    }
+
+    /// Ставит позицию перемотки и обновляет табло.
+    fn seek_hold_to(&mut self, window_id: WindowId, target: f64, duration: f64) {
         self.audio.seek_secs(target);
         self.video.seek(target);
         self.last_seek = Instant::now();
@@ -216,6 +252,63 @@ impl App {
             state.window.request_redraw();
         }
         self.sync_smtc_position();
+    }
+
+    /// Переводит удержание перемотки на соседний трек.
+    fn seek_hold_change_track(&mut self, window_id: WindowId, forward: bool, offset: f64) {
+        let was_playing = self.audio.state() == AudioPlaybackState::Playing;
+        let advanced = if forward {
+            self.playlist.next_manual().is_some()
+        } else {
+            self.playlist.prev_manual().is_some()
+        };
+        if !advanced {
+            // Дальше плейлиста некуда: NEXT в конце списка доводит текущий
+            // трек до конца (дальше сработает обычный обработчик окончания),
+            // PREV в начале просто упирается в нулевую позицию. Автоповтор
+            // снимаем: иначе после остановки на конце трека удержание
+            // продолжило бы шагать уже от нулевой позиции.
+            if let Some(hold) = self.hold.as_mut() {
+                hold.next = None;
+            }
+            let position = self.audio.position_secs();
+            let duration = self.audio.duration_secs();
+            if forward && position < duration {
+                self.seek_hold_to(window_id, duration, duration);
+            } else if !forward && position > 0.0 {
+                self.seek_hold_to(window_id, 0.0, duration);
+            }
+            return;
+        }
+
+        let index = self.playlist.current_index().unwrap_or(0);
+        self.last_track_change = Instant::now();
+        // Вперёд перелёт за конец становится позицией от начала нового трека.
+        // Назад такая же недостача отмеряется от конца предыдущего: движение
+        // продолжается в ту же сторону, а не начинается с его начала.
+        let local = if forward {
+            offset
+        } else {
+            let duration = self
+                .playlist
+                .entries()
+                .get(index)
+                .map(|entry| entry.duration_secs)
+                .unwrap_or(0.0);
+            (duration - offset).max(0.0)
+        };
+        self.open_entry(index, was_playing);
+        // `Open` уже отправлен, `Seek` встанет в очередь за ним и применится
+        // к новому файлу; табло обновится по часам после открытия.
+        if local > 0.0 {
+            self.audio.seek_secs(local);
+            self.video.seek(local);
+            self.last_seek = Instant::now();
+            self.sync_smtc_position();
+        }
+        if let Some(state) = self.state_mut(window_id) {
+            state.window.request_redraw();
+        }
     }
 
     /// Перемотка на `delta` секунд (стрелки в полноэкранном видео).
@@ -929,6 +1022,12 @@ impl App {
         // Во время перемотки «Ноты» трек специально открыт на паузе, и
         // пересечение конца файла не должно переключать плейлист.
         if self.nota_rewind.is_some() {
+            return;
+        }
+        // Переключение уже начато, но дека ещё доигрывает прошлый файл.
+        // Его «конец» не должен запускать второй автопереход: иначе удержание
+        // NEXT на границе трека перепрыгивало бы сразу через один трек.
+        if !self.deck_on_current_track() {
             return;
         }
         if !self.is_power_on() || !self.audio.finished() {

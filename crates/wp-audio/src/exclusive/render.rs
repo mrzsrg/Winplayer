@@ -17,7 +17,7 @@ pub(super) fn render_loop(
     mut source: Box<dyn Source<Item = f32> + Send>,
 ) {
     let out_channels = info.channels as usize;
-    let in_channels = (source.channels() as usize).clamp(1, MAX_CHANNELS as usize);
+    let mut in_channels = (source.channels() as usize).clamp(1, MAX_CHANNELS as usize);
     let mut frame = vec![0.0f32; in_channels];
     let mut dither = Dither::new();
     let mut started = false;
@@ -58,12 +58,49 @@ pub(super) fn render_loop(
     let mut stall_restarts = 0u32;
     // Когда поток перезапускали в последний раз (см. [`STALL_RESTART_BACKOFF_MS`]).
     let mut last_restart: Option<Instant> = None;
-    // Одна строка на вход в простой: иначе пауза забивает лог каждые 5 мс.
+    // Выбирало ли устройство кадры после последнего `Start`.
+    //
+    // Если нет — в буфере ещё нечего терять (он только что заполнен, но не
+    // играл), и первый же рестарт может безопасно сделать `Reset`, который
+    // надёжно будит уснувший эндпоинт. Если да — сначала пробуем `Stop`+
+    // `Start` без сброса: в буфере может лежать уже подмешанный щелчок.
+    let mut consumed_since_start = false;
+    // Сколько кадров записано после последнего `Start` (нужно, чтобы не
+    // принять пустой буфер сразу после старта за признак выборки).
+    let mut frames_since_start = 0u64;
+    // Одна строка на вход в простой: иначе пауза забивает лог каждые 2 мс.
     let mut idle_logged = false;
+    // Прошлое состояние паузы — чтобы при возобновлении начать новый
+    // диагностический интервал, не приписав тишину паузы воспроизведению.
+    let mut previously_paused = true;
+    // Был ли в текущем диагностическом интервале реальный сигнал (трек или
+    // эффект). Пауза рендерит непрерывную тишину, и без этого флага лог
+    // получал бы строку каждые две секунды.
+    let mut had_output = false;
+    // Отладочный дамп того, что реально уходит в устройство: путь в
+    // `WINPLAYER_DUMP`. Пишет сырые f32 LE (конвертируется ffmpeg'ом через
+    // `-f f32le`); по умолчанию выключено и в рабочем цикле не участвует.
+    let mut dump_file = std::env::var("WINPLAYER_DUMP")
+        .ok()
+        .and_then(|path| std::fs::File::create(path).ok());
+    let mut dump_samples: Vec<f32> = Vec::new();
 
     'render: loop {
         if shared.stop.load(Ordering::Acquire) {
             break;
+        }
+
+        // Смена темпа ленты: плеер кладёт новую цепочку в `Shared`, не
+        // трогая устройство. Забираем её здесь, до обработки перемотки, чтобы
+        // источник уже был новым к моменту записи буфера.
+        if let Some(replacement) = shared.replacement.lock_ok().take() {
+            let new_channels = (replacement.channels() as usize).clamp(1, MAX_CHANNELS as usize);
+            if new_channels != in_channels {
+                in_channels = new_channels;
+                frame.resize(new_channels, 0.0);
+            }
+            source = replacement;
+            info!("WASAPI exclusive: source swapped in place (tape speed change)");
         }
 
         if let Some(position) = take_seek(&shared.seek_ms)
@@ -72,9 +109,12 @@ pub(super) fn render_loop(
             warn!("WASAPI exclusive seek failed: {error}");
         }
 
-        // Эффекты «Ноты» звучат независимо от трека: на паузе устройство
-        // продолжает рендерить тишину с подмешанными щелчками, пока микшер
-        // не опустеет. Без эффектов пауза по-прежнему отпускает устройство.
+        // Эффекты «Ноты» звучат независимо от трека. На паузе поток не
+        // останавливаем: устройство продолжает выбирать цифровую тишину, а
+        // щелчок подмешивается в ближайший свободный буфер. Раньше пауза
+        // делала `Stop`+`Reset`, и каждый клик заново заполнял буфер с нуля:
+        // это добавляло к задержке полный буфер и могло срезать уже
+        // подмешанный эффект при перезапуске после простоя.
         let effects_active = !shared
             .effects
             .lock()
@@ -83,23 +123,15 @@ pub(super) fn render_loop(
 
         let paused = shared.paused.load(Ordering::Acquire);
         if paused && !effects_active {
-            if started {
-                // Пауза: останавливаем устройство и чистим буфер, чтобы
-                // после продолжения не прозвучал старый хвост.
-                unsafe {
-                    let _ = client.Stop();
-                    let _ = client.Reset();
-                }
-                started = false;
-            }
             if !idle_logged {
-                info!("WASAPI exclusive: idle (paused) — device released, nothing rendered");
+                info!("WASAPI exclusive: idle (paused) — rendering silence, device kept running");
                 idle_logged = true;
             }
-            thread::sleep(Duration::from_millis(5));
-            continue;
+        } else if !paused {
+            // Снимаем отметку только при реальном возобновлении: иначе каждый
+            // дозвучавший щелчок писал бы «idle» заново.
+            idle_logged = false;
         }
-        idle_logged = false;
 
         if !started {
             unsafe {
@@ -121,12 +153,31 @@ pub(super) fn render_loop(
             interval_writes = 0;
             frames_session = 0;
             session_start = Instant::now();
+            frames_since_start = 0;
+            consumed_since_start = false;
             started = true;
         }
 
+        if previously_paused && !paused {
+            // Возобновление: пауза рендерила тишину, и её кадры не должны
+            // попадать в отчёт как «играем, а пик ноль». Новый интервал
+            // начинается с первого кадра реального трека.
+            last_level_log = Instant::now();
+            peak_since_log = 0.0;
+            frames_since_log = 0;
+            empty_buffer_writes = 0;
+            interval_writes = 0;
+            had_output = false;
+        }
+        previously_paused = paused;
+
         // На паузе основной источник не двигаем: пишем только эффекты.
-        let mut source_done = paused || shared.ended.load(Ordering::Acquire);
-        if source_done && !effects_active {
+        let ended = shared.ended.load(Ordering::Acquire);
+        let mut source_done = paused || ended;
+        // Пауза без эффектов — это не конец трека: продолжаем рендерить
+        // тишину, чтобы устройство оставалось разогретым. Выходим только
+        // когда источник действительно исчерпан.
+        if ended && !effects_active {
             // Источник закончился: даём буферу доиграть и выходим.
             let deadline = Instant::now() + Duration::from_millis(DRAIN_GRACE_MS);
             while Instant::now() < deadline {
@@ -164,27 +215,45 @@ pub(super) fn render_loop(
                 stall_since = None;
                 last_restart = Some(Instant::now());
                 stall_restarts += 1;
+                // Если после последнего старта устройство не выбрало ни
+                // одного кадра, в буфере ещё нечего терять: `Reset` надёжно
+                // будит уснувший эндпоинт. Если уже играло — сначала
+                // обходимся без `Reset`, чтобы не выбросить подмешанный
+                // щелчок; сброс остаётся следующей попытке.
+                let reset = !consumed_since_start;
                 // Только последовательно: `Reset` требует остановленного клиента.
                 let stopped = unsafe { client.Stop() };
-                let reset = unsafe { client.Reset() };
+                let reset_result = if reset {
+                    unsafe { client.Reset() }
+                } else {
+                    Ok(())
+                };
                 let restarted = unsafe { client.Start() };
-                // После перезапуска буфер пуст: первый кусок снова должен быть
-                // во весь буфер, иначе драйвер получит маленькую первую запись.
-                write_cap = buffer_frames.max(1);
-                write_successes = 0;
-                // Часы темпа — заново: простой не должен выглядеть отставанием.
-                frames_session = 0;
-                session_start = Instant::now();
+                // Новый старт: выборку и объём записанного считаем заново.
+                frames_since_start = 0;
+                consumed_since_start = false;
+                if reset {
+                    // После сброса буфер пуст: первый кусок снова должен быть
+                    // во весь буфер, иначе драйвер получит маленькую первую
+                    // запись.
+                    write_cap = buffer_frames.max(1);
+                    write_successes = 0;
+                    // Часы темпа — заново: простой не должен выглядеть
+                    // отставанием.
+                    frames_session = 0;
+                    session_start = Instant::now();
+                }
                 match restarted {
                     Ok(()) => {
                         if stall_restarts == 1 {
                             warn!(
-                                "WASAPI exclusive: device stopped consuming the buffer (padding {padding} of {buffer_frames} frames for {} ms); stream restarted",
-                                stalled.elapsed().as_millis()
+                                "WASAPI exclusive: device stopped consuming the buffer (padding {padding} of {buffer_frames} frames for {} ms); stream restarted{}",
+                                stalled.elapsed().as_millis(),
+                                if reset { " after reset" } else { "" },
                             );
                         } else {
                             debug!(
-                                "WASAPI exclusive: device stalled again ({stall_restarts} restarts, stop {stopped:?}, reset {reset:?})"
+                                "WASAPI exclusive: device stalled again ({stall_restarts} restarts, stop {stopped:?}, reset {reset_result:?})"
                             );
                         }
                     }
@@ -199,6 +268,13 @@ pub(super) fn render_loop(
             continue;
         }
         stall_since = None;
+        // Устройство реально выбирает данные: следующий рестарт (если он
+        // понадобится) снова может обойтись без `Reset`. Нулевой padding
+        // сразу после старта — ещё не выборка, поэтому ждём, пока поток
+        // успеет записать хотя бы один буфер.
+        if frames_since_start > 0 {
+            consumed_since_start = true;
+        }
 
         // Темп: не отдаём устройству больше, чем оно могло бы выбрать по часам.
         // Пока `GetCurrentPadding` честно показывает занятость, лишнего не
@@ -303,6 +379,15 @@ pub(super) fn render_loop(
         let mut frames_written = 0usize;
         let mut exhausted = false;
         while frames_written < request as usize {
+            // Пауза или остановка могли быть выставлены между итерациями
+            // цикла. Громкость возвращается сразу после смены флага, поэтому
+            // без повторной проверки в уже начатый буфер успел бы попасть
+            // кусок трека на полной громкости. Проверяем перед каждым кадром.
+            if !source_done
+                && (shared.paused.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire))
+            {
+                source_done = true;
+            }
             if source_done && !effects_on {
                 break;
             }
@@ -327,6 +412,7 @@ pub(super) fn render_loop(
                 }
             }
 
+            let mixed_effect = effects_on;
             let (mut effect_l, mut effect_r) = (0.0, 0.0);
             if effects_on {
                 mixer.mix(info.rate, &mut effect_l, &mut effect_r);
@@ -334,8 +420,14 @@ pub(super) fn render_loop(
                     effects_on = false;
                 }
             }
+            if frame_valid || mixed_effect {
+                had_output = true;
+            }
 
             let base = frames_written * out_channels;
+            if dump_file.is_some() {
+                dump_samples.resize(base + out_channels, 0.0);
+            }
             for channel in 0..out_channels {
                 // Для моно→стерео дублируем единственный канал источника.
                 let source_value = if frame_valid {
@@ -353,6 +445,9 @@ pub(super) fn render_loop(
                     0.0
                 };
                 peak_since_log = peak_since_log.max((source_value + effect_value).abs());
+                if dump_file.is_some() {
+                    dump_samples[base + channel] = source_value + effect_value;
+                }
                 unsafe {
                     info.format.write(
                         buffer,
@@ -363,6 +458,14 @@ pub(super) fn render_loop(
                 };
             }
             frames_written += 1;
+        }
+        if let Some(file) = dump_file.as_mut() {
+            use std::io::Write;
+            let samples = &dump_samples[..frames_written * out_channels];
+            let bytes = unsafe {
+                std::slice::from_raw_parts(samples.as_ptr() as *const u8, samples.len() * 4)
+            };
+            let _ = file.write_all(bytes);
         }
         drop(mixer);
 
@@ -382,6 +485,7 @@ pub(super) fn render_loop(
         frames_total += request as u64;
         frames_since_log += request as u64;
         frames_session += request as u64;
+        frames_since_start += request as u64;
         interval_writes += 1;
         if padding == 0 {
             empty_buffer_writes += 1;
@@ -397,30 +501,37 @@ pub(super) fn render_loop(
             // 1.5× означает, что устройство молчит уже дольше четверти секунды.
             let audio_secs = frames_since_log as f64 / info.rate as f64;
             let pace = audio_secs / interval.as_secs_f64().max(1e-3);
-            info!(
-                "WASAPI exclusive: {frames_total} frames rendered ({:.1}s), last request {request} wrote {frames_written}, pace {pace:.2}x, empty-buffer {empty_buffer_writes}/{interval_writes} writes, peak {peak_since_log:.4}",
-                frames_total as f64 / info.rate as f64,
-            );
-            // Пик ровно ноль при заполненном буфере — признак того, что
-            // источник отдаёт тишину (например, громкость в 0). Проверяем
-            // только интервалы с реальным рендером (≥ 0.5 с): пара кадров
-            // на входе в трек тишиной не считается.
-            if peak_since_log == 0.0 && frames_since_log * 2 >= info.rate as u64 {
-                warn!(
-                    "WASAPI exclusive: {frames_since_log} frames of pure silence in last interval (source or volume is zero)"
+            // Пауза теперь рендерит непрерывную цифровую тишину. Писать о ней
+            // строку каждые две секунды — забивать лог; отчёт нужен только
+            // интервалам, в которых был трек или эффект.
+            if !paused || had_output {
+                info!(
+                    "WASAPI exclusive: {frames_total} frames rendered ({:.1}s), last request {request} wrote {frames_written}, pace {pace:.2}x, empty-buffer {empty_buffer_writes}/{interval_writes} writes, peak {peak_since_log:.4}",
+                    frames_total as f64 / info.rate as f64,
                 );
-            }
-            if pace > 1.5 {
-                warn!(
-                    "WASAPI exclusive: render pace {pace:.2}x over {:.1}s — device is not consuming the buffer, frames are being dropped",
-                    interval.as_secs_f64()
-                );
+                // Пик ровно ноль при заполненном буфере — признак того, что
+                // источник отдаёт тишину (например, громкость в 0). Проверяем
+                // только интервалы с реальным рендером (≥ 0.5 с): пара кадров
+                // на входе в трек тишиной не считается. На паузе тишина —
+                // нормальное состояние и предупреждения не заслуживает.
+                if peak_since_log == 0.0 && frames_since_log * 2 >= info.rate as u64 && !paused {
+                    warn!(
+                        "WASAPI exclusive: {frames_since_log} frames of pure silence in last interval (source or volume is zero)"
+                    );
+                }
+                if pace > 1.5 {
+                    warn!(
+                        "WASAPI exclusive: render pace {pace:.2}x over {:.1}s — device is not consuming the buffer, frames are being dropped",
+                        interval.as_secs_f64()
+                    );
+                }
             }
             peak_since_log = 0.0;
             frames_since_log = 0;
             empty_buffer_writes = 0;
             interval_writes = 0;
             stall_restarts = 0;
+            had_output = false;
             last_level_log = Instant::now();
         }
 

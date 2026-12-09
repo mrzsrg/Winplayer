@@ -22,7 +22,7 @@ use anyhow::{Context, Result, anyhow};
 use rodio::Source;
 use rodio::source::SeekError;
 
-use crate::LockExt;
+use wp_core::LockExt;
 
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,

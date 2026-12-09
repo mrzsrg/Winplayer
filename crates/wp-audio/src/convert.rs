@@ -496,6 +496,44 @@ mod tests {
         );
     }
 
+    /// «Ленточная» перемотка на 2x: тот же вход сжимается вдвое, а тон
+    /// поднимается на октаву. Зеркало half-speed теста — здесь ratio
+    /// ресемплера меньше единицы.
+    #[test]
+    fn double_speed_halves_length_and_doubles_pitch() {
+        let source = Sine::new(1_000.0, 44_100, 1, 44_100);
+        let dbl = match ResamplingSource::new(source, 44_100, 2.0) {
+            Ok(resampled) => resampled,
+            Err(_) => panic!("double-speed resampler construction failed"),
+        };
+        let out: Vec<f32> = dbl.collect();
+        let expected = 22_050.0;
+        let max_extra = CHUNK_FRAMES as f64;
+        assert!(
+            out.len() as f64 >= expected - 64.0 && out.len() as f64 <= expected + max_extra,
+            "double-speed length {} is outside {expected}..{}",
+            out.len() as f64,
+            expected + max_extra
+        );
+
+        // Частота 2 кГц при 44,1 кГц — период 22,05 сэмпла; нулевые
+        // пересечения на окне 20k сэмплов дают точность лучше 20 Гц.
+        let start = 2_000;
+        let frames = 20_000;
+        let window = &out[start..start + frames];
+        let mut crossings = 0usize;
+        for pair in window.windows(2) {
+            if pair[0] <= 0.0 && pair[1] > 0.0 {
+                crossings += 1;
+            }
+        }
+        let measured = crossings as f64 * 44_100.0 / frames as f64;
+        assert!(
+            (measured - 2_000.0).abs() < 20.0,
+            "double speed should raise 1 kHz to 2 kHz, measured {measured:.1} Hz"
+        );
+    }
+
     /// Единичный темп не должен создавать обёртку: bit-perfect путь остаётся
     /// без ресемплера.
     #[test]
