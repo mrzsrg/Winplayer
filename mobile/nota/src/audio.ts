@@ -231,20 +231,24 @@ export class AudioEngine {
     const [bufferLeft, bufferRight] = this.buffers;
     left.getFloatTimeDomainData(bufferLeft);
     right.getFloatTimeDomainData(bufferRight);
-    return [
-      this.updateMeter(
-        this.meter[0],
-        rmsTail(bufferLeft, METER_BLOCK_SAMPLES),
-        attack,
-        release,
-      ),
-      this.updateMeter(
-        this.meter[1],
-        rmsTail(bufferRight, METER_BLOCK_SAMPLES),
-        attack,
-        release,
-      ),
-    ];
+    // Баллистика метра — накопитель с состоянием: новый показатель обязан
+    // записаться в this.meter, иначе каждый кадр считается от нуля и
+    // стрелка следует за сырым RMS (низко и дёргано) вместо плавного
+    // интегрирования, как meter_l/r в wp-audio.
+    const nextLeft = this.updateMeter(
+      this.meter[0],
+      rmsTail(bufferLeft, METER_BLOCK_SAMPLES),
+      attack,
+      release,
+    );
+    const nextRight = this.updateMeter(
+      this.meter[1],
+      rmsTail(bufferRight, METER_BLOCK_SAMPLES),
+      attack,
+      release,
+    );
+    this.meter = [nextLeft, nextRight];
+    return [nextLeft, nextRight];
   }
 
   /** `update_meter` из wp-audio/tone/dsp.rs, один к переносу. */
