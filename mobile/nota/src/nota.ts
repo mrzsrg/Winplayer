@@ -466,3 +466,18 @@ export function smoothVu(previous: number, raw: number): number {
     ? previous * (1 - VU_ATTACK) + value * VU_ATTACK
     : previous * VU_RELEASE + value * (1 - VU_RELEASE);
 }
+
+/**
+ * То же, но независимо от частоты кадров: константы wp-ui — на тик
+ * перерисовки (~60 Гц), а ProMotion даёт 120 Гц, и без нормировки стрелка
+ * падает вдвое быстрее, чем в Windows, и выглядит дёрганой.
+ */
+export function smoothVuDt(previous: number, raw: number, dt: number): number {
+  const scale = Math.min(4, Math.max(0.25, dt * 60));
+  const value = clamp01(raw);
+  const attack = 1 - (1 - VU_ATTACK) ** scale;
+  const release = VU_RELEASE ** scale;
+  return value >= previous
+    ? previous * (1 - attack) + value * attack
+    : previous * release + value * (1 - release);
+}

@@ -20,6 +20,19 @@ const EFFECT_FILES: EffectName[] = [
 const NOISE_MAX_DB = 10;
 const NOISE_SHELF_HZ = 2000;
 
+// Баллистика метра VU — точный перенос `update_meter` из wp-audio/tone/dsp.rs:
+// RMS блока, шумовой порог −50 дБFS и экспоненциальные attack/release.
+// Именно она делает стрелку тяжёлой, как у механического индикатора;
+// «сырой» пик окна анализатора дёргается и в Windows так не выглядит.
+const METER_ATTACK_SECONDS = 0.03;
+const METER_RELEASE_SECONDS = 0.35;
+const METER_GATE_RMS = 0.003_162_3;
+/** Размер блока RMS (DECODE_BLOCK_FRAMES в wp-audio). */
+const METER_BLOCK_SAMPLES = 1024;
+
+/** Сколько копий `rewind.mp3` склеиваем в WAV-луп. */
+const REWIND_LOOP_COPIES = 8;
+
 export class AudioEngine {
   readonly element: HTMLAudioElement;
   private readonly rewind: HTMLAudioElement;
@@ -34,6 +47,12 @@ export class AudioEngine {
   private noise = { on: false, level: 1 };
   private rate = 1;
   private currentUrl: string | null = null;
+  /** Сглаженные показания метра (линейный RMS 0..1), как `meter_l/r` в wp-audio. */
+  private meter: [number, number] = [0, 0];
+  private meterTime = 0;
+  /** WAV-луп перемотки: MP3 с `loop` на WebKit щёлкает на стыке. */
+  private rewindUrl: string | null = null;
+  private buildingRewind = false;
 
   onError: ((error: unknown) => void) | null = null;
 
@@ -51,6 +70,9 @@ export class AudioEngine {
     this.rewind = new Audio("./sfx/rewind.mp3");
     this.rewind.loop = true;
     this.rewind.volume = 0.85;
+    // Без preload iOS держит элемент небуферизованным: первый запуск
+    // перемотки захлёбывается загрузкой и обрывается.
+    this.rewind.preload = "auto";
     for (const name of EFFECT_FILES) {
       const pool: HTMLAudioElement[] = [];
       for (let copy = 0; copy < 2; copy += 1) {
@@ -106,6 +128,9 @@ export class AudioEngine {
       ];
       this.applyGains();
       this.applyNoise();
+      // Готовим бесшовный луп перемотки заранее: decodeAudioData работает
+      // и без запущенного контекста, а к первому нажатию FF/REW WAV уже будет.
+      void this.buildSeamlessRewind();
     }
     void this.context.resume();
   }
@@ -142,6 +167,9 @@ export class AudioEngine {
       this.currentUrl = url;
       this.element.src = url;
       this.element.load();
+      // Как в wp-audio: старые показания индикаторов не должны «залипать».
+      this.meter = [0, 0];
+      this.meterTime = 0;
     }
     this.element.playbackRate = this.rate;
     this.applyPitchMode();
@@ -183,16 +211,54 @@ export class AudioEngine {
     this.applyNoise();
   }
 
-  /** Пиковые уровни каналов 0..1 для стрелок VU. */
+  /**
+   * Показания VU-метра (0..1, линейный RMS) — перенос цепочки wp-audio:
+   * RMS блока 1024 сэмплов → гейт −50 дБFS → экспоненциальные
+   * attack 30 мс / release 350 мс. Дальше приложение переводит в дБ
+   * (`vuLevel`) и сглаживает стрелку (`smoothVuDt`), как `tick_nota`.
+   */
   vu(): [number, number] {
-    if (!this.analysers || !this.buffers) {
+    if (!this.analysers || !this.buffers || !this.context) {
       return [0, 0];
     }
+    const now = this.context.currentTime;
+    const dt =
+      this.meterTime === 0 ? 1 / 60 : Math.min(0.25, now - this.meterTime);
+    this.meterTime = now;
+    const attack = Math.exp(-dt / METER_ATTACK_SECONDS);
+    const release = Math.exp(-dt / METER_RELEASE_SECONDS);
     const [left, right] = this.analysers;
     const [bufferLeft, bufferRight] = this.buffers;
     left.getFloatTimeDomainData(bufferLeft);
     right.getFloatTimeDomainData(bufferRight);
-    return [peak(bufferLeft), peak(bufferRight)];
+    return [
+      this.updateMeter(
+        this.meter[0],
+        rmsTail(bufferLeft, METER_BLOCK_SAMPLES),
+        attack,
+        release,
+      ),
+      this.updateMeter(
+        this.meter[1],
+        rmsTail(bufferRight, METER_BLOCK_SAMPLES),
+        attack,
+        release,
+      ),
+    ];
+  }
+
+  /** `update_meter` из wp-audio/tone/dsp.rs, один к переносу. */
+  private updateMeter(
+    previous: number,
+    value: number,
+    attack: number,
+    release: number,
+  ): number {
+    const gated = value < METER_GATE_RMS ? 0 : value;
+    if (gated >= previous) {
+      return previous * attack + gated * (1 - attack);
+    }
+    return Math.max(previous * release, gated);
   }
 
   playEffect(name: EffectName): void {
@@ -206,13 +272,47 @@ export class AudioEngine {
   }
 
   startRewind(): void {
-    this.rewind.currentTime = 0;
+    this.unlock();
+    // Seek до загрузки бросает элемент в очередь и на iOS рвёт запуск.
+    if (this.rewind.readyState > 0) {
+      this.rewind.currentTime = 0;
+    }
     void this.rewind.play().catch(() => undefined);
   }
 
   stopRewind(): void {
     this.rewind.pause();
-    this.rewind.currentTime = 0;
+    if (this.rewind.readyState > 0) {
+      this.rewind.currentTime = 0;
+    }
+  }
+
+  /**
+   * Бесшовный луп перемотки. `loop` у MP3 на WebKit щёлкает и рвёт звук на
+   * стыке (кодек добавляет padding), а rodio в Windows заворачивает сэмплы
+   * точно. Поэтому декодируем `rewind.mp3`, склеиваем несколько копий в
+   * WAV (PCM16 — без кодекового мусора) и отдаём элементу его: WAV
+   * зацикливается чисто, а длинная петля делает стык недостижимым.
+   */
+  private async buildSeamlessRewind(): Promise<void> {
+    if (this.rewindUrl || this.buildingRewind || !this.context) {
+      return;
+    }
+    this.buildingRewind = true;
+    try {
+      const response = await fetch("./sfx/rewind.mp3");
+      const decoded = await this.context.decodeAudioData(
+        await response.arrayBuffer(),
+      );
+      const blob = encodeWav(decoded, REWIND_LOOP_COPIES);
+      this.rewindUrl = URL.createObjectURL(blob);
+      this.rewind.src = this.rewindUrl;
+      this.rewind.load();
+    } catch (error) {
+      console.warn("rewind loop", error);
+    } finally {
+      this.buildingRewind = false;
+    }
   }
 
   private applyGains(): void {
@@ -247,13 +347,55 @@ export class AudioEngine {
   }
 }
 
-function peak(buffer: Float32Array): number {
-  let value = 0;
-  for (let index = 0; index < buffer.length; index += 1) {
-    const sample = Math.abs(buffer[index]);
-    if (sample > value) {
-      value = sample;
+/** RMS последних `block` сэмплов окна анализатора. */
+function rmsTail(buffer: Float32Array, block: number): number {
+  const start = Math.max(0, buffer.length - block);
+  let sum = 0;
+  for (let index = start; index < buffer.length; index += 1) {
+    const sample = buffer[index];
+    sum += sample * sample;
+  }
+  return Math.sqrt(sum / (buffer.length - start));
+}
+
+/** WAV PCM16 из декодированного буфера, склеенного `copies` раз. */
+function encodeWav(buffer: AudioBuffer, copies: number): Blob {
+  const channels = Math.min(2, buffer.numberOfChannels);
+  const frames = buffer.length * copies;
+  const sampleRate = buffer.sampleRate;
+  const bytes = 44 + frames * channels * 2;
+  const view = new DataView(new ArrayBuffer(bytes));
+  const text = (offset: number, value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  text(0, "RIFF");
+  view.setUint32(4, bytes - 8, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
+  view.setUint16(34, 16, true);
+  text(36, "data");
+  view.setUint32(40, frames * channels * 2, true);
+  const data: Float32Array[] = [];
+  for (let channel = 0; channel < channels; channel += 1) {
+    data.push(buffer.getChannelData(channel));
+  }
+  let offset = 44;
+  for (let copy = 0; copy < copies; copy += 1) {
+    for (let frame = 0; frame < buffer.length; frame += 1) {
+      for (let channel = 0; channel < channels; channel += 1) {
+        const sample = Math.max(-1, Math.min(1, data[channel][frame]));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+        offset += 2;
+      }
     }
   }
-  return value;
+  return new Blob([view.buffer], { type: "audio/wav" });
 }

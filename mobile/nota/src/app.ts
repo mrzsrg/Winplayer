@@ -14,7 +14,6 @@ import {
 import {
   KNOB_TARGETS,
   NotaState,
-  VU_RELEASE,
   VU_SWEEP,
   notaAdvanceReels,
   notaApply,
@@ -22,7 +21,7 @@ import {
   notaKnobAngle,
   notaMechanismLifted,
   notaPanelSprite,
-  smoothVu,
+  smoothVuDt,
   vuLevel,
   type NotaAction,
   type NotaStatus,
@@ -783,7 +782,7 @@ export class NotaApp {
     ] as const) {
       const previous = this.needle[channel];
       const target = hearing ? vuLevel(peak) : 0;
-      const next = this.state.powerOn ? smoothVu(previous, target) : 0;
+      const next = this.state.powerOn ? smoothVuDt(previous, target, dt) : 0;
       this.needle[channel] = next;
       if (Math.abs(next) > 0.0015) {
         settling = true;
