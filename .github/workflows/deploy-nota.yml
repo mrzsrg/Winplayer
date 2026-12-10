@@ -1,0 +1,75 @@
+# Публикация PWA «Нота-203» на GitHub Pages.
+#
+# Сборка только мобильного приложения (mobile/nota), без Rust: репо общий,
+# а Pages нужен статический dist/. Срабатывает на push с изменениями в
+# mobile/nota и вручную через workflow_dispatch.
+#
+# Один раз включите: Settings → Pages → Build and deployment →
+# Source: «GitHub Actions». После этого каждый push в master с правками
+# приложения сам пересобирает и выкладывает сайт.
+
+name: Deploy Nota-203 PWA
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "mobile/nota/**"
+      - ".github/workflows/deploy-nota.yml"
+  workflow_dispatch:
+
+# Разрешения для публикации на Pages через OIDC.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Новый запуск отменяет предыдущий: гнаться за старым билдом смысла нет.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Щелчки и перемотка (sfx/*.mp3) лежат в Git LFS: без lfs-выкачки
+          # в dist попадут указатели вместо звука.
+          lfs: true
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/nota/package-lock.json
+
+      - name: Сборка
+        working-directory: mobile/nota
+        run: |
+          npm ci
+          npm run build
+
+      - name: Настройка Pages
+        uses: actions/configure-pages@v5
+
+      - name: Загрузка артефакта
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: mobile/nota/dist
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Публикация
+        id: deployment
+        uses: actions/deploy-pages@v4
