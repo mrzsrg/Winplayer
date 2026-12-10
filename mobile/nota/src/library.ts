@@ -86,12 +86,11 @@ export async function addFiles(
       rejected.push({ name: file.name, reason: probe.reason });
       continue;
     }
-    const duration = probe.duration;
     added.push({
       id: crypto.randomUUID(),
       name: file.name.replace(/\.[^.]+$/, ""),
       blob,
-      duration,
+      duration: probe.duration,
       addedAt: Date.now() + added.length,
     });
   }
@@ -118,6 +117,24 @@ export async function clearTracks(): Promise<void> {
   const transaction = db.transaction(STORE, "readwrite");
   transaction.objectStore(STORE).clear();
   await transactionDone(transaction);
+}
+
+export async function updateDuration(id: string, duration: number): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(STORE, "readwrite");
+    const store = transaction.objectStore(STORE);
+    const get = store.get(id);
+    get.onsuccess = () => {
+      const track = get.result as TrackRecord | undefined;
+      if (track) {
+        store.put({ ...track, duration });
+      }
+    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
 }
 
 export async function storageUsage(): Promise<{ used: number; quota: number }> {
@@ -211,77 +228,87 @@ async function peekHeader(file: File | Blob): Promise<string> {
  */
 interface ProbeResult {
   ok: boolean;
+  /** 0 — длительность неизвестна; уточнится при первом воспроизведении. */
   duration: number;
+  deferred: boolean;
   reason: string;
 }
 
+/**
+ * Длительность файла. На iOS Safari метаданные части MP3 (заметно — с
+ * тегами ID3v2.4) не приходят вообще, пока трек не начнёт играть: ни
+ * `loadedmetadata`, ни `error` не срабатывают. Такой файл не отбрасываем —
+ * берём в ленту с duration=0 (`deferred`), а реальную длительность приложение
+ * поправит при первом воспроизведении (`updateDuration`). Отказываем только
+ * когда медиаэлемент прямо сообщил об ошибке формата.
+ */
 function probeDuration(file: File | Blob): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();
     let settled = false;
-    const finish = (value: number | null, note = "") => {
+    const finish = (result: ProbeResult) => {
       if (settled) {
         return;
       }
       settled = true;
+      window.clearTimeout(timer);
       audio.removeAttribute("src");
       audio.load();
       URL.revokeObjectURL(url);
-      if (value === null) {
-        console.warn("probe failed", { note, blobType: file.type, size: file.size });
-        resolve({ ok: false, duration: 0, reason: note || "неизвестная ошибка" });
-      } else {
-        resolve({ ok: true, duration: value, reason: "" });
+      if (!result.ok) {
+        console.warn("probe failed", {
+          reason: result.reason,
+          blobType: file.type,
+          size: file.size,
+        });
       }
+      resolve(result);
+    };
+    const knownDuration = (): number => {
+      const value = audio.duration;
+      return Number.isFinite(value) && value > 0 ? value : 0;
     };
     const timer = window.setTimeout(() => {
       void peekHeader(file).then((header) =>
-        finish(null, `таймаут 15с; ${header}`),
+        finish({
+          ok: true,
+          duration: 0,
+          deferred: true,
+          reason: `метаданные не пришли (${header})`,
+        }),
       );
-    }, 15_000);
-    void (async () => {
-      const header = await peekHeader(file);
-      console.info("probe start", {
-        blobType: file.type,
-        size: file.size,
-        header,
-      });
-    })();
-    audio.preload = "metadata";
-    audio.addEventListener(
-      "loadedmetadata",
-      () => {
-        window.clearTimeout(timer);
-        const duration = audio.duration;
-        finish(
-          Number.isFinite(duration) && duration > 0 ? duration : null,
-          `метаданные без длительности (duration=${duration})`,
-        );
-      },
-      { once: true },
-    );
-    audio.addEventListener(
-      "error",
-      () => {
-        window.clearTimeout(timer);
-        const media = audio.error;
-        const code = media ? media.code : 0;
-        const names: Record<number, string> = {
-          1: "MEDIA_ERR_ABORTED",
-          2: "MEDIA_ERR_NETWORK",
-          3: "MEDIA_ERR_DECODE",
-          4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
-        };
-        void peekHeader(file).then((header) =>
-          finish(
-            null,
-            `ошибка media code=${code} (${names[code] ?? "?"}); ${header}`,
-          ),
-        );
-      },
-      { once: true },
-    );
+    }, 10_000);
+    audio.preload = "auto";
+    audio.addEventListener("loadedmetadata", () => {
+      const duration = knownDuration();
+      if (duration > 0) {
+        finish({ ok: true, duration, deferred: false, reason: "" });
+      }
+    });
+    audio.addEventListener("durationchange", () => {
+      const duration = knownDuration();
+      if (duration > 0) {
+        finish({ ok: true, duration, deferred: false, reason: "" });
+      }
+    });
+    audio.addEventListener("error", () => {
+      const code = audio.error?.code ?? 0;
+      const names: Record<number, string> = {
+        1: "MEDIA_ERR_ABORTED",
+        2: "MEDIA_ERR_NETWORK",
+        3: "MEDIA_ERR_DECODE",
+        4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+      };
+      void peekHeader(file).then((header) =>
+        finish({
+          ok: false,
+          duration: 0,
+          deferred: false,
+          reason: `формат не открылся: code=${code} (${names[code] ?? "?"}); ${header}`,
+        }),
+      );
+    });
     audio.src = url;
   });
 }

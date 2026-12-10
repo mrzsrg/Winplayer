@@ -34,6 +34,7 @@ import {
   listTracks,
   removeTrack,
   storageUsage,
+  updateDuration,
   type TrackRecord,
 } from "./library";
 
@@ -156,6 +157,12 @@ export class NotaApp {
     this.engine.element.addEventListener("ended", () => this.onTrackEnded());
     this.engine.element.addEventListener("timeupdate", () =>
       this.updateProgress(),
+    );
+    // iOS не отдаёт длительность части MP3 до первого воспроизведения:
+    // как только медиаэлемент назвал метаданные, дописываем длительность
+    // в ленту и IndexedDB.
+    this.engine.element.addEventListener("loadedmetadata", () =>
+      void this.fixDuration(),
     );
   }
 
@@ -536,9 +543,33 @@ export class NotaApp {
       this.showToast(
         `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
       );
+    } else if (result.added.some((track) => track.duration === 0)) {
+      this.showToast(
+        "Добавлено. Длительность части треков уточнится при воспроизведении",
+      );
     } else {
       this.showToast(`Добавлено треков: ${result.added.length}`);
     }
+  }
+
+  /** Дописывает реальную длительность трека, которую iOS сообщила при игре. */
+  private async fixDuration(): Promise<void> {
+    const track = this.tracks[this.currentIndex];
+    if (!track) {
+      return;
+    }
+    const duration = this.engine.duration;
+    if (duration <= 0 || Math.abs(track.duration - duration) < 0.5) {
+      return;
+    }
+    track.duration = duration;
+    try {
+      await updateDuration(track.id, duration);
+    } catch (error) {
+      console.warn("fix duration", error);
+    }
+    this.renderTracks();
+    this.updatePlate();
   }
 
   private async clearLibrary(): Promise<void> {
