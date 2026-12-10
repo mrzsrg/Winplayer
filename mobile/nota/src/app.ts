@@ -83,7 +83,6 @@ export class NotaApp {
   private raf = 0;
   private lastFrame = 0;
   private scale = 1;
-  private lastSeek = 0;
   private clearArmed = false;
   private clearTimer = 0;
 
@@ -469,17 +468,17 @@ export class NotaApp {
       return;
     }
     rewind.position = clamp(rewind.position + rewind.dir * REWIND_SPEED * dt, 0, total);
-    const [index, local] = this.splitPosition(rewind.position);
+    const [index] = this.splitPosition(rewind.position);
     if (index !== this.currentIndex) {
       this.select(index, false);
     }
-    if (
-      index === this.currentIndex &&
-      performance.now() - this.lastSeek > 60
-    ) {
-      this.lastSeek = performance.now();
-      this.engine.seek(local);
-    }
+    // Во время перемотки аудиоэлемент НЕ перематываем. На iOS Safari пачка
+    // seek-команд ставится в очередь и рвёт запуск: после Play трек на
+    // мгновение играл бы со старой (доремоточной) позиции, пока очередь не
+    // доедет — то самое «остаточное воспроизведение». Позиция ленты живёт в
+    // rewind.position (её читают таймлайн и катушки), а в звук конечная
+    // точка применяется одним заходом в finishRewind() — как в Windows, где
+    // трек во время перемотки не переоткрывается и не перематывается.
   }
 
   // ── Лента ──────────────────────────────────────────────────────────────
