@@ -316,6 +316,13 @@ export class NotaApp {
     this.refreshButtons();
     this.refreshPowerVisuals();
     this.updatePlate();
+    // Сброс счётчика — механическая кнопка (как `NotaCounterReset` в
+    // nota.rs): работает и при выключенном питании. Кадр перерисовывает
+    // ленты только пока вращаются катушки, а без питания (и на паузе) они
+    // стоят, поэтому без этого вызова цифры остались бы старыми.
+    if (action === "counterReset") {
+      this.paintCounter();
+    }
     this.kick();
   }
 
