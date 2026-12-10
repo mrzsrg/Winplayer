@@ -70,7 +70,13 @@ export async function addFiles(
       rejected.push(file.name);
       continue;
     }
-    const duration = await probeDuration(file);
+    // На iOS файл из «Файлов» — часто отложенная ссылка (iCloud-плейсхолдер):
+    // blob-ссылка на сам `File` может не открываться ни в <audio>, ни в
+    // Web Audio. Читаем содержимое в память и кладём копию — и в ленту,
+    // и на проверку длительности. Заодно это чинит известный баг iOS:
+    // `File`, переживший перезапуск IndexedDB, может стать пустым.
+    const blob = await copyToFileBlob(file);
+    const duration = await probeDuration(blob);
     if (duration === null) {
       rejected.push(file.name);
       continue;
@@ -78,7 +84,7 @@ export async function addFiles(
     added.push({
       id: crypto.randomUUID(),
       name: file.name.replace(/\.[^.]+$/, ""),
-      blob: file,
+      blob,
       duration,
       addedAt: Date.now() + added.length,
     });
@@ -138,11 +144,45 @@ function isMediaFile(file: File): boolean {
   return EXTENSIONS.has(extension);
 }
 
+const MIME_BY_EXTENSION: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  wav: "audio/wav",
+  aif: "audio/aiff",
+  aiff: "audio/aiff",
+  alac: "audio/mp4",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  caf: "audio/x-caf",
+};
+
+function mimeFor(name: string): string {
+  const extension = name.split(".").pop()?.toLowerCase() ?? "";
+  return MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
+}
+
+/** Полная копия содержимого файла как Blob; при сбое — исходный File. */
+async function copyToFileBlob(file: File): Promise<Blob> {
+  try {
+    const buffer = await file.arrayBuffer();
+    return new Blob([buffer], {
+      type: file.type && file.type !== "application/octet-stream"
+        ? file.type
+        : mimeFor(file.name),
+    });
+  } catch (error) {
+    console.warn("copy file", file.name, error);
+    return file;
+  }
+}
+
 /**
  * Длительность файла. `null` — Safari не смогла открыть формат: такой файл
  * в плейлист не берём, иначе он молча стоял бы в ленте.
  */
-function probeDuration(file: File): Promise<number | null> {
+function probeDuration(file: File | Blob): Promise<number | null> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();

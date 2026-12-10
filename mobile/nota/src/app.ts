@@ -43,6 +43,27 @@ const SETTINGS_KEY = "nota203.settings";
 const CURRENT_KEY = "nota203.current";
 const VISITED_KEY = "nota203.visited";
 
+/** Коды MediaError → человекочитаемая причина (для диагностики на iPhone). */
+const MEDIA_ERROR_REASONS: Record<number, string> = {
+  1: "загрузка прервана",
+  2: "ошибка сети или файла не скачан до конца",
+  3: "файл не декодируется",
+  4: "формат не поддерживается",
+};
+
+function audioErrorMessage(error: unknown): string {
+  if (error instanceof MediaError) {
+    return MEDIA_ERROR_REASONS[error.code] ?? `медиаошибка ${error.code}`;
+  }
+  if (error instanceof DOMException) {
+    if (error.name === "NotAllowedError") {
+      return "браузер заблокировал автозапуск — нажмите Play на деке";
+    }
+    return `${error.name}: ${error.message}`;
+  }
+  return error instanceof Error ? error.message : "неизвестная ошибка";
+}
+
 interface Settings {
   playLevels: [number, number];
   recordLevels: [number, number];
@@ -96,7 +117,7 @@ export class NotaApp {
     this.clearButton = must<HTMLButtonElement>("clear");
     this.engine.onError = (error) => {
       console.warn("audio", error);
-      this.showToast("Звук не открылся: проверьте формат файла");
+      this.showToast(`Звук не открылся: ${audioErrorMessage(error)}`);
     };
   }
 
