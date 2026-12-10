@@ -186,6 +186,15 @@ export class AudioEngine {
     }
   }
 
+  /** Поднимает Web Audio-граф после того, как iOS подвесила его при
+   * сворачивании или прервал звонок. На уже работающем контексте resume()
+   * — no-op, поэтому вызывать безопасно из visibilitychange/pageshow. */
+  resumeContext(): void {
+    if (this.context) {
+      void this.context.resume();
+    }
+  }
+
   pause(): void {
     this.element.pause();
   }

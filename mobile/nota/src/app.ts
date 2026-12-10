@@ -143,8 +143,15 @@ export class NotaApp {
     new ResizeObserver(() => this.resize()).observe(this.deck);
     document.addEventListener("visibilitychange", () => {
       this.lastFrame = 0;
+      // iOS подвешивает Web Audio-граф при сворачивании: возвращаясь на
+      // страницу, поднимаем контекст, иначе звук не оживёт снова.
+      if (!document.hidden) {
+        this.engine.resumeContext();
+      }
       this.kick();
     });
+    // Восстановление из bfcache (кнопка «назад»): контекст тоже спал.
+    window.addEventListener("pageshow", () => this.engine.resumeContext());
     this.refreshAll();
     this.paintKnobs();
     this.paintReels();
@@ -154,9 +161,10 @@ export class NotaApp {
     this.engine.element.hidden = true;
     document.body.append(this.engine.element);
     this.engine.element.addEventListener("ended", () => this.onTrackEnded());
-    this.engine.element.addEventListener("timeupdate", () =>
-      this.updateProgress(),
-    );
+    this.engine.element.addEventListener("timeupdate", () => {
+      this.updateProgress();
+      this.syncPositionState();
+    });
     // iOS не отдаёт длительность части MP3 до первого воспроизведения:
     // как только медиаэлемент назвал метаданные, дописываем длительность
     // в ленту и IndexedDB.
@@ -314,6 +322,7 @@ export class NotaApp {
     const press = notaApply(this.state, action);
     this.playPressSounds(press);
     this.applyAudio(action, press.status);
+    this.syncPlaybackState();
     this.refreshButtons();
     this.refreshPowerVisuals();
     this.updatePlate();
@@ -657,6 +666,7 @@ export class NotaApp {
     }
     this.engine.load(this.urlForCurrent(), autoplay);
     this.updateMediaSession();
+    this.syncPlaybackState();
     this.updatePlate();
     this.renderTracks();
   }
@@ -683,6 +693,7 @@ export class NotaApp {
     // Конец ленты: прибор останавливается, клавиша Play отжимается.
     this.state.transport = "none";
     this.state.paused = false;
+    this.syncPlaybackState();
     this.refreshButtons();
     this.refreshPowerVisuals();
     this.updatePlate();
@@ -986,6 +997,43 @@ export class NotaApp {
     this.plateMeta.textContent = `${this.plateHint()} · ${formatTime(
       position,
     )} / ${formatTime(duration)}`;
+  }
+
+  /** iOS держит звук в фоне, только пока сессия считается активной.
+   * playbackState сообщает системе правду: «playing» удерживает сессию в
+   * фоне и показывает пульт на блокировке. Без него Safari глушит вкладку
+   * как обычный сайт при сворачивании. */
+  private syncPlaybackState(): void {
+    if (!("mediaSession" in navigator)) {
+      return;
+    }
+    navigator.mediaSession.playbackState = this.isPlaying()
+      ? "playing"
+      : this.state.transport === "none"
+        ? "none"
+        : "paused";
+  }
+
+  /** Прогресс и длительность для системного пульта (Пункт управления,
+   * экран блокировки). Обновляется на timeupdate; iOS изредка отклоняет
+   * недостоверные значения — глотаем, это не критично. */
+  private syncPositionState(): void {
+    if (!("mediaSession" in navigator)) {
+      return;
+    }
+    const duration = this.engine.duration;
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
+    try {
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: this.engine.element.playbackRate,
+        position: this.engine.currentTime,
+      });
+    } catch {
+      // На пульте просто не будет бегунка — не страшно.
+    }
   }
 
   private updateMediaSession(): void {
