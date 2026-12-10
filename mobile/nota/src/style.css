@@ -106,7 +106,19 @@ img {
 
 .hit.button {
   cursor: pointer;
-  touch-action: manipulation;
+  /* `manipulation` разрешал pan/zoom: на iOS любое дрожание пальца
+     превращалось в прокрутку, браузер отменял нажатие (pointercancel),
+     и клавиша не «западала» визуально. `none` держит нажатие до отпуска. */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Клавиша «продавливается» под пальцем: press-спрайт уже меняется,
+   добавляем едва заметное смещение для механичности. */
+.hit.button.held .button-sprite {
+  transform: translateY(1.5px);
+  filter: brightness(0.97);
 }
 
 .button-sprite,
