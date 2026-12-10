@@ -1,0 +1,1099 @@
+//! Приложение «Нота-203»: связывает деку, звук и ленту треков.
+//!
+//! Поведение повторяет мини-режим winplayer: защёлки транспорта, перемотка
+//! на 16×, пауза, скорости 19/9, СШП и регуляторы каналов.
+
+import { AudioEngine } from "./audio";
+import {
+  buildDeck,
+  deckImageSources,
+  layout,
+  type ButtonRef,
+  type DeckRefs,
+} from "./deck";
+import {
+  KNOB_TARGETS,
+  NotaState,
+  VU_RELEASE,
+  VU_SWEEP,
+  notaAdvanceReels,
+  notaApply,
+  notaCounterOffset,
+  notaKnobAngle,
+  notaMechanismLifted,
+  notaPanelSprite,
+  smoothVu,
+  vuLevel,
+  type NotaAction,
+  type NotaStatus,
+  type NotaPress,
+} from "./nota";
+import {
+  addFiles,
+  clearTracks,
+  listTracks,
+  removeTrack,
+  storageUsage,
+  type TrackRecord,
+} from "./library";
+
+/** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
+const REWIND_SPEED = 16;
+const SETTINGS_KEY = "nota203.settings";
+const CURRENT_KEY = "nota203.current";
+const VISITED_KEY = "nota203.visited";
+
+interface Settings {
+  playLevels: [number, number];
+  recordLevels: [number, number];
+  noiseLevel: number;
+  speed19: boolean;
+}
+
+export class NotaApp {
+  private readonly state = new NotaState();
+  private readonly engine = new AudioEngine();
+  private refs!: DeckRefs;
+  private tracks: TrackRecord[] = [];
+  private currentIndex = 0;
+  private rewind: { dir: 1 | -1; position: number } | null = null;
+  private readonly urls = new Map<string, string>();
+  private readonly needle = [0, 0];
+  private raf = 0;
+  private lastFrame = 0;
+  private scale = 1;
+  private lastSeek = 0;
+  private clearArmed = false;
+  private clearTimer = 0;
+
+  private readonly deck: HTMLElement;
+  private readonly boot: HTMLElement;
+  private readonly plate: HTMLButtonElement;
+  private readonly plateTitle: HTMLElement;
+  private readonly plateMeta: HTMLElement;
+  private readonly plateBar: HTMLElement;
+  private readonly sheet: HTMLElement;
+  private readonly backdrop: HTMLElement;
+  private readonly trackList: HTMLElement;
+  private readonly storage: HTMLElement;
+  private readonly toast: HTMLElement;
+  private readonly importInput: HTMLInputElement;
+  private readonly clearButton: HTMLButtonElement;
+
+  constructor() {
+    this.deck = must("deck");
+    this.boot = must("boot");
+    this.plate = must<HTMLButtonElement>("plate");
+    this.plateTitle = must("plate-title");
+    this.plateMeta = must("plate-meta");
+    this.plateBar = must("plate-bar");
+    this.sheet = must("sheet");
+    this.backdrop = must("sheet-backdrop");
+    this.trackList = must("tracks");
+    this.storage = must("storage");
+    this.toast = must("toast");
+    this.importInput = must<HTMLInputElement>("import");
+    this.clearButton = must<HTMLButtonElement>("clear");
+    this.engine.onError = (error) => {
+      console.warn("audio", error);
+      this.showToast("Звук не открылся: проверьте формат файла");
+    };
+  }
+
+  async start(): Promise<void> {
+    this.refs = buildDeck(this.deck, {
+      onAction: (action) => this.onAction(action),
+      onKnob: (index, level, live) => this.onKnob(index, level, live),
+      onLogo: () => this.toggleSheet(),
+    });
+    this.restoreSettings();
+    this.bindUi();
+    this.bindButtons();
+    this.bindMediaSession();
+    await Promise.all([this.preloadSprites(), this.loadLibrary()]);
+    this.boot.classList.add("done");
+    window.setTimeout(() => this.boot.remove(), 450);
+    this.refs.root.classList.add("ready");
+    this.resize();
+    window.addEventListener("resize", () => this.resize());
+    window.addEventListener("orientationchange", () =>
+      window.setTimeout(() => this.resize(), 120),
+    );
+    new ResizeObserver(() => this.resize()).observe(this.deck);
+    document.addEventListener("visibilitychange", () => {
+      this.lastFrame = 0;
+      this.kick();
+    });
+    this.refreshAll();
+    this.paintKnobs();
+    this.paintReels();
+    this.paintCounter();
+    this.updateMediaSession();
+    this.maybeFirstRun();
+    this.engine.element.hidden = true;
+    document.body.append(this.engine.element);
+    this.engine.element.addEventListener("ended", () => this.onTrackEnded());
+    this.engine.element.addEventListener("timeupdate", () =>
+      this.updateProgress(),
+    );
+  }
+
+  // ── Разметка и настройки ───────────────────────────────────────────────
+
+  private bindUi(): void {
+    this.plate.addEventListener("click", () => this.openSheet());
+    must<HTMLButtonElement>("sheet-close").addEventListener("click", () =>
+      this.closeSheet(),
+    );
+    this.backdrop.addEventListener("click", () => this.closeSheet());
+    this.importInput.addEventListener("change", () => void this.importFiles());
+    this.clearButton.addEventListener("click", () => void this.clearLibrary());
+    document.addEventListener("keydown", (event) => this.onKey(event));
+  }
+
+  private bindButtons(): void {
+    for (const button of this.refs.buttons) {
+      const refresh = () => this.refreshButtons();
+      button.element.addEventListener("pointerup", refresh);
+      button.element.addEventListener("pointercancel", refresh);
+      button.element.addEventListener("pointerleave", refresh);
+      button.element.addEventListener("click", (event) => event.preventDefault());
+    }
+  }
+
+  private bindMediaSession(): void {
+    if (!("mediaSession" in navigator)) {
+      return;
+    }
+    const session = navigator.mediaSession;
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      [
+        "play",
+        () => {
+          if (this.state.transport !== "play") {
+            this.onAction("play");
+          } else if (this.state.paused) {
+            this.onAction("pause");
+          }
+        },
+      ],
+      [
+        "pause",
+        () => {
+          if (this.state.transport === "play" && !this.state.paused) {
+            this.onAction("pause");
+          }
+        },
+      ],
+      [
+        "nexttrack",
+        () => {
+          this.select(this.currentIndex + 1, this.isPlaying());
+        },
+      ],
+      [
+        "previoustrack",
+        () => {
+          this.select(this.currentIndex - 1, this.isPlaying());
+        },
+      ],
+    ];
+    for (const [action, handler] of handlers) {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Safari не знает часть действий — это нормально.
+      }
+    }
+  }
+
+  private onKey(event: KeyboardEvent): void {
+    if (event.target instanceof HTMLInputElement) {
+      return;
+    }
+    switch (event.key) {
+      case " ":
+        event.preventDefault();
+        this.onAction(this.isPlaying() ? "pause" : "play");
+        break;
+      case "ArrowLeft":
+        event.preventDefault();
+        this.onAction("prev");
+        break;
+      case "ArrowRight":
+        event.preventDefault();
+        this.onAction("next");
+        break;
+      case "s":
+        this.onAction("stop");
+        break;
+      case "p":
+        this.onAction("power");
+        break;
+      case "n":
+        this.onAction("noise");
+        break;
+      case "l":
+        this.toggleSheet();
+        break;
+      case "Escape":
+        this.closeSheet();
+        break;
+    }
+  }
+
+  private restoreSettings(): void {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (!raw) {
+        return;
+      }
+      const settings = JSON.parse(raw) as Partial<Settings>;
+      if (settings.playLevels) {
+        this.state.playLevels = [...settings.playLevels];
+      }
+      if (settings.recordLevels) {
+        this.state.recordLevels = [...settings.recordLevels];
+      }
+      if (typeof settings.noiseLevel === "number") {
+        this.state.noiseLevel = settings.noiseLevel;
+      }
+      if (typeof settings.speed19 === "boolean") {
+        this.state.speed19 = settings.speed19;
+      }
+    } catch {
+      // Битые настройки не должны мешать запуску.
+    }
+  }
+
+  private saveSettings(): void {
+    const settings: Settings = {
+      playLevels: this.state.playLevels,
+      recordLevels: this.state.recordLevels,
+      noiseLevel: this.state.noiseLevel,
+      speed19: this.state.speed19,
+    };
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      // Приватный режим — переживём.
+    }
+  }
+
+  // ── Механика ───────────────────────────────────────────────────────────
+
+  private onAction(action: NotaAction): void {
+    this.engine.unlock();
+    const press = notaApply(this.state, action);
+    this.playPressSounds(press);
+    this.applyAudio(action, press.status);
+    this.refreshButtons();
+    this.refreshPowerVisuals();
+    this.updatePlate();
+    this.kick();
+  }
+
+  private playPressSounds(press: NotaPress): void {
+    if (press.stop) this.engine.playEffect("stop");
+    if (press.pressed) this.engine.playEffect("pressed");
+    if (press.onPowered) this.engine.playEffect("on_powered_btn");
+    if (press.offPowered) this.engine.playEffect("off_powered_btn");
+  }
+
+  /** Регуляторы: вертикальное перетаскивание, уровень 0..1. */
+  private onKnob(index: number, level: number, live: boolean): void {
+    const value = clamp(level, 0, 1);
+    this.state.setKnobLevel(index, value);
+    const knob = this.refs.knobs[index];
+    if (knob) {
+      knob.element.dataset.level = String(value);
+      knob.image.style.transform = `rotate(${notaKnobAngle(value)}rad)`;
+    }
+    const target = KNOB_TARGETS[index];
+    if (target?.kind === "play") {
+      this.engine.setChannelLevels(this.state.playLevels);
+    }
+    if (target?.kind === "noise") {
+      this.engine.setNoiseReduction(this.state.noiseOn, this.state.noiseLevel);
+    }
+    if (!live) {
+      this.saveSettings();
+    }
+  }
+
+  private applyAudio(action: NotaAction, status: NotaStatus): void {
+    this.engine.setNoiseReduction(status.noise, this.state.noiseLevel);
+    this.engine.setRate(status.speed19 ? 1 : 0.5);
+    this.engine.setChannelLevels(this.state.playLevels);
+
+    switch (action) {
+      case "power": {
+        if (!status.powerOn) {
+          this.finishRewind();
+          this.engine.pause();
+        } else if (status.transport === "play" && !status.paused) {
+          this.startCurrent();
+        } else if (status.transport === "prev") {
+          // Как `nota_on_power_up`: защёлкнутая перемотка продолжается
+          // после включения сети.
+          this.beginRewind(-1);
+        } else if (status.transport === "next") {
+          this.beginRewind(1);
+        }
+        break;
+      }
+      case "pause": {
+        if (status.powerOn && status.transport === "play") {
+          if (status.paused) {
+            this.engine.pause();
+          } else {
+            this.startCurrent();
+          }
+        }
+        break;
+      }
+      case "play":
+      case "prev":
+      case "next":
+      case "stop": {
+        this.applyTransport(status);
+        break;
+      }
+      case "speed9":
+      case "speed19": {
+        this.saveSettings();
+        break;
+      }
+      case "noise": {
+        this.engine.setNoiseReduction(status.noise, this.state.noiseLevel);
+        break;
+      }
+    }
+  }
+
+  private applyTransport(status: NotaStatus): void {
+    if (!status.powerOn) {
+      this.finishRewind();
+      this.engine.pause();
+      return;
+    }
+    switch (status.transport) {
+      case "play": {
+        const position = this.finishRewind();
+        if (position !== null) {
+          this.engine.load(this.urlForCurrent(), false);
+          this.engine.seek(position);
+        }
+        if (status.paused) {
+          this.engine.pause();
+        } else {
+          this.startCurrent();
+        }
+        break;
+      }
+      case "prev": {
+        this.beginRewind(-1);
+        break;
+      }
+      case "next": {
+        this.beginRewind(1);
+        break;
+      }
+      default: {
+        this.finishRewind();
+        this.engine.pause();
+      }
+    }
+  }
+
+  private beginRewind(direction: 1 | -1): void {
+    this.engine.pause();
+    this.engine.stopRewind();
+    this.rewind = { dir: direction, position: this.timelinePosition() };
+    this.engine.startRewind();
+    this.kick();
+  }
+
+  /** Снимает перемотку и возвращает локальную позицию на текущей ленте. */
+  private finishRewind(): number | null {
+    const rewind = this.rewind;
+    this.rewind = null;
+    this.engine.stopRewind();
+    if (!rewind) {
+      return null;
+    }
+    const [index, local] = this.splitPosition(rewind.position);
+    if (index !== this.currentIndex) {
+      this.select(index, false);
+    }
+    // Как `cancel_nota_rewind`: снятая перемотка оставляет деку на позиции
+    // ленты, чтобы Stop → Play продолжил с того же места.
+    this.engine.seek(local);
+    return local;
+  }
+
+  private tickRewind(dt: number): void {
+    const rewind = this.rewind;
+    if (!rewind) {
+      return;
+    }
+    const total = this.totalDuration();
+    if (total <= 0) {
+      return;
+    }
+    rewind.position = clamp(rewind.position + rewind.dir * REWIND_SPEED * dt, 0, total);
+    const [index, local] = this.splitPosition(rewind.position);
+    if (index !== this.currentIndex) {
+      this.select(index, false);
+    }
+    if (
+      index === this.currentIndex &&
+      performance.now() - this.lastSeek > 60
+    ) {
+      this.lastSeek = performance.now();
+      this.engine.seek(local);
+    }
+  }
+
+  // ── Лента ──────────────────────────────────────────────────────────────
+
+  private async loadLibrary(): Promise<void> {
+    try {
+      this.tracks = await listTracks();
+    } catch (error) {
+      console.warn("library", error);
+      this.showToast("Не удалось открыть память приложения");
+      this.tracks = [];
+    }
+    if (this.tracks.length > 0) {
+      const saved = localStorage.getItem(CURRENT_KEY);
+      const index = this.tracks.findIndex((track) => track.id === saved);
+      this.currentIndex = index >= 0 ? index : 0;
+      this.state.hasTracks = true;
+      this.engine.load(this.urlFor(this.tracks[this.currentIndex]), false);
+    } else {
+      this.currentIndex = 0;
+      this.state.hasTracks = false;
+    }
+    this.renderTracks();
+    this.updateStorage();
+  }
+
+  private async importFiles(): Promise<void> {
+    const files = [...(this.importInput.files ?? [])];
+    this.importInput.value = "";
+    if (files.length === 0) {
+      return;
+    }
+    this.showToast("Читаю файлы…");
+    const result = await addFiles(files);
+    const had = this.tracks.length;
+    this.tracks = await listTracks();
+    this.state.hasTracks = this.tracks.length > 0;
+    if (this.tracks.length > 0 && had === 0) {
+      // Как `stop_nota_transport` в wp-app: на пустой ленте защёлка
+      // транспорта могла остаться нажатой, а с появлением ленты её нужно
+      // отщёлкнуть, иначе прибор «играет» молча.
+      if (this.state.transport !== "none" || this.state.recording) {
+        const press = notaApply(this.state, "stop");
+        this.playPressSounds(press);
+        this.applyAudio("stop", press.status);
+      }
+      this.select(0, false);
+    }
+    this.renderTracks();
+    this.refreshButtons();
+    this.refreshPowerVisuals();
+    this.updatePlate();
+    this.updateStorage();
+    if (result.rejected.length > 0) {
+      this.showToast(
+        `Safari не открыла: ${result.rejected.slice(0, 3).join(", ")}${
+          result.rejected.length > 3 ? "…" : ""
+        }`,
+      );
+    } else {
+      this.showToast(`Добавлено треков: ${result.added.length}`);
+    }
+  }
+
+  private async clearLibrary(): Promise<void> {
+    if (!this.clearArmed) {
+      this.clearArmed = true;
+      this.clearButton.textContent = "Точно удалить?";
+      window.clearTimeout(this.clearTimer);
+      this.clearTimer = window.setTimeout(() => {
+        this.clearArmed = false;
+        this.clearButton.textContent = "Очистить";
+      }, 3500);
+      return;
+    }
+    this.clearArmed = false;
+    window.clearTimeout(this.clearTimer);
+    this.clearButton.textContent = "Очистить";
+    this.engine.pause();
+    this.engine.stopRewind();
+    this.rewind = null;
+    this.state.transport = "none";
+    this.state.paused = false;
+    await clearTracks();
+    for (const url of this.urls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.urls.clear();
+    this.tracks = [];
+    this.currentIndex = 0;
+    this.state.hasTracks = false;
+    this.engine.element.removeAttribute("src");
+    this.engine.element.load();
+    this.renderTracks();
+    this.refreshAll();
+    this.updateStorage();
+  }
+
+  private async deleteTrack(track: TrackRecord): Promise<void> {
+    await removeTrack(track.id);
+    const url = this.urls.get(track.id);
+    if (url) {
+      URL.revokeObjectURL(url);
+      this.urls.delete(track.id);
+    }
+    const removedIndex = this.tracks.findIndex((item) => item.id === track.id);
+    this.tracks = await listTracks();
+    this.state.hasTracks = this.tracks.length > 0;
+    if (this.tracks.length === 0) {
+      this.currentIndex = 0;
+      this.state.transport = "none";
+      this.state.paused = false;
+      this.engine.pause();
+      this.engine.element.removeAttribute("src");
+      this.engine.element.load();
+    } else {
+      if (removedIndex < this.currentIndex) {
+        this.currentIndex -= 1;
+      } else if (removedIndex === this.currentIndex) {
+        this.currentIndex = Math.min(this.currentIndex, this.tracks.length - 1);
+      }
+      this.engine.load(this.urlForCurrent(), this.isPlaying());
+    }
+    this.renderTracks();
+    this.refreshAll();
+    this.updateStorage();
+  }
+
+  private select(index: number, autoplay: boolean): void {
+    if (this.tracks.length === 0) {
+      return;
+    }
+    const length = this.tracks.length;
+    const next = ((index % length) + length) % length;
+    this.currentIndex = next;
+    try {
+      localStorage.setItem(CURRENT_KEY, this.tracks[next].id);
+    } catch {
+      // необязательно
+    }
+    this.engine.load(this.urlForCurrent(), autoplay);
+    this.updateMediaSession();
+    this.updatePlate();
+    this.renderTracks();
+  }
+
+  private startCurrent(): void {
+    if (!this.state.hasTracks || !this.tracks[this.currentIndex]) {
+      return;
+    }
+    this.engine.load(this.urlForCurrent(), true);
+    this.updateMediaSession();
+    this.updatePlate();
+  }
+
+  private onTrackEnded(): void {
+    // Как `handle_track_end` в wp-app: во время перемотки дека стоит на
+    // паузе, и конец старого файла не должен переключать плейлист.
+    if (this.rewind) {
+      return;
+    }
+    if (this.currentIndex + 1 < this.tracks.length) {
+      this.select(this.currentIndex + 1, true);
+      return;
+    }
+    // Конец ленты: прибор останавливается, клавиша Play отжимается.
+    this.state.transport = "none";
+    this.state.paused = false;
+    this.refreshButtons();
+    this.refreshPowerVisuals();
+    this.updatePlate();
+    this.kick();
+  }
+
+  private totalDuration(): number {
+    return this.tracks.reduce((sum, track) => sum + Math.max(0, track.duration), 0);
+  }
+
+  private timelinePosition(): number {
+    if (this.rewind) {
+      return this.rewind.position;
+    }
+    if (this.tracks.length === 0) {
+      return 0;
+    }
+    let before = 0;
+    for (let index = 0; index < this.currentIndex; index += 1) {
+      before += Math.max(0, this.tracks[index].duration);
+    }
+    const duration = Math.max(0, this.tracks[this.currentIndex]?.duration ?? 0);
+    const within = Math.min(this.engine.currentTime, duration);
+    return before + Math.max(0, within);
+  }
+
+  private splitPosition(position: number): [number, number] {
+    if (this.tracks.length === 0) {
+      return [0, 0];
+    }
+    let before = 0;
+    for (let index = 0; index < this.tracks.length; index += 1) {
+      const duration = Math.max(0, this.tracks[index].duration);
+      if (position < before + duration || index === this.tracks.length - 1) {
+        const local = clamp(
+          position - before,
+          0,
+          Math.max(0, duration - 0.05),
+        );
+        return [index, local];
+      }
+      before += duration;
+    }
+    const last = this.tracks.length - 1;
+    return [last, Math.max(0, this.tracks[last].duration)];
+  }
+
+  private urlFor(track: TrackRecord): string {
+    const cached = this.urls.get(track.id);
+    if (cached) {
+      return cached;
+    }
+    const url = URL.createObjectURL(track.blob);
+    this.urls.set(track.id, url);
+    return url;
+  }
+
+  private urlForCurrent(): string {
+    const track = this.tracks[this.currentIndex];
+    return track ? this.urlFor(track) : "";
+  }
+
+  private isPlaying(): boolean {
+    return (
+      this.state.powerOn &&
+      this.state.transport === "play" &&
+      !this.state.paused
+    );
+  }
+
+  // ── Отрисовка ──────────────────────────────────────────────────────────
+
+  private kick(): void {
+    if (this.raf !== 0) {
+      return;
+    }
+    this.lastFrame = 0;
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  private frame = (time: number): void => {
+    const dt =
+      this.lastFrame === 0
+        ? 1 / 60
+        : Math.min(0.05, (time - this.lastFrame) / 1000);
+    this.lastFrame = time;
+
+    const reelsMoving = notaAdvanceReels(this.state, dt);
+    if (reelsMoving) {
+      this.paintReels();
+      this.paintCounter();
+    }
+    this.tickRewind(dt);
+
+    const hearing =
+      this.state.powerOn &&
+      this.state.transport === "play" &&
+      !this.state.paused &&
+      this.engine.playing;
+    const [peakLeft, peakRight] = this.engine.vu();
+    let settling = false;
+    for (const [channel, peak] of [
+      [0, peakLeft],
+      [1, peakRight],
+    ] as const) {
+      const previous = this.needle[channel];
+      const target = hearing ? vuLevel(peak) : 0;
+      const next = this.state.powerOn ? smoothVu(previous, target) : 0;
+      this.needle[channel] = next;
+      if (Math.abs(next) > 0.0015) {
+        settling = true;
+      }
+    }
+    this.paintNeedles();
+
+    if (
+      this.rewind ||
+      (this.state.transport === "play" && !this.state.paused)
+    ) {
+      this.updateProgress();
+    }
+
+    if (reelsMoving || settling || this.rewind) {
+      this.raf = requestAnimationFrame(this.frame);
+    } else {
+      this.raf = 0;
+      this.lastFrame = 0;
+      this.needle[0] = 0;
+      this.needle[1] = 0;
+      this.paintNeedles();
+    }
+  };
+
+  private paintReels(): void {
+    const { reelLeft, reelRight, spoolAxisLeft, spoolAxisRight } = this.refs;
+    reelLeft.style.transform = `rotate(${this.state.angleLeft}rad)`;
+    reelRight.style.transform = `rotate(${this.state.angleRight}rad)`;
+    spoolAxisLeft.style.transform = `rotate(${this.state.angleLeft}rad)`;
+    spoolAxisRight.style.transform = `rotate(${this.state.angleRight}rad)`;
+  }
+
+  private paintCounter(): void {
+    for (const strip of this.refs.counterStrips) {
+      const position = this.state.counter / 10 ** strip.place;
+      const offset = notaCounterOffset(position);
+      strip.image.style.transform = `translateY(${
+        (offset + strip.shift) * this.scale
+      }px)`;
+    }
+  }
+
+  private paintKnobs(): void {
+    for (const [index, knob] of this.refs.knobs.entries()) {
+      const level = this.state.knobLevel(index);
+      knob.element.dataset.level = String(level);
+      knob.image.style.transform = `rotate(${notaKnobAngle(level)}rad)`;
+    }
+  }
+
+  private paintNeedles(): void {
+    this.refs.needleLeft.style.transform = `rotate(${
+      this.needle[0] * VU_SWEEP
+    }rad)`;
+    this.refs.needleRight.style.transform = `rotate(${
+      this.needle[1] * VU_SWEEP
+    }rad)`;
+  }
+
+  private refreshAll(): void {
+    this.refreshPowerVisuals();
+    this.refreshButtons();
+    this.updatePlate();
+    this.updateProgress();
+    this.paintKnobs();
+  }
+
+  private refreshPowerVisuals(): void {
+    const powered = this.state.powerOn;
+    const mechanism = notaMechanismLifted(this.state);
+    const sprite = notaPanelSprite(powered, mechanism);
+    this.refs.panel.style.display = sprite ? "" : "none";
+    if (sprite && this.refs.panel.dataset.sprite !== sprite) {
+      this.refs.panel.src = layout.sprites[sprite].src;
+      this.refs.panel.dataset.sprite = sprite;
+    }
+    this.refs.light.style.display = powered ? "" : "none";
+    this.refs.vuDialLeft.style.display = powered ? "" : "none";
+    this.refs.vuDialRight.style.display = powered ? "" : "none";
+    const taped = this.state.hasTracks ? "" : "none";
+    this.refs.tapeLeft.style.display = taped;
+    this.refs.tapeRight.style.display = taped;
+    this.refs.reelLeft.style.display = taped;
+    this.refs.reelRight.style.display = taped;
+  }
+
+  private refreshButtons(): void {
+    for (const button of this.refs.buttons) {
+      const action = button.spec.action as NotaAction;
+      let sprite = button.spec.normal;
+      if (button.element.classList.contains("held")) {
+        sprite = button.spec.pressed;
+      } else if (this.isLatched(action)) {
+        sprite = button.spec.hover;
+      }
+      this.setButtonSprite(button, sprite);
+    }
+  }
+
+  private setButtonSprite(button: ButtonRef, name: string): void {
+    if (button.image.dataset.sprite === name) {
+      return;
+    }
+    const geometry = layout.sprites[name];
+    if (!geometry) {
+      return;
+    }
+    button.image.dataset.sprite = name;
+    button.image.src = geometry.src;
+  }
+
+  private isLatched(action: NotaAction): boolean {
+    switch (action) {
+      case "power":
+        return this.state.powerOn;
+      case "record":
+        return this.state.recording;
+      case "prev":
+      case "play":
+      case "next":
+        return this.state.transport === action;
+      case "pause":
+        return this.state.paused;
+      case "speed9":
+        return !this.state.speed19;
+      case "speed19":
+        return this.state.speed19;
+      case "noise":
+        return this.state.noiseOn;
+      default:
+        return false;
+    }
+  }
+
+  private updatePlate(): void {
+    const track = this.tracks[this.currentIndex];
+    this.plateTitle.textContent = track ? track.name : "Лента не заправлена";
+    this.plateMeta.textContent = this.plateHint();
+    this.plateBar.style.width = "0%";
+    this.updateProgress();
+  }
+
+  private plateHint(): string {
+    if (!this.state.hasTracks) {
+      return "НОТА → добавить музыку";
+    }
+    if (!this.state.powerOn) {
+      return "Включите СЕТЬ";
+    }
+    if (this.state.transport === "prev" || this.state.transport === "next") {
+      return "Перемотка";
+    }
+    if (this.state.transport === "play") {
+      if (this.state.paused) {
+        return "Пауза";
+      }
+      return this.state.speed19 ? "Играет · 19,05 см/с" : "Играет · 9,53 см/с";
+    }
+    return "Нажмите Play";
+  }
+
+  private updateProgress(): void {
+    const track = this.tracks[this.currentIndex];
+    const duration = track?.duration ?? 0;
+    if (duration <= 0) {
+      this.plateBar.style.width = "0%";
+      this.plateMeta.textContent = this.plateHint();
+      return;
+    }
+    // Во время перемотки позиция живёт в `rewind`, а не в аудиоэлементе.
+    const position = this.rewind
+      ? this.splitPosition(this.rewind.position)[1]
+      : this.engine.currentTime;
+    this.plateBar.style.width = `${Math.min(100, (position / duration) * 100)}%`;
+    this.plateMeta.textContent = `${this.plateHint()} · ${formatTime(
+      position,
+    )} / ${formatTime(duration)}`;
+  }
+
+  private updateMediaSession(): void {
+    if (!("mediaSession" in navigator) || !("MediaMetadata" in window)) {
+      return;
+    }
+    const track = this.tracks[this.currentIndex];
+    if (!track) {
+      navigator.mediaSession.metadata = null;
+      return;
+    }
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.name,
+      artist: "Нота-203",
+      album: "WINPLAYER",
+      artwork: [
+        {
+          src: "./icons/icon-180.png",
+          sizes: "180x180",
+          type: "image/png",
+        },
+        {
+          src: "./icons/icon-512.png",
+          sizes: "512x512",
+          type: "image/png",
+        },
+      ],
+    });
+  }
+
+  private resize(): void {
+    this.scale = this.deck.clientWidth / layout.design[0];
+    this.paintCounter();
+  }
+
+  private async preloadSprites(): Promise<void> {
+    const sources = deckImageSources(this.refs);
+    await Promise.race([
+      Promise.all(
+        sources.map(
+          (src) =>
+            new Promise<void>((resolve) => {
+              const image = new Image();
+              image.onload = () => resolve();
+              image.onerror = () => resolve();
+              image.src = src;
+            }),
+        ),
+      ),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 8000)),
+    ]);
+  }
+
+  // ── Плейлист (шторка) ──────────────────────────────────────────────────
+
+  private openSheet(): void {
+    this.sheet.hidden = false;
+    this.backdrop.hidden = false;
+    requestAnimationFrame(() => {
+      this.sheet.classList.add("open");
+      this.backdrop.classList.add("open");
+    });
+    this.renderTracks();
+    this.updateStorage();
+  }
+
+  private closeSheet(): void {
+    this.sheet.classList.remove("open");
+    this.backdrop.classList.remove("open");
+    window.setTimeout(() => {
+      if (!this.sheet.classList.contains("open")) {
+        this.sheet.hidden = true;
+        this.backdrop.hidden = true;
+      }
+    }, 260);
+  }
+
+  private toggleSheet(): void {
+    if (this.sheet.hidden) {
+      this.openSheet();
+    } else {
+      this.closeSheet();
+    }
+  }
+
+  private renderTracks(): void {
+    this.trackList.replaceChildren();
+    if (this.tracks.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "empty";
+      empty.textContent =
+        "Лента пуста. Добавьте MP3, M4A, FLAC или WAV — файлы останутся в памяти приложения.";
+      this.trackList.append(empty);
+      return;
+    }
+    for (const [index, track] of this.tracks.entries()) {
+      const row = document.createElement("li");
+      row.className = "row";
+      if (index === this.currentIndex) {
+        row.classList.add("current");
+      }
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "row-play";
+      const number = document.createElement("span");
+      number.className = "row-index";
+      number.textContent = String(index + 1).padStart(2, "0");
+      const name = document.createElement("span");
+      name.className = "row-name";
+      name.textContent = track.name;
+      const time = document.createElement("span");
+      time.className = "row-time";
+      time.textContent = formatTime(track.duration);
+      play.append(number, name, time);
+      play.addEventListener("click", () => {
+        const autoplay = this.isPlaying();
+        this.select(index, autoplay);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "row-remove";
+      remove.setAttribute("aria-label", `Убрать ${track.name}`);
+      remove.textContent = "×";
+      remove.addEventListener("click", () => void this.deleteTrack(track));
+      row.append(play, remove);
+      this.trackList.append(row);
+    }
+  }
+
+  private async updateStorage(): Promise<void> {
+    if (this.tracks.length === 0) {
+      this.storage.textContent = "Память приложения: пусто";
+      return;
+    }
+    try {
+      const { used, quota } = await storageUsage();
+      const usedText = `${(used / 1_048_576).toFixed(1)} МБ`;
+      const quotaText = quota > 0 ? ` из ~${(quota / 1_048_576).toFixed(0)} МБ` : "";
+      this.storage.textContent = `Память приложения: ${usedText}${quotaText}`;
+    } catch {
+      this.storage.textContent = `Треков: ${this.tracks.length}`;
+    }
+  }
+
+  private maybeFirstRun(): void {
+    if (this.tracks.length > 0 || localStorage.getItem(VISITED_KEY)) {
+      return;
+    }
+    try {
+      localStorage.setItem(VISITED_KEY, "1");
+    } catch {
+      // необязательно
+    }
+    window.setTimeout(() => this.openSheet(), 700);
+  }
+
+  private showToast(text: string): void {
+    this.toast.textContent = text;
+    this.toast.classList.add("show");
+    window.clearTimeout((this.toast as HTMLElement & { timer?: number }).timer);
+    (this.toast as HTMLElement & { timer?: number }).timer = window.setTimeout(
+      () => this.toast.classList.remove("show"),
+      3200,
+    );
+  }
+}
+
+function must<T extends HTMLElement = HTMLElement>(id: string): T {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw new Error(`в разметке нет #${id}`);
+  }
+  return element as T;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "0:00";
+  }
+  const total = Math.floor(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+

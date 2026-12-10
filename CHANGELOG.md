@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — Тембр-контроль и новый дизайн главного окна
 
+### Мобильная версия
+
+- **«Нота-203» для iPhone как PWA** (`mobile/nota/`): веб-порт мини-режима —
+  транспорт с защёлками, катушки, счётчик, скорости 19,05/9,53 см/с, СШП
+  (high shelf 2 кГц, −10 дБ на полной глубине) и пять регуляторов каналов.
+  Геометрия берётся из `crates/wp-ui/src/nota.rs` скриптом
+  `tools/export_nota_web.py`, спрайты режутся из PSD-экспорта в WebP. Лента
+  треков хранится в IndexedDB (импорт MP3/M4A/FLAC/WAV/… через системный
+  выбор файлов), есть Media Session и offline-режим после установки на экран
+  Домой. Тесты механики — `npm test` в `mobile/nota` (порт
+  `crates/wp-ui/src/tests/nota.rs`).
+
 ### Аудио
 
 - **Щелчки «Ноты» больше не отстают от нажатия.** Буфер exclusive-вывода

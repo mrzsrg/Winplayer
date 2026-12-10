@@ -1,0 +1,1104 @@
+{
+  "design": [
+    2564.0,
+    2705.0
+  ],
+  "sweeps": {
+    "knob": 4.581489286485115,
+    "vu": 1.43116998663535
+  },
+  "sprites": {
+    "nota_background": {
+      "src": "./sprites/nota_background.webp",
+      "x": 143,
+      "y": 0,
+      "w": 2305,
+      "h": 2705,
+      "canvas": [
+        2564,
+        2705
+      ]
+    },
+    "nota_counter_1": {
+      "src": "./sprites/nota_counter_1.webp",
+      "x": 1296.0,
+      "y": 1137.0,
+      "w": 32,
+      "h": 482,
+      "canvas": [
+        32,
+        482
+      ]
+    },
+    "nota_counter_2": {
+      "src": "./sprites/nota_counter_2.webp",
+      "x": 1239.0,
+      "y": 1137.0,
+      "w": 32,
+      "h": 482,
+      "canvas": [
+        32,
+        482
+      ]
+    },
+    "nota_counter_3": {
+      "src": "./sprites/nota_counter_3.webp",
+      "x": 1184.0,
+      "y": 1137.0,
+      "w": 32,
+      "h": 482,
+      "canvas": [
+        32,
+        482
+      ]
+    },
+    "nota_counter_frame": {
+      "src": "./sprites/nota_counter_frame.webp",
+      "x": 1157.0,
+      "y": 1134.0,
+      "w": 189,
+      "h": 58,
+      "canvas": [
+        191,
+        58
+      ]
+    },
+    "nota_counter_reset": {
+      "src": "./sprites/nota_counter_reset.webp",
+      "x": 0,
+      "y": 0,
+      "w": 46,
+      "h": 46,
+      "canvas": [
+        46,
+        46
+      ]
+    },
+    "nota_counter_reset_pressed": {
+      "src": "./sprites/nota_counter_reset_pressed.webp",
+      "x": 1,
+      "y": 2,
+      "w": 43,
+      "h": 42,
+      "canvas": [
+        46,
+        46
+      ]
+    },
+    "nota_key_00": {
+      "src": "./sprites/nota_key_00.webp",
+      "x": 0,
+      "y": 2,
+      "w": 88,
+      "h": 87,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_00_pressed": {
+      "src": "./sprites/nota_key_00_pressed.webp",
+      "x": 14,
+      "y": 0,
+      "w": 77,
+      "h": 79,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_1": {
+      "src": "./sprites/nota_key_1.webp",
+      "x": 0,
+      "y": 0,
+      "w": 72,
+      "h": 80,
+      "canvas": [
+        72,
+        82
+      ]
+    },
+    "nota_key_1_4": {
+      "src": "./sprites/nota_key_1_4.webp",
+      "x": 0,
+      "y": 2,
+      "w": 88,
+      "h": 87,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_1_4_pressed": {
+      "src": "./sprites/nota_key_1_4_pressed.webp",
+      "x": 14,
+      "y": 0,
+      "w": 77,
+      "h": 79,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_1_pressed": {
+      "src": "./sprites/nota_key_1_pressed.webp",
+      "x": 3,
+      "y": 9,
+      "w": 69,
+      "h": 73,
+      "canvas": [
+        72,
+        82
+      ]
+    },
+    "nota_key_2": {
+      "src": "./sprites/nota_key_2.webp",
+      "x": 0,
+      "y": 1,
+      "w": 72,
+      "h": 80,
+      "canvas": [
+        72,
+        82
+      ]
+    },
+    "nota_key_2_pressed": {
+      "src": "./sprites/nota_key_2_pressed.webp",
+      "x": 1,
+      "y": 9,
+      "w": 69,
+      "h": 73,
+      "canvas": [
+        72,
+        82
+      ]
+    },
+    "nota_key_3": {
+      "src": "./sprites/nota_key_3.webp",
+      "x": 0,
+      "y": 0,
+      "w": 73,
+      "h": 83,
+      "canvas": [
+        73,
+        83
+      ]
+    },
+    "nota_key_3_2": {
+      "src": "./sprites/nota_key_3_2.webp",
+      "x": 0,
+      "y": 2,
+      "w": 88,
+      "h": 87,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_3_2_pressed": {
+      "src": "./sprites/nota_key_3_2_pressed.webp",
+      "x": 14,
+      "y": 0,
+      "w": 77,
+      "h": 79,
+      "canvas": [
+        91,
+        89
+      ]
+    },
+    "nota_key_3_pressed": {
+      "src": "./sprites/nota_key_3_pressed.webp",
+      "x": 2,
+      "y": 6,
+      "w": 69,
+      "h": 73,
+      "canvas": [
+        73,
+        83
+      ]
+    },
+    "nota_key_4": {
+      "src": "./sprites/nota_key_4.webp",
+      "x": 0,
+      "y": 0,
+      "w": 73,
+      "h": 83,
+      "canvas": [
+        73,
+        83
+      ]
+    },
+    "nota_key_4_pressed": {
+      "src": "./sprites/nota_key_4_pressed.webp",
+      "x": 2,
+      "y": 8,
+      "w": 69,
+      "h": 73,
+      "canvas": [
+        73,
+        83
+      ]
+    },
+    "nota_light_on": {
+      "src": "./sprites/nota_light_on.webp",
+      "x": 2132.0,
+      "y": 1449.0,
+      "w": 333,
+      "h": 324,
+      "canvas": [
+        451,
+        439
+      ]
+    },
+    "nota_mechanism_left": {
+      "src": "./sprites/nota_mechanism_left.webp",
+      "x": 937.0,
+      "y": 2163.0,
+      "w": 330,
+      "h": 136,
+      "canvas": [
+        330,
+        136
+      ]
+    },
+    "nota_mechanism_right": {
+      "src": "./sprites/nota_mechanism_right.webp",
+      "x": 1318.0,
+      "y": 2159.0,
+      "w": 330,
+      "h": 140,
+      "canvas": [
+        330,
+        140
+      ]
+    },
+    "nota_needle_left": {
+      "src": "./sprites/nota_needle_left.webp",
+      "x": 1010.0,
+      "y": 2107.0,
+      "w": 100,
+      "h": 158,
+      "canvas": [
+        100,
+        158
+      ]
+    },
+    "nota_needle_right": {
+      "src": "./sprites/nota_needle_right.webp",
+      "x": 1379.0,
+      "y": 2105.0,
+      "w": 108,
+      "h": 152,
+      "canvas": [
+        109,
+        153
+      ]
+    },
+    "nota_next": {
+      "src": "./sprites/nota_next.webp",
+      "x": 0,
+      "y": 0,
+      "w": 114,
+      "h": 246,
+      "canvas": [
+        125,
+        262
+      ]
+    },
+    "nota_next_pressed": {
+      "src": "./sprites/nota_next_pressed.webp",
+      "x": 11,
+      "y": 11,
+      "w": 113,
+      "h": 251,
+      "canvas": [
+        125,
+        262
+      ]
+    },
+    "nota_noise": {
+      "src": "./sprites/nota_noise.webp",
+      "x": 1,
+      "y": 0,
+      "w": 79,
+      "h": 81,
+      "canvas": [
+        80,
+        81
+      ]
+    },
+    "nota_noise_pressed": {
+      "src": "./sprites/nota_noise_pressed.webp",
+      "x": 3,
+      "y": 1,
+      "w": 71,
+      "h": 75,
+      "canvas": [
+        80,
+        81
+      ]
+    },
+    "nota_noise_reg": {
+      "src": "./sprites/nota_noise_reg.webp",
+      "x": 0,
+      "y": 0,
+      "w": 139,
+      "h": 139,
+      "canvas": [
+        139,
+        139
+      ]
+    },
+    "nota_on_effect": {
+      "src": "./sprites/nota_on_effect.webp",
+      "x": 883.0,
+      "y": 1504.0,
+      "w": 833,
+      "h": 37,
+      "canvas": [
+        836,
+        37
+      ]
+    },
+    "nota_on_effect_mechanism": {
+      "src": "./sprites/nota_on_effect_mechanism.webp",
+      "x": 885.0,
+      "y": 1504.0,
+      "w": 831,
+      "h": 37,
+      "canvas": [
+        836,
+        37
+      ]
+    },
+    "nota_on_mechanism": {
+      "src": "./sprites/nota_on_mechanism.webp",
+      "x": 885.0,
+      "y": 1507.0,
+      "w": 831,
+      "h": 34,
+      "canvas": [
+        836,
+        35
+      ]
+    },
+    "nota_pause": {
+      "src": "./sprites/nota_pause.webp",
+      "x": 7,
+      "y": 0,
+      "w": 112,
+      "h": 245,
+      "canvas": [
+        119,
+        271
+      ]
+    },
+    "nota_pause_pressed": {
+      "src": "./sprites/nota_pause_pressed.webp",
+      "x": 1,
+      "y": 9,
+      "w": 108,
+      "h": 262,
+      "canvas": [
+        119,
+        271
+      ]
+    },
+    "nota_play": {
+      "src": "./sprites/nota_play.webp",
+      "x": 0,
+      "y": 0,
+      "w": 118,
+      "h": 233,
+      "canvas": [
+        130,
+        248
+      ]
+    },
+    "nota_play_one_chanal": {
+      "src": "./sprites/nota_play_one_chanal.webp",
+      "x": 0,
+      "y": 0,
+      "w": 139,
+      "h": 139,
+      "canvas": [
+        139,
+        139
+      ]
+    },
+    "nota_play_pressed": {
+      "src": "./sprites/nota_play_pressed.webp",
+      "x": 14,
+      "y": 9,
+      "w": 115,
+      "h": 238,
+      "canvas": [
+        130,
+        248
+      ]
+    },
+    "nota_play_two_chanal": {
+      "src": "./sprites/nota_play_two_chanal.webp",
+      "x": 0,
+      "y": 0,
+      "w": 139,
+      "h": 139,
+      "canvas": [
+        139,
+        139
+      ]
+    },
+    "nota_power": {
+      "src": "./sprites/nota_power.webp",
+      "x": 8,
+      "y": 2,
+      "w": 78,
+      "h": 78,
+      "canvas": [
+        86,
+        82
+      ]
+    },
+    "nota_power_pressed": {
+      "src": "./sprites/nota_power_pressed.webp",
+      "x": 0,
+      "y": 0,
+      "w": 86,
+      "h": 82,
+      "canvas": [
+        86,
+        82
+      ]
+    },
+    "nota_prev": {
+      "src": "./sprites/nota_prev.webp",
+      "x": 0,
+      "y": 0,
+      "w": 130,
+      "h": 239,
+      "canvas": [
+        150,
+        255
+      ]
+    },
+    "nota_prev_pressed": {
+      "src": "./sprites/nota_prev_pressed.webp",
+      "x": 16,
+      "y": 9,
+      "w": 120,
+      "h": 245,
+      "canvas": [
+        150,
+        255
+      ]
+    },
+    "nota_record_one_chanal": {
+      "src": "./sprites/nota_record_one_chanal.webp",
+      "x": 0,
+      "y": 0,
+      "w": 139,
+      "h": 139,
+      "canvas": [
+        139,
+        139
+      ]
+    },
+    "nota_record_two_chanal": {
+      "src": "./sprites/nota_record_two_chanal.webp",
+      "x": 0,
+      "y": 0,
+      "w": 139,
+      "h": 139,
+      "canvas": [
+        139,
+        139
+      ]
+    },
+    "nota_recording": {
+      "src": "./sprites/nota_recording.webp",
+      "x": 0,
+      "y": 0,
+      "w": 135,
+      "h": 252,
+      "canvas": [
+        135,
+        265
+      ]
+    },
+    "nota_recording_pressed": {
+      "src": "./sprites/nota_recording_pressed.webp",
+      "x": 12,
+      "y": 9,
+      "w": 122,
+      "h": 256,
+      "canvas": [
+        135,
+        265
+      ]
+    },
+    "nota_reel_left": {
+      "src": "./sprites/nota_reel_left.webp",
+      "x": 1.0,
+      "y": 50.0,
+      "w": 1265,
+      "h": 1264,
+      "canvas": [
+        1266,
+        1266
+      ]
+    },
+    "nota_reel_right": {
+      "src": "./sprites/nota_reel_right.webp",
+      "x": 1326.0,
+      "y": 74.0,
+      "w": 1237,
+      "h": 1238,
+      "canvas": [
+        1239,
+        1239
+      ]
+    },
+    "nota_speed_19": {
+      "src": "./sprites/nota_speed_19.webp",
+      "x": 6,
+      "y": 0,
+      "w": 120,
+      "h": 256,
+      "canvas": [
+        126,
+        256
+      ]
+    },
+    "nota_speed_19_pressed": {
+      "src": "./sprites/nota_speed_19_pressed.webp",
+      "x": 0,
+      "y": 3,
+      "w": 109,
+      "h": 249,
+      "canvas": [
+        126,
+        256
+      ]
+    },
+    "nota_speed_9": {
+      "src": "./sprites/nota_speed_9.webp",
+      "x": 9,
+      "y": 0,
+      "w": 120,
+      "h": 256,
+      "canvas": [
+        129,
+        278
+      ]
+    },
+    "nota_speed_9_pressed": {
+      "src": "./sprites/nota_speed_9_pressed.webp",
+      "x": 2,
+      "y": 8,
+      "w": 115,
+      "h": 270,
+      "canvas": [
+        129,
+        278
+      ]
+    },
+    "nota_spool_axis_left": {
+      "src": "./sprites/nota_spool_axis_left.webp",
+      "x": 582.0,
+      "y": 644.0,
+      "w": 56,
+      "h": 56,
+      "canvas": [
+        56,
+        56
+      ]
+    },
+    "nota_spool_axis_right": {
+      "src": "./sprites/nota_spool_axis_right.webp",
+      "x": 1932.0,
+      "y": 643.0,
+      "w": 55,
+      "h": 55,
+      "canvas": [
+        55,
+        55
+      ]
+    },
+    "nota_spool_left": {
+      "src": "./sprites/nota_spool_left.webp",
+      "x": 490.0,
+      "y": 545.0,
+      "w": 280,
+      "h": 280,
+      "canvas": [
+        280,
+        280
+      ]
+    },
+    "nota_spool_right": {
+      "src": "./sprites/nota_spool_right.webp",
+      "x": 1803.0,
+      "y": 544.0,
+      "w": 281,
+      "h": 281,
+      "canvas": [
+        281,
+        281
+      ]
+    },
+    "nota_stop": {
+      "src": "./sprites/nota_stop.webp",
+      "x": 0,
+      "y": 5,
+      "w": 286,
+      "h": 96,
+      "canvas": [
+        286,
+        101
+      ]
+    },
+    "nota_stop_pressed": {
+      "src": "./sprites/nota_stop_pressed.webp",
+      "x": 2,
+      "y": 0,
+      "w": 282,
+      "h": 94,
+      "canvas": [
+        286,
+        101
+      ]
+    },
+    "nota_tape_left": {
+      "src": "./sprites/nota_tape_left.webp",
+      "x": 372.0,
+      "y": 1242.0,
+      "w": 485,
+      "h": 137,
+      "canvas": [
+        485,
+        137
+      ]
+    },
+    "nota_tape_right": {
+      "src": "./sprites/nota_tape_right.webp",
+      "x": 1718.0,
+      "y": 707.0,
+      "w": 451,
+      "h": 662,
+      "canvas": [
+        452,
+        663
+      ]
+    },
+    "nota_vu_dial_left": {
+      "src": "./sprites/nota_vu_dial_left.webp",
+      "x": 917.0,
+      "y": 1984.0,
+      "w": 377,
+      "h": 250,
+      "canvas": [
+        516,
+        384
+      ]
+    },
+    "nota_vu_dial_right": {
+      "src": "./sprites/nota_vu_dial_right.webp",
+      "x": 1298.0,
+      "y": 1991.0,
+      "w": 364,
+      "h": 232,
+      "canvas": [
+        476,
+        342
+      ]
+    }
+  },
+  "buttons": [
+    {
+      "rect": [
+        237.0,
+        1596.0,
+        135.0,
+        265.0
+      ],
+      "normal": "nota_recording",
+      "hover": "nota_recording_pressed",
+      "pressed": "nota_recording_pressed",
+      "action": "record"
+    },
+    {
+      "rect": [
+        375.0,
+        1594.0,
+        150.0,
+        255.0
+      ],
+      "normal": "nota_prev",
+      "hover": "nota_prev_pressed",
+      "pressed": "nota_prev_pressed",
+      "action": "prev"
+    },
+    {
+      "rect": [
+        518.0,
+        1594.0,
+        130.0,
+        248.0
+      ],
+      "normal": "nota_play",
+      "hover": "nota_play_pressed",
+      "pressed": "nota_play_pressed",
+      "action": "play"
+    },
+    {
+      "rect": [
+        663.0,
+        1594.0,
+        125.0,
+        262.0
+      ],
+      "normal": "nota_next",
+      "hover": "nota_next_pressed",
+      "pressed": "nota_next_pressed",
+      "action": "next"
+    },
+    {
+      "rect": [
+        1792.0,
+        1585.0,
+        119.0,
+        271.0
+      ],
+      "normal": "nota_pause",
+      "hover": "nota_pause_pressed",
+      "pressed": "nota_pause_pressed",
+      "action": "pause"
+    },
+    {
+      "rect": [
+        1931.0,
+        1586.0,
+        129.0,
+        278.0
+      ],
+      "normal": "nota_speed_9",
+      "hover": "nota_speed_9_pressed",
+      "pressed": "nota_speed_9_pressed",
+      "action": "speed9"
+    },
+    {
+      "rect": [
+        2081.0,
+        1586.0,
+        126.0,
+        256.0
+      ],
+      "normal": "nota_speed_19",
+      "hover": "nota_speed_19_pressed",
+      "pressed": "nota_speed_19_pressed",
+      "action": "speed19"
+    },
+    {
+      "rect": [
+        259.0,
+        2124.0,
+        91.0,
+        89.0
+      ],
+      "normal": "nota_key_1_4",
+      "hover": "nota_key_1_4_pressed",
+      "pressed": "nota_key_1_4_pressed",
+      "action": "key:oneFour"
+    },
+    {
+      "rect": [
+        259.0,
+        2262.0,
+        91.0,
+        89.0
+      ],
+      "normal": "nota_key_3_2",
+      "hover": "nota_key_3_2_pressed",
+      "pressed": "nota_key_3_2_pressed",
+      "action": "key:threeTwo"
+    },
+    {
+      "rect": [
+        259.0,
+        2399.0,
+        91.0,
+        89.0
+      ],
+      "normal": "nota_key_00",
+      "hover": "nota_key_00_pressed",
+      "pressed": "nota_key_00_pressed",
+      "action": "key:zeroZero"
+    },
+    {
+      "rect": [
+        1149.0,
+        2509.0,
+        72.0,
+        82.0
+      ],
+      "normal": "nota_key_1",
+      "hover": "nota_key_1_pressed",
+      "pressed": "nota_key_1_pressed",
+      "action": "key:one"
+    },
+    {
+      "rect": [
+        1290.0,
+        2509.0,
+        72.0,
+        82.0
+      ],
+      "normal": "nota_key_2",
+      "hover": "nota_key_2_pressed",
+      "pressed": "nota_key_2_pressed",
+      "action": "key:two"
+    },
+    {
+      "rect": [
+        1428.0,
+        2510.0,
+        73.0,
+        83.0
+      ],
+      "normal": "nota_key_3",
+      "hover": "nota_key_3_pressed",
+      "pressed": "nota_key_3_pressed",
+      "action": "key:three"
+    },
+    {
+      "rect": [
+        1566.0,
+        2510.0,
+        73.0,
+        83.0
+      ],
+      "normal": "nota_key_4",
+      "hover": "nota_key_4_pressed",
+      "pressed": "nota_key_4_pressed",
+      "action": "key:four"
+    },
+    {
+      "rect": [
+        2229.0,
+        2128.0,
+        80.0,
+        81.0
+      ],
+      "normal": "nota_noise",
+      "hover": "nota_noise_pressed",
+      "pressed": "nota_noise_pressed",
+      "action": "noise"
+    },
+    {
+      "rect": [
+        382.0,
+        1413.0,
+        286.0,
+        101.0
+      ],
+      "normal": "nota_stop",
+      "hover": "nota_stop_pressed",
+      "pressed": "nota_stop_pressed",
+      "action": "stop"
+    },
+    {
+      "rect": [
+        2228.0,
+        1774.0,
+        86.0,
+        82.0
+      ],
+      "normal": "nota_power",
+      "hover": "nota_power_pressed",
+      "pressed": "nota_power_pressed",
+      "action": "power"
+    },
+    {
+      "rect": [
+        1365.0,
+        1143.0,
+        46.0,
+        46.0
+      ],
+      "normal": "nota_counter_reset",
+      "hover": "nota_counter_reset_pressed",
+      "pressed": "nota_counter_reset_pressed",
+      "action": "counterReset"
+    }
+  ],
+  "knobs": [
+    {
+      "rect": [
+        579.0,
+        2126.0,
+        139.0,
+        139.0
+      ],
+      "sprite": "nota_record_one_chanal",
+      "target": {
+        "kind": "record",
+        "channel": 0
+      }
+    },
+    {
+      "rect": [
+        577.0,
+        2411.0,
+        139.0,
+        139.0
+      ],
+      "sprite": "nota_record_two_chanal",
+      "target": {
+        "kind": "record",
+        "channel": 1
+      }
+    },
+    {
+      "rect": [
+        1875.0,
+        2126.0,
+        139.0,
+        139.0
+      ],
+      "sprite": "nota_play_one_chanal",
+      "target": {
+        "kind": "play",
+        "channel": 0
+      }
+    },
+    {
+      "rect": [
+        1875.0,
+        2411.0,
+        139.0,
+        139.0
+      ],
+      "sprite": "nota_play_two_chanal",
+      "target": {
+        "kind": "play",
+        "channel": 1
+      }
+    },
+    {
+      "rect": [
+        2224.0,
+        2411.0,
+        139.0,
+        139.0
+      ],
+      "sprite": "nota_noise_reg",
+      "target": {
+        "kind": "noise"
+      }
+    }
+  ],
+  "counter": {
+    "frame": [
+      1156.0,
+      1134.0,
+      191.0,
+      58.0
+    ],
+    "strips": [
+      {
+        "sprite": "nota_counter_3",
+        "rect": [
+          1184.0,
+          1137.0,
+          32.0,
+          482.0
+        ],
+        "place": 2
+      },
+      {
+        "sprite": "nota_counter_2",
+        "rect": [
+          1239.0,
+          1137.0,
+          32.0,
+          482.0
+        ],
+        "place": 1
+      },
+      {
+        "sprite": "nota_counter_1",
+        "rect": [
+          1296.0,
+          1137.0,
+          32.0,
+          482.0
+        ],
+        "place": 0
+      }
+    ],
+    "loop": 482.0,
+    "digitY": [
+      25.5,
+      75.0,
+      123.0,
+      172.0,
+      219.5,
+      267.5,
+      314.5,
+      361.5,
+      407.5,
+      454.5
+    ]
+  },
+  "reels": {
+    "left": {
+      "pivot": [
+        633.0,
+        682.0
+      ]
+    },
+    "right": {
+      "pivot": [
+        1942.0,
+        692.5
+      ]
+    },
+    "speed19": 2.2,
+    "speed9": 1.15,
+    "windFactor": 21.0
+  },
+  "spoolAxis": {
+    "left": {
+      "pivot": [
+        610.0,
+        672.0
+      ]
+    },
+    "right": {
+      "pivot": [
+        1959.5,
+        670.5
+      ]
+    }
+  },
+  "needles": {
+    "left": {
+      "pivot": [
+        1099.4,
+        2253.0
+      ]
+    },
+    "right": {
+      "pivot": [
+        1476.8,
+        2244.8
+      ]
+    }
+  },
+  "logo": [
+    990.0,
+    1585.0,
+    590.0,
+    205.0
+  ]
+}

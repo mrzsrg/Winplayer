@@ -215,9 +215,18 @@ Symphonia (AAC/ALAC/MP3/FLAC/Vorbis/PCM в MP4/MOV/MKV/WebM), а если код
 assets/sprites/           спрайты окон (PNG) + исходники PSD
 tools/                    python-скрипты пайплайна скинов
 crates/                   Rust-крейты воркспейса
+mobile/nota/              PWA-версия «Ноты-203» для iPhone (см. там README.md)
 winplayer.exe             рабочий бинарник (рядом с assets\, собирается скриптом)
 CHANGELOG.md              история изменений
 ```
+
+### «Нота-203» на iPhone
+
+Веб-версия мини-режима живёт в `mobile/nota/`: TypeScript + Web Audio, та же
+механика (защёлки, катушки, счётчик, скорости 19/9, СШП, регуляторы), лента
+треков в IndexedDB, установка на экран Домой как PWA — без Mac, Apple ID и
+App Store. Сборка ассетов — `python tools/export_nota_web.py`, подробности —
+в `mobile/nota/README.md`.
 
 ## Ассеты
 

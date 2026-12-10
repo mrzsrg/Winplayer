@@ -1,0 +1,20 @@
+{
+  "name": "nota-203",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Нота-203 как приложение для iPhone: веб-версия мини-режима winplayer",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "export": "python ../../tools/export_nota_web.py"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vite": "^7.1.7",
+    "vitest": "^3.2.4"
+  }
+}

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no"
+    />
+    <meta name="theme-color" content="#0d0b09" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Нота-203 — ретро-магнитофон winplayer для iPhone." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Нота-203" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <title>Нота-203</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="deck" aria-label="Магнитофон Нота-203"></div>
+
+      <button
+        id="plate"
+        class="plate"
+        type="button"
+        aria-label="Открыть ленту и плейлист"
+      >
+        <span class="plate-head">
+          <span id="plate-title">Лента не заправлена</span>
+          <span class="plate-chevron" aria-hidden="true">⌃</span>
+        </span>
+        <span id="plate-meta">НОТА → добавить музыку</span>
+        <span class="plate-track" aria-hidden="true">
+          <span id="plate-bar"></span>
+        </span>
+      </button>
+
+      <p class="hint">
+        Сеть · Play · скорости 19/9 · СШП. Лента хранится в памяти приложения.
+      </p>
+    </div>
+
+    <div id="sheet-backdrop" class="backdrop" hidden></div>
+    <aside
+      id="sheet"
+      class="sheet"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sheet-title"
+      hidden
+    >
+      <header class="sheet-head">
+        <div>
+          <h2 id="sheet-title">Лента</h2>
+          <p id="storage" class="storage">Память приложения: пусто</p>
+        </div>
+        <button id="sheet-close" class="sheet-close" type="button" aria-label="Закрыть">
+          ×
+        </button>
+      </header>
+
+      <div class="sheet-actions">
+        <label class="import" for="import">Добавить музыку</label>
+        <input
+          id="import"
+          type="file"
+          accept="audio/*,.mp3,.m4a,.aac,.flac,.wav,.aif,.aiff,.ogg,.opus,.caf"
+          multiple
+          hidden
+        />
+        <button id="clear" class="clear" type="button">Очистить</button>
+      </div>
+
+      <ul id="tracks" class="tracks"></ul>
+
+      <p class="sheet-note">
+        На iPhone музыка из «Музыки» недоступна (защита DRM). Присылайте файлы
+        через «Файлы», iCloud Drive, AirDrop или «Поделиться» из другого
+        приложения. После установки на экран Домой приложение работает offline.
+      </p>
+    </aside>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <div id="boot" class="boot">
+      <div class="boot-mark">НОТА<span>203</span></div>
+      <div class="boot-sub">ретро-магнитофон · winplayer</div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
