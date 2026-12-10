@@ -204,6 +204,26 @@ function innerPlacement(
   };
 }
 
+/** Спрайт отдельным слоем: свой bbox на полотна окна (content_quad в wp-ui). */
+export function applySpriteBox(
+  image: HTMLImageElement,
+  geometry: SpriteGeometry,
+): void {
+  image.style.left = pxX(geometry.x);
+  image.style.top = pxY(geometry.y);
+  image.style.width = pxX(geometry.w);
+  image.style.height = pxY(geometry.h);
+}
+
+/** Спрайт внутри слота-холста: bbox относительно полотна слоя (кнопки/ручки). */
+export function applyInnerPlacement(
+  image: HTMLImageElement,
+  geometry: SpriteGeometry,
+  rect: [number, number, number, number],
+): void {
+  Object.assign(image.style, innerPlacement(geometry, rect));
+}
+
 export function buildDeck(
   container: HTMLElement,
   callbacks: DeckCallbacks,

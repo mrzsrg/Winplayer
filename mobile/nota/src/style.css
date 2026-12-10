@@ -114,13 +114,6 @@ img {
   user-select: none;
 }
 
-/* Клавиша «продавливается» под пальцем: press-спрайт уже меняется,
-   добавляем едва заметное смещение для механичности. */
-.hit.button.held .button-sprite {
-  transform: translateY(1.5px);
-  filter: brightness(0.97);
-}
-
 .button-sprite,
 .knob-sprite {
   position: absolute;

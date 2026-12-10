@@ -5,6 +5,8 @@
 
 import { AudioEngine } from "./audio";
 import {
+  applyInnerPlacement,
+  applySpriteBox,
   buildDeck,
   deckImageSources,
   layout,
@@ -858,7 +860,9 @@ export class NotaApp {
     const sprite = notaPanelSprite(powered, mechanism);
     this.refs.panel.style.display = sprite ? "" : "none";
     if (sprite && this.refs.panel.dataset.sprite !== sprite) {
-      this.refs.panel.src = layout.sprites[sprite].src;
+      const geometry = layout.sprites[sprite];
+      this.refs.panel.src = geometry.src;
+      applySpriteBox(this.refs.panel, geometry);
       this.refs.panel.dataset.sprite = sprite;
     }
     this.refs.light.style.display = powered ? "" : "none";
@@ -894,6 +898,11 @@ export class NotaApp {
     }
     button.image.dataset.sprite = name;
     button.image.src = geometry.src;
+    // Как в PSD и wp-ui: каждый спрайт рисуется своим bbox на том же
+    // холсте-слоте. У pressed-клавиши свой сдвиг и размер, поэтому при
+    // смене srcPlacement пересчитывается — иначе картинка растягивается
+    // в чужую коробку и «пляшет».
+    applyInnerPlacement(button.image, geometry, button.spec.rect);
   }
 
   private isLatched(action: NotaAction): boolean {
