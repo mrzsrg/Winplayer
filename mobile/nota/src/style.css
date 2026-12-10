@@ -549,3 +549,424 @@ img {
     transition-duration: 0.01ms;
   }
 }
+
+/* ── Судоку ───────────────────────────────────────────────────────────────
+   Вызов — клавиша key:one. При открытии дека уменьшается и приподнимается
+   вверх (класс .sudoku-open на #app), игра занимает низ экрана. Музыка
+   продолжает играть: звук живёт в отдельном <audio>, не в DOM деки. */
+
+#sudoku {
+  display: none;
+}
+
+#app.sudoku-open {
+  justify-content: flex-start;
+  gap: 8px;
+  padding-top: calc(env(safe-area-inset-top, 0px) + 8px);
+  overflow-y: auto; /* страховка для маленьких экранов */
+}
+
+#app.sudoku-open #deck {
+  width: min(56vw, 200px);
+  flex: 0 0 auto;
+  /* Дека — только показ: управление плеером через «Свернуть»/«Закрыть». */
+  pointer-events: none;
+}
+
+#app.sudoku-open .plate {
+  display: none;
+}
+
+#app.sudoku-open #sudoku {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  padding: 0 10px;
+}
+
+/* Шапка: сложность слева, действия справа. */
+.sudoku-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.sudoku-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: transparent;
+  border: 0;
+  color: var(--paper);
+  font-size: 17px;
+  font-weight: 600;
+  padding: 6px 4px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sudoku-diff-caret {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.sudoku-head-actions {
+  display: flex;
+  gap: 5px;
+}
+
+.sk-hbtn {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--panel-hi);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--paper);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.12s ease;
+}
+
+.sk-hbtn:active {
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.sk-hbtn--on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+
+/* Доска. */
+.sudoku-mid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+
+.sudoku-board-wrap {
+  position: relative;
+}
+
+.sudoku-board {
+  display: grid;
+  grid-template-columns: repeat(9, 1fr);
+  grid-template-rows: repeat(9, 1fr);
+  width: min(94vw, 44dvh, 400px);
+  max-width: 100%;
+  aspect-ratio: 1;
+  background: #171310;
+  border: 2px solid rgba(255, 236, 205, 0.3);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+}
+
+.cell {
+  border: 0;
+  border-right: 1px solid rgba(255, 236, 205, 0.08);
+  border-bottom: 1px solid rgba(255, 236, 205, 0.08);
+  background: #201a15;
+  color: var(--paper);
+  font-size: clamp(15px, 5.2vw, 24px);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  position: relative;
+  transition: background 0.12s ease;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Линии блоков 3×3 — thicker. */
+.cell:nth-child(9n) {
+  border-right: 0;
+}
+.cell:nth-child(n + 73) {
+  border-bottom: 0;
+}
+.cell:nth-child(9n + 3),
+.cell:nth-child(9n + 6) {
+  border-right: 2px solid rgba(255, 236, 205, 0.3);
+}
+.cell:nth-child(n + 19):nth-child(-n + 27),
+.cell:nth-child(n + 46):nth-child(-n + 54) {
+  border-bottom: 2px solid rgba(255, 236, 205, 0.3);
+}
+
+.cell--given {
+  color: var(--paper);
+  font-weight: 700;
+}
+
+.cell--filled {
+  color: var(--accent);
+}
+
+.cell--wrong {
+  color: var(--danger);
+  background: rgba(207, 124, 90, 0.16);
+}
+
+.cell--peer {
+  background: #241d17;
+}
+
+.cell--same {
+  background: rgba(227, 163, 92, 0.16);
+}
+
+.cell--selected {
+  background: rgba(227, 163, 92, 0.32);
+}
+
+.cell--selected.cell--wrong {
+  background: rgba(207, 124, 90, 0.3);
+}
+
+@keyframes sk-hint-flash {
+  0% {
+    background: rgba(227, 163, 92, 0.65);
+  }
+  100% {
+    background: #201a15;
+  }
+}
+
+.cell--hint {
+  animation: sk-hint-flash 1.4s ease-out;
+}
+
+/* Пометки-кандидаты: сетка 3×3 маленьких цифр. */
+.cell-notes {
+  position: absolute;
+  inset: 2px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  font-size: clamp(8px, 2.3vw, 11px);
+  font-weight: 400;
+  color: var(--muted);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.cell-notes span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Статус: ошибки и время. */
+.sudoku-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sudoku-mistakes--hot {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.sudoku-time {
+  color: var(--paper);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Панель инструментов. */
+.sudoku-toolbar {
+  display: flex;
+  gap: 5px;
+  width: 100%;
+}
+
+.sk-tbtn {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 2px;
+  background: var(--panel-hi);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--paper);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.12s ease;
+}
+
+.sk-tbtn:active {
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.sk-tbtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.sk-tbtn:disabled:active {
+  background: var(--panel-hi);
+  color: var(--paper);
+}
+
+/* Цифровая панель 1–9. */
+.sudoku-pad {
+  display: flex;
+  gap: 5px;
+  width: 100%;
+}
+
+.pad-key {
+  flex: 1;
+  min-width: 0;
+  height: 54px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  background: var(--panel-hi);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--paper);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.12s ease, opacity 0.2s ease;
+}
+
+.pad-key:active {
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.pad-digit {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.pad-left {
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1;
+  min-height: 10px;
+}
+
+.pad-key:active .pad-left {
+  color: var(--ink);
+}
+
+.pad-key--done {
+  opacity: 0.3;
+}
+
+.pad-key--done:active {
+  background: var(--panel-hi);
+  color: var(--paper);
+}
+
+/* Оверлей поверх доски: пауза / проигрыш / победа / выбор сложности. */
+.sudoku-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(13, 11, 9, 0.82);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  border-radius: 8px;
+  z-index: 5;
+}
+
+.sk-ov-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 24px;
+  text-align: center;
+  max-width: 92%;
+}
+
+.sk-ov-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--paper);
+}
+
+.sk-ov-sub {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sk-ov-btn {
+  padding: 10px 22px;
+  background: var(--panel-hi);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--paper);
+  font-size: 15px;
+  cursor: pointer;
+  min-width: 170px;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.12s ease;
+}
+
+.sk-ov-btn:active {
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.sk-ov-btn--main {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sk-ov-btn--main:active {
+  background: var(--accent-hot);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cell,
+  .sk-hbtn,
+  .sk-tbtn,
+  .pad-key,
+  .sk-ov-btn {
+    transition-duration: 0.01ms;
+  }
+  .cell--hint {
+    animation-duration: 0.01ms;
+  }
+}

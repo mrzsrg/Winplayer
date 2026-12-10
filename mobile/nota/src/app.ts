@@ -36,6 +36,7 @@ import {
   updateDuration,
   type TrackRecord,
 } from "./library";
+import { SudokuUI } from "./sudoku-ui";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
 const REWIND_SPEED = 16;
@@ -86,7 +87,9 @@ export class NotaApp {
   private clearArmed = false;
   private clearTimer = 0;
   private plateTimer = 0;
+  private sudoku: SudokuUI | null = null;
 
+  private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
   private readonly boot: HTMLElement;
   private readonly plate: HTMLButtonElement;
@@ -102,6 +105,7 @@ export class NotaApp {
   private readonly clearButton: HTMLButtonElement;
 
   constructor() {
+    this.appEl = must("app");
     this.deck = must("deck");
     this.boot = must("boot");
     this.plate = must<HTMLButtonElement>("plate");
@@ -321,6 +325,13 @@ export class NotaApp {
     this.engine.unlock();
     const press = notaApply(this.state, action);
     this.playPressSounds(press);
+    // key:one — самая левая маленькая клавиша под индикаторами VU — кнопка
+    // вызова встроенного судоку. Как в настоящем механизме: клавиша отпружинивает
+    // и щёлкает, но само действие принадлежит игре, а не магнитофону.
+    if (action === "key:one") {
+      this.openSudoku();
+      return;
+    }
     this.applyAudio(action, press.status);
     this.syncPlaybackState();
     this.refreshButtons();
@@ -335,6 +346,16 @@ export class NotaApp {
       this.paintCounter();
     }
     this.kick();
+  }
+
+  /** Открыть встроенное судоку (вызов — клавиша key:one). Дека уменьшается
+   *и приподнимается вверх, игра занимает низ экрана. Музыка продолжает
+   *играть — здесь работает фикс фонового воспроизведения. */
+  private openSudoku(): void {
+    if (!this.sudoku) {
+      this.sudoku = new SudokuUI(this.appEl);
+    }
+    this.sudoku.open();
   }
 
   private playPressSounds(press: NotaPress): void {
