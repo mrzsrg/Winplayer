@@ -171,6 +171,20 @@ img {
     0 10px 24px rgba(0, 0, 0, 0.32);
   text-align: left;
   cursor: pointer;
+  /* Временная табличка: всплывает при управлении и уплывает вниз, когда
+     трек не нужен (идёт воспроизведение или декой не пользуются). Место
+     в раскладке сохраняем (--hidden лишь гасит и опускает), поэтому
+     дека не прыгает. */
+  transform: translateY(0);
+  transition:
+    transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 0.26s ease;
+}
+
+.plate--hidden {
+  opacity: 0;
+  transform: translateY(18px);
+  pointer-events: none;
 }
 
 .plate:active {
@@ -224,16 +238,6 @@ img {
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, #b9763b, var(--accent-hot));
-}
-
-.hint {
-  max-width: min(calc(100% - 44px), 520px);
-  margin: 0;
-  color: #6f6355;
-  font-size: 10.5px;
-  line-height: 1.5;
-  letter-spacing: 0.04em;
-  text-align: center;
 }
 
 /* ── Шторка плейлиста ─────────────────────────────────────────────────── */

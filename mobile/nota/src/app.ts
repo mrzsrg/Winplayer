@@ -85,6 +85,7 @@ export class NotaApp {
   private scale = 1;
   private clearArmed = false;
   private clearTimer = 0;
+  private plateTimer = 0;
 
   private readonly deck: HTMLElement;
   private readonly boot: HTMLElement;
@@ -316,6 +317,7 @@ export class NotaApp {
     this.refreshButtons();
     this.refreshPowerVisuals();
     this.updatePlate();
+    this.showPlate();
     // Сброс счётчика — механическая кнопка (как `NotaCounterReset` в
     // nota.rs): работает и при выключенном питании. Кадр перерисовывает
     // ленты только пока вращаются катушки, а без питания (и на паузе) они
@@ -920,6 +922,27 @@ export class NotaApp {
     }
   }
 
+  /** Табличка ленты всплывает при управлении декой и уплывает вниз через
+   * пару секунд — когда трек уже назван или пошло воспроизведение. */
+  private showPlate(): void {
+    this.plate.classList.remove("plate--hidden");
+    if (this.plateTimer !== 0) {
+      window.clearTimeout(this.plateTimer);
+    }
+    this.plateTimer = window.setTimeout(() => {
+      this.plateTimer = 0;
+      this.plate.classList.add("plate--hidden");
+    }, 2600);
+  }
+
+  private hidePlate(): void {
+    if (this.plateTimer !== 0) {
+      window.clearTimeout(this.plateTimer);
+      this.plateTimer = 0;
+    }
+    this.plate.classList.add("plate--hidden");
+  }
+
   private updatePlate(): void {
     const track = this.tracks[this.currentIndex];
     this.plateTitle.textContent = track ? track.name : "Лента не заправлена";
@@ -1019,6 +1042,7 @@ export class NotaApp {
   // ── Плейлист (шторка) ──────────────────────────────────────────────────
 
   private openSheet(): void {
+    this.hidePlate();
     this.sheet.hidden = false;
     this.backdrop.hidden = false;
     requestAnimationFrame(() => {
