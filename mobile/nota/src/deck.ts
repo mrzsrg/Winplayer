@@ -72,7 +72,11 @@ export const DESIGN: [number, number] = layout.design;
 export interface ButtonRef {
   spec: ButtonSpec;
   element: HTMLButtonElement;
-  image: HTMLImageElement;
+  /** Слои как в PSD: все состояния кнопки (normal/hover/pressed) созданы
+   * заранее, переключается только видимость. Подмена `src` не делается:
+   * WebKit лениво декодирует битмап, и пока оно не декодировано, в новой
+   * коробке показывается старая картинка — клавиши «плясали». */
+  images: Record<string, HTMLImageElement>;
 }
 
 export interface KnobRef {
@@ -84,7 +88,9 @@ export interface KnobRef {
 export interface DeckRefs {
   root: HTMLDivElement;
   background: HTMLImageElement;
-  panel: HTMLImageElement;
+  /** Панели питания: nota_on_effect / _mechanism / nota_on_mechanism —
+   * переключается видимость, как слои PSD. */
+  panels: Record<string, HTMLImageElement>;
   light: HTMLImageElement;
   vuDialLeft: HTMLImageElement;
   vuDialRight: HTMLImageElement;
@@ -204,26 +210,6 @@ function innerPlacement(
   };
 }
 
-/** Спрайт отдельным слоем: свой bbox на полотна окна (content_quad в wp-ui). */
-export function applySpriteBox(
-  image: HTMLImageElement,
-  geometry: SpriteGeometry,
-): void {
-  image.style.left = pxX(geometry.x);
-  image.style.top = pxY(geometry.y);
-  image.style.width = pxX(geometry.w);
-  image.style.height = pxY(geometry.h);
-}
-
-/** Спрайт внутри слота-холста: bbox относительно полотна слоя (кнопки/ручки). */
-export function applyInnerPlacement(
-  image: HTMLImageElement,
-  geometry: SpriteGeometry,
-  rect: [number, number, number, number],
-): void {
-  Object.assign(image.style, innerPlacement(geometry, rect));
-}
-
 export function buildDeck(
   container: HTMLElement,
   callbacks: DeckCallbacks,
@@ -271,8 +257,18 @@ export function buildDeck(
   );
   root.append(spoolAxisLeft, spoolAxisRight);
 
-  const panel = spriteImage("nota_on_effect");
-  root.append(panel);
+  const panelLayers = [
+    "nota_on_effect",
+    "nota_on_effect_mechanism",
+    "nota_on_mechanism",
+  ];
+  const panels: Record<string, HTMLImageElement> = {};
+  for (const name of panelLayers) {
+    const image = spriteImage(name);
+    image.style.display = "none";
+    root.append(image);
+    panels[name] = image;
+  }
 
   const light = spriteImage("nota_light_on");
   root.append(light);
@@ -323,15 +319,30 @@ export function buildDeck(
     element.style.top = pxY(spec.rect[1]);
     element.style.width = pxX(spec.rect[2]);
     element.style.height = pxY(spec.rect[3]);
-    const image = new Image();
-    image.alt = "";
-    image.draggable = false;
-    image.className = "button-sprite";
-    const geometry = layout.sprites[spec.normal];
-    Object.assign(image.style, innerPlacement(geometry, spec.rect));
-    element.append(image);
+    // Слои всех состояний сразу, каждый в своём bbox на холсте-слоте
+    // (content_quad в wp-ui). hover и pressed совпадают во всех спецификациях,
+    // поэтому обычно получается два слоя.
+    const images: Record<string, HTMLImageElement> = {};
+    for (const name of [spec.normal, spec.hover, spec.pressed]) {
+      if (images[name]) {
+        continue;
+      }
+      const geometry = layout.sprites[name];
+      if (!geometry) {
+        throw new Error(`в раскладке нет спрайта ${name}`);
+      }
+      const image = new Image();
+      image.alt = "";
+      image.draggable = false;
+      image.className = "button-sprite";
+      image.src = geometry.src;
+      Object.assign(image.style, innerPlacement(geometry, spec.rect));
+      image.style.display = name === spec.normal ? "" : "none";
+      element.append(image);
+      images[name] = image;
+    }
     root.append(element);
-    buttons.push({ spec, element, image });
+    buttons.push({ spec, element, images });
     attachButton(element, spec.action as NotaAction, callbacks);
   }
 
@@ -352,7 +363,7 @@ export function buildDeck(
   return {
     root,
     background,
-    panel,
+    panels,
     light,
     vuDialLeft,
     vuDialRight,
@@ -391,7 +402,6 @@ export function deckImageSources(refs: DeckRefs): string[] {
     sources.add(new URL(geometry.src, document.baseURI).href);
   }
   collect(refs.background);
-  collect(refs.panel);
   collect(refs.light);
   for (const image of [
     refs.vuDialLeft,
