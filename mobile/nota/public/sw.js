@@ -4,7 +4,7 @@
 // запасным вариантом для offline. Остальные GET — cache-first: имена файлов
 // у Vite содержат хэш, поэтому устаревших копий не бывает.
 
-const CACHE = "nota203-v2";
+const CACHE = "nota203-v3";
 const SHELL = [
   "./",
   "./manifest.webmanifest",
