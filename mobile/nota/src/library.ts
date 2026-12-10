@@ -60,14 +60,19 @@ export async function listTracks(): Promise<TrackRecord[]> {
   return tracks.sort((a, b) => a.addedAt - b.addedAt);
 }
 
+export interface ImportFailure {
+  name: string;
+  reason: string;
+}
+
 export async function addFiles(
   files: File[],
-): Promise<{ added: TrackRecord[]; rejected: string[] }> {
+): Promise<{ added: TrackRecord[]; rejected: ImportFailure[] }> {
   const added: TrackRecord[] = [];
-  const rejected: string[] = [];
+  const rejected: ImportFailure[] = [];
   for (const file of files) {
     if (!isMediaFile(file)) {
-      rejected.push(file.name);
+      rejected.push({ name: file.name, reason: "не аудиофайл" });
       continue;
     }
     // На iOS файл из «Файлов» — часто отложенная ссылка (iCloud-плейсхолдер):
@@ -76,11 +81,12 @@ export async function addFiles(
     // и на проверку длительности. Заодно это чинит известный баг iOS:
     // `File`, переживший перезапуск IndexedDB, может стать пустым.
     const blob = await copyToFileBlob(file);
-    const duration = await probeDuration(blob);
-    if (duration === null) {
-      rejected.push(file.name);
+    const probe = await probeDuration(blob);
+    if (!probe.ok) {
+      rejected.push({ name: file.name, reason: probe.reason });
       continue;
     }
+    const duration = probe.duration;
     added.push({
       id: crypto.randomUUID(),
       name: file.name.replace(/\.[^.]+$/, ""),
@@ -179,15 +185,42 @@ async function copyToFileBlob(file: File): Promise<Blob> {
 }
 
 /**
+ * Читаем первые байты файла, чтобы отличить «пустой/недоступный файл»
+ * (iCloud-плейсхолдер, нулевой размер) от «файл есть, но формат не тот».
+ * На iOS файл из «Файлов» может отдавать 0 байт, если он ещё не скачан.
+ */
+async function peekHeader(file: File | Blob): Promise<string> {
+  try {
+    const head = file.slice(0, 4);
+    const buffer = await head.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length === 0) {
+      return "пусто (0 байт — файл не скачан?)";
+    }
+    // MP3: ID3 или кадр 0xFF Ex; WAV: "RIFF"; M4A/MP4: "ftyp" на смещении 4.
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    return `${bytes.length} б: ${hex}`;
+  } catch (error) {
+    return `заголовок не прочитан: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+/**
  * Длительность файла. `null` — Safari не смогла открыть формат: такой файл
  * в плейлист не берём, иначе он молча стоял бы в ленте.
  */
-function probeDuration(file: File | Blob): Promise<number | null> {
+interface ProbeResult {
+  ok: boolean;
+  duration: number;
+  reason: string;
+}
+
+function probeDuration(file: File | Blob): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();
     let settled = false;
-    const finish = (value: number | null) => {
+    const finish = (value: number | null, note = "") => {
       if (settled) {
         return;
       }
@@ -195,16 +228,36 @@ function probeDuration(file: File | Blob): Promise<number | null> {
       audio.removeAttribute("src");
       audio.load();
       URL.revokeObjectURL(url);
-      resolve(value);
+      if (value === null) {
+        console.warn("probe failed", { note, blobType: file.type, size: file.size });
+        resolve({ ok: false, duration: 0, reason: note || "неизвестная ошибка" });
+      } else {
+        resolve({ ok: true, duration: value, reason: "" });
+      }
     };
-    const timer = window.setTimeout(() => finish(null), 15_000);
+    const timer = window.setTimeout(() => {
+      void peekHeader(file).then((header) =>
+        finish(null, `таймаут 15с; ${header}`),
+      );
+    }, 15_000);
+    void (async () => {
+      const header = await peekHeader(file);
+      console.info("probe start", {
+        blobType: file.type,
+        size: file.size,
+        header,
+      });
+    })();
     audio.preload = "metadata";
     audio.addEventListener(
       "loadedmetadata",
       () => {
         window.clearTimeout(timer);
         const duration = audio.duration;
-        finish(Number.isFinite(duration) && duration > 0 ? duration : null);
+        finish(
+          Number.isFinite(duration) && duration > 0 ? duration : null,
+          `метаданные без длительности (duration=${duration})`,
+        );
       },
       { once: true },
     );
@@ -212,7 +265,20 @@ function probeDuration(file: File | Blob): Promise<number | null> {
       "error",
       () => {
         window.clearTimeout(timer);
-        finish(null);
+        const media = audio.error;
+        const code = media ? media.code : 0;
+        const names: Record<number, string> = {
+          1: "MEDIA_ERR_ABORTED",
+          2: "MEDIA_ERR_NETWORK",
+          3: "MEDIA_ERR_DECODE",
+          4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+        };
+        void peekHeader(file).then((header) =>
+          finish(
+            null,
+            `ошибка media code=${code} (${names[code] ?? "?"}); ${header}`,
+          ),
+        );
       },
       { once: true },
     );

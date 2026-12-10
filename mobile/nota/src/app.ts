@@ -528,10 +528,13 @@ export class NotaApp {
     this.updatePlate();
     this.updateStorage();
     if (result.rejected.length > 0) {
+      const first = result.rejected[0];
+      const more =
+        result.rejected.length > 1
+          ? ` (и ещё ${result.rejected.length - 1})`
+          : "";
       this.showToast(
-        `Safari не открыла: ${result.rejected.slice(0, 3).join(", ")}${
-          result.rejected.length > 3 ? "…" : ""
-        }`,
+        `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
       );
     } else {
       this.showToast(`Добавлено треков: ${result.added.length}`);
