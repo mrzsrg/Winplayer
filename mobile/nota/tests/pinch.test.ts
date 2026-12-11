@@ -53,34 +53,34 @@ describe("clampZoomToViewport", () => {
   const size = { width: 393, height: 415 };
   const viewport = { width: 393, height: 852 };
 
-  it("когда дека шире окна, её края не открывают пустоту", () => {
+  it("широкую деку можно сдвинуть только до половины", () => {
     const state = clampZoomToViewport(
       { scale: 2, x: -500, y: 0 },
       origin,
       size,
       viewport,
     );
-    expect(state.x).toBe(-393);
+    expect(state.x).toBe(-(size.width * 2) / 2);
   });
 
-  it("пока дека ниже окна, в окне остаётся её половина", () => {
+  it("низкую деку тоже держит за середину", () => {
     const state = clampZoomToViewport(
       { scale: 2, x: 0, y: -500 },
       origin,
       size,
       viewport,
     );
-    expect(state.y).toBe(-415);
+    expect(state.y).toBe(-(size.height * 2) / 2);
   });
 
-  it("высокую деку можно панорамировать до нижнего края", () => {
+  it("высокую деку можно панорамировать, пока её центр в окне", () => {
     const state = clampZoomToViewport(
       { scale: 3, x: 0, y: -5000 },
       origin,
       size,
       viewport,
     );
-    expect(state.y).toBe(viewport.height - size.height * 3);
+    expect(state.y).toBe(-(size.height * 3) / 2);
   });
 
   it("не сдвигает деку, которая уже помещается", () => {
@@ -91,5 +91,37 @@ describe("clampZoomToViewport", () => {
       { width: 820, height: 852 },
     );
     expect(state).toEqual({ scale: 1, x: 0, y: 0 });
+  });
+
+  it("не прыгает, когда дека становится выше окна", () => {
+    // Регрессия: раньше при высоте деки == высоте окна правило clamp
+    // менялось скачком, и дека прыгала на сотни пикселей посреди щипка.
+    const pinchOrigin = { x: 0, y: 170 };
+    const pinchSize = { width: 393, height: 415 };
+    const pinchViewport = { width: 393, height: 852 };
+    const startMid = { x: 196, y: 650 };
+
+    let previous: number | null = null;
+    for (let scale = 1; scale <= ZOOM_MAX + 0.0001; scale += 0.05) {
+      const raw = pinchState(
+        { scale: 1, x: 0, y: 0 },
+        pinchOrigin,
+        startMid,
+        startMid,
+        scale,
+      );
+      const state = clampZoomToViewport(
+        raw,
+        pinchOrigin,
+        pinchSize,
+        pinchViewport,
+      );
+      if (previous !== null) {
+        // За шаг 0.05 масштаба поза меняется на десятки пикселей,
+        // но не на сотни: разрыв означал бы рывок.
+        expect(Math.abs(state.y - previous)).toBeLessThan(60);
+      }
+      previous = state.y;
+    }
   });
 });

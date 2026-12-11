@@ -68,9 +68,12 @@ export function pinchState(
 /**
  * Не даёт утащить деку за пределы экрана.
  *
- * Пока увеличенная дека меньше окна, в окне остаётся хотя бы её половина:
- * палец, вокруг которого щипнули, не «уезжает». Когда дека больше окна —
- * наоборот, её края не должны открывать пустоту.
+ * Одно правило на любой масштаб: центр деки остаётся в окне. Формула
+ * непрерывна по размеру, поэтому при переходе через высоту экрана
+ * (`deck height == viewport`) позы не скачут. Возвращать деку к «края
+ * не открывают пустоту» на большом зуме нельзя: у самой границы правило
+ * резко меняется, и дека прыгает на сотни пикселей (это и было видно
+ * как рывок при щипке).
  */
 export function clampZoomToViewport(
   state: ZoomState,
@@ -78,12 +81,10 @@ export function clampZoomToViewport(
   size: { width: number; height: number },
   viewport: { width: number; height: number },
 ): ZoomState {
-  const width = size.width * state.scale;
-  const height = size.height * state.scale;
   return {
     scale: state.scale,
-    x: clampAxis(state.x, origin.x, width, viewport.width),
-    y: clampAxis(state.y, origin.y, height, viewport.height),
+    x: clampAxis(state.x, origin.x, size.width * state.scale, viewport.width),
+    y: clampAxis(state.y, origin.y, size.height * state.scale, viewport.height),
   };
 }
 
@@ -93,12 +94,10 @@ function clampAxis(
   size: number,
   viewport: number,
 ): number {
-  if (size <= viewport) {
-    // Центр деки должен остаться в окне: половина может уйти за край.
-    const half = size / 2;
-    return clamp(value, -origin - half, viewport - origin - half);
-  }
-  return clamp(value, viewport - size - origin, -origin);
+  // Левая граница деки: origin + x; центр: origin + x + size / 2.
+  // Держим центр внутри [0, viewport] — у края дека не теряется.
+  const half = size / 2;
+  return clamp(value, -origin - half, viewport - origin - half);
 }
 
 export interface PinchZoom {
@@ -130,19 +129,42 @@ export function attachPinchZoom(
     start: ZoomState;
     startMid: Point;
     distance: number;
+    viewport: { width: number; height: number };
   } | null = null;
+
+  // Трансформ пишем не чаще кадра: на iPhone touchmove приходит быстрее,
+  // и лишние записи в style вместе с пересчётом layout дают рывки.
+  let frame = 0;
+  let active = false;
 
   const enabled = () => options.enabled?.() ?? true;
 
   const apply = (): void => {
-    const active = state.scale > 1.0001;
-    target.style.transform = active
+    const next = state.scale > 1.0001;
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    target.style.transform = next
       ? `translate(${state.x}px, ${state.y}px) scale(${state.scale})`
       : "";
-    host.classList.toggle("deck-zoomed", active);
-    // Пока дека увеличена, страница не должна прокручиваться: панорамируем
-    // её двумя пальцами, а не документом.
-    document.documentElement.classList.toggle("deck-zoomed", active);
+    if (next !== active) {
+      active = next;
+      host.classList.toggle("deck-zoomed", next);
+      // Пока дека увеличена, страница не должна прокручиваться: панорамируем
+      // её двумя пальцами, а не документом.
+      document.documentElement.classList.toggle("deck-zoomed", next);
+    }
+  };
+
+  const scheduleApply = (): void => {
+    if (frame) {
+      return;
+    }
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      apply();
+    });
   };
 
   const refreshBox = (): void => {
@@ -172,6 +194,12 @@ export function attachPinchZoom(
       start: { ...state },
       startMid: midpoint(first, second),
       distance: Math.max(1, distance(first, second)),
+      // Размер окна не меняется во время жеста — читаем один раз, чтобы
+      // не дёргать layout на каждом touchmove.
+      viewport: {
+        width: document.documentElement.clientWidth,
+        height: window.innerHeight,
+      },
     };
   };
 
@@ -184,11 +212,8 @@ export function attachPinchZoom(
     const mid = midpoint(first, second);
     const ratio = distance(first, second) / pinch.distance;
     state = pinchState(pinch.start, origin, pinch.startMid, mid, ratio);
-    state = clampZoomToViewport(state, origin, size, {
-      width: document.documentElement.clientWidth,
-      height: window.innerHeight,
-    });
-    apply();
+    state = clampZoomToViewport(state, origin, size, pinch.viewport);
+    scheduleApply();
   };
 
   const finish = (): void => {
