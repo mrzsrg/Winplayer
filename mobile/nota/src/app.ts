@@ -37,6 +37,7 @@ import {
   type TrackRecord,
 } from "./library";
 import { SudokuUI } from "./sudoku-ui";
+import { attachPinchZoom, type PinchZoom } from "./pinch";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
 const REWIND_SPEED = 16;
@@ -88,6 +89,7 @@ export class NotaApp {
   private clearTimer = 0;
   private plateTimer = 0;
   private sudoku: SudokuUI | null = null;
+  private pinch: PinchZoom | null = null;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -139,6 +141,10 @@ export class NotaApp {
     this.boot.classList.add("done");
     window.setTimeout(() => this.boot.remove(), 450);
     this.refs.root.classList.add("ready");
+    // Щипок считаем сами: standalone-PWA на iOS не умеет системный зум.
+    this.pinch = attachPinchZoom(this.appEl, this.deck, {
+      enabled: () => !this.appEl.classList.contains("sudoku-open"),
+    });
     this.resize();
     window.addEventListener("resize", () => this.resize());
     window.addEventListener("orientationchange", () =>
@@ -352,6 +358,9 @@ export class NotaApp {
    *и приподнимается вверх, игра занимает низ экрана. Музыка продолжает
    *играть — здесь работает фикс фонового воспроизведения. */
   private openSudoku(): void {
+    // Перед ужатием деки возвращаем её к 1:1, иначе увеличенная дека
+    // заняла бы половину экрана судоку.
+    this.pinch?.reset();
     if (!this.sudoku) {
       this.sudoku = new SudokuUI(this.appEl);
     }

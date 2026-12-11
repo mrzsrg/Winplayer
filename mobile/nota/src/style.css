@@ -69,6 +69,15 @@ img {
   background:
     radial-gradient(120% 80% at 50% 0%, #221b15 0%, var(--ink) 58%),
     var(--ink);
+  /* Системный зум выключен, но панорамирование/прокрутка остаются: щипок
+     дека считает сама (см. pinch.ts). */
+  touch-action: pan-x pan-y;
+}
+
+/* Пока дека увеличена, документ не скроллится: панорама — двухпальцевая. */
+html.deck-zoomed,
+html.deck-zoomed body {
+  overflow: hidden;
 }
 
 /* ── Дека ─────────────────────────────────────────────────────────────── */
@@ -79,7 +88,15 @@ img {
   aspect-ratio: 2564 / 2705;
   isolation: isolate;
   filter: drop-shadow(0 22px 34px rgba(0, 0, 0, 0.5));
-  touch-action: manipulation;
+  /* Щипок по деке обрабатывает pinch.ts; браузеру здесь делать нечего. */
+  touch-action: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* Увеличенная дека перекрывает табличку и прочие слои экрана. */
+#app.deck-zoomed #deck {
+  z-index: 2;
 }
 
 .deck-inner {
@@ -108,7 +125,9 @@ img {
   cursor: pointer;
   /* `manipulation` разрешал pan/zoom: на iOS любое дрожание пальца
      превращалось в прокрутку, браузер отменял нажатие (pointercancel),
-     и клавиша не «западала» визуально. `none` держит нажатие до отпуска. */
+     и клавиша не «западала» визуально. `none` держит нажатие до отпуска;
+     щипок по деке при этом всё равно работает — его считает pinch.ts
+     по touch-событиям, а не системный жест. */
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
@@ -142,6 +161,7 @@ img {
 
 .knob {
   cursor: grab;
+  /* Как у клавиш: одним пальцем ручка тянется, щипок ловит pinch.ts. */
   touch-action: none;
 }
 
