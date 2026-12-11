@@ -1091,12 +1091,12 @@ export class NotaApp {
       album: "WINPLAYER",
       artwork: [
         {
-          src: "./icons/icon-180.png",
+          src: "./icons/icon-180.png?v=2",
           sizes: "180x180",
           type: "image/png",
         },
         {
-          src: "./icons/icon-512.png",
+          src: "./icons/icon-512.png?v=2",
           sizes: "512x512",
           type: "image/png",
         },

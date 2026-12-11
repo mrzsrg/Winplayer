@@ -4,13 +4,13 @@
 // запасным вариантом для offline. Остальные GET — cache-first: имена файлов
 // у Vite содержат хэш, поэтому устаревших копий не бывает.
 
-const CACHE = "nota203-v4";
+const CACHE = "nota203-v5";
 const SHELL = [
   "./",
   "./manifest.webmanifest",
-  "./icons/icon-180.png",
-  "./icons/icon-192.png",
-  "./icons/icon-512.png",
+  "./icons/icon-180.png?v=2",
+  "./icons/icon-192.png?v=2",
+  "./icons/icon-512.png?v=2",
   // Щелчки и перемотка нужны и без сети: медиаэлемент запрашивает их
   // Range-запросами, которые service worker намеренно не кэширует,
   // поэтому кладём файлы в оболочку целиком.
