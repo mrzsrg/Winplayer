@@ -967,6 +967,12 @@ html.deck-zoomed body {
   color: var(--paper);
 }
 
+/* Клавиша цифры, все девять вхождений которой уже стоят верно. */
+.pad-key:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+
 /* Оверлей поверх доски: пауза / проигрыш / победа / выбор сложности. */
 .sudoku-overlay {
   position: absolute;

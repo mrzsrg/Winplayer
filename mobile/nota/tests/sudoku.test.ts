@@ -5,7 +5,11 @@ import {
   findHint,
   generatePuzzle,
   generateSolution,
+  isValidSudokuSave,
   MAX_MISTAKES,
+  ratePuzzle,
+  remainingForDigit,
+  solveLogically,
   type SudokuSave,
 } from "../src/sudoku";
 
@@ -254,5 +258,159 @@ describe("sudoku: партия", () => {
     expect(game.input(game.solution[given] === 1 ? 2 : 1)).toBe("invalid");
     expect(game.erase()).toBe("invalid");
     expect(game.cells[given]).toBe(game.puzzle[given]);
+  });
+});
+
+describe("sudoku: честная сложность", () => {
+  // Генерация случайна, поэтому проверяем несколько партий. Вероятность
+  // промаха за 80 попыток ничтожна; если тест всё же мигнёт — значит,
+  // fallback вернул близкий, но не целевой уровень, и это надо увидеть.
+  const SAMPLES = 5;
+
+  it("лёгкий решается только одиночками", () => {
+    for (let k = 0; k < SAMPLES; k++) {
+      const puzzle = generatePuzzle("easy").puzzle;
+      const result = solveLogically(puzzle);
+      expect(result.solved).toBe(true);
+      expect(result.rating).toBe("singles");
+      expect(result.usedLocked).toBe(false);
+      expect(result.usedPairs).toBe(false);
+    }
+  });
+
+  it("средний требует locked candidates или пар, но не больше", () => {
+    for (let k = 0; k < SAMPLES; k++) {
+      const puzzle = generatePuzzle("medium").puzzle;
+      const result = solveLogically(puzzle);
+      expect(result.solved).toBe(true);
+      expect(result.rating).toBe("intermediate");
+    }
+  });
+
+  it("тяжёлый не решается одиночками, locked candidates и парами", () => {
+    for (let k = 0; k < SAMPLES; k++) {
+      const { puzzle } = generatePuzzle("hard");
+      const result = solveLogically(puzzle);
+      expect(result.solved).toBe(false);
+      expect(result.rating).toBe("advanced");
+      // Но решение всё равно единственное — это проверяет digHoles.
+      expect(countSolutions(puzzle, 2)).toBe(1);
+    }
+  });
+
+  it("ratePuzzle на полном решении — singles", () => {
+    expect(ratePuzzle(generateSolution())).toBe("singles");
+  });
+});
+
+describe("sudoku: счётчик цифр", () => {
+  it("неверная цифра не уменьшает остаток", () => {
+    const solution = new Array(81).fill(0);
+    const cells = new Array(81).fill(0);
+    for (let i = 0; i < 9; i++) solution[i] = 5;
+    solution[9] = 7;
+
+    // Восемь верных пятёрок и одна неверная — счётчик должен видеть
+    // только восемь верных и оставить одну пятёрку.
+    for (let i = 0; i < 8; i++) cells[i] = 5;
+    cells[9] = 5; // неверно: в решении здесь 7
+
+    expect(remainingForDigit(cells, solution, 5)).toBe(1);
+    // Семёрка в клетке 9 не стоит, поэтому все девять ещё доступны.
+    expect(remainingForDigit(cells, solution, 7)).toBe(9);
+  });
+
+  it("все девять верных цифр → 0", () => {
+    const solution = new Array(81).fill(0);
+    const cells = new Array(81).fill(0);
+    for (let i = 0; i < 9; i++) {
+      solution[i] = 3;
+      cells[i] = 3;
+    }
+    expect(remainingForDigit(cells, solution, 3)).toBe(0);
+  });
+});
+
+describe("sudoku: отмена и пометки", () => {
+  it("undo возвращает пометки соседей, стёртые верной цифрой", () => {
+    const game = SudokuGame.newGame("easy");
+    const cell = game.cells.findIndex((v) => v === 0);
+    const digit = game.solution[cell];
+    const peer = game.cells.findIndex(
+      (v, i) =>
+        i !== cell &&
+        v === 0 &&
+        !game.isGiven(i) &&
+        Math.floor(i / 9) === Math.floor(cell / 9),
+    );
+    expect(peer).toBeGreaterThanOrEqual(0);
+
+    // Ставим соседу пометку той же цифры, затем верно заполняем клетку.
+    game.select(peer);
+    game.notesMode = true;
+    expect(game.input(digit)).toBe("note-on");
+    game.notesMode = false;
+    const peerNoteBefore = game.notes[peer];
+
+    game.select(cell);
+    expect(game.input(digit)).toBe("correct");
+    expect(game.notes[peer] & (1 << (digit - 1))).toBe(0);
+
+    // Отмена обязана вернуть не только клетку, но и пометку соседа.
+    expect(game.undo()).toBe(true);
+    expect(game.cells[cell]).toBe(0);
+    expect(game.notes[peer]).toBe(peerNoteBefore);
+  });
+});
+
+describe("sudoku: валидация сохранения", () => {
+  function validSave(): SudokuSave {
+    const game = SudokuGame.newGame("easy");
+    return JSON.parse(JSON.stringify(game.toJSON())) as SudokuSave;
+  }
+
+  it("принимает корректное сохранение", () => {
+    expect(isValidSudokuSave(validSave())).toBe(true);
+  });
+
+  it("отклоняет не-объект и неизвестную версию", () => {
+    expect(isValidSudokuSave(null)).toBe(false);
+    expect(isValidSudokuSave("save")).toBe(false);
+    expect(isValidSudokuSave({ ...validSave(), version: 2 })).toBe(false);
+  });
+
+  it("отклоняет обрезанные массивы и неверный статус", () => {
+    const short = validSave();
+    short.solution = short.solution.slice(0, 80);
+    expect(isValidSudokuSave(short)).toBe(false);
+
+    const badStatus = { ...validSave(), status: "paused-ish" };
+    expect(isValidSudokuSave(badStatus)).toBe(false);
+  });
+
+  it("отклоняет битое решение и недопустимые числа", () => {
+    const broken = validSave();
+    broken.solution[0] = 99;
+    expect(isValidSudokuSave(broken)).toBe(false);
+
+    const badNotes = validSave();
+    badNotes.notes[0] = -1;
+    expect(isValidSudokuSave(badNotes)).toBe(false);
+
+    const badMistakes = { ...validSave(), mistakes: MAX_MISTAKES + 1 };
+    expect(isValidSudokuSave(badMistakes)).toBe(false);
+  });
+
+  it("отклоняет пометку/цифру на даной клетке", () => {
+    const noteOnGiven = validSave();
+    const given = noteOnGiven.puzzle.findIndex((v) => v !== 0);
+    noteOnGiven.notes[given] = 1;
+    expect(isValidSudokuSave(noteOnGiven)).toBe(false);
+
+    const changedGiven = validSave();
+    const givenCell = changedGiven.puzzle.findIndex((v) => v !== 0);
+    changedGiven.cells[givenCell] =
+      changedGiven.cells[givenCell] === 1 ? 2 : 1;
+    expect(isValidSudokuSave(changedGiven)).toBe(false);
   });
 });

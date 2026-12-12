@@ -9,6 +9,8 @@ import {
   MAX_MISTAKES,
   ROW_OF,
   SudokuGame,
+  isValidSudokuSave,
+  remainingForDigit,
   type Difficulty,
   type SudokuSave,
 } from "./sudoku";
@@ -125,9 +127,6 @@ export class SudokuUI {
       .querySelector("#sk-min")!
       .addEventListener("click", () => this.minimize());
     this.root
-      .querySelector("#sk-close")!
-      .addEventListener("click", () => this.close());
-    this.root
       .querySelector("#sk-undo")!
       .addEventListener("click", () => this.doUndo());
     this.root
@@ -176,13 +175,6 @@ export class SudokuUI {
     this.hide();
   }
 
-  /** Закрыть: сохранить и спрятать; при следующем открытии партия
-   *восстановится из хранилища. */
-  close(): void {
-    this.save();
-    this.hide();
-  }
-
   private hide(): void {
     this.isOpen = false;
     this.stopTimer();
@@ -203,7 +195,7 @@ export class SudokuUI {
     if (!this.game || this.game.status !== "playing") return;
     if (this.game.selected < 0) return;
     const result = this.game.input(d);
-    if (result === "wrong" || result === "correct") {
+    if (result !== "invalid") {
       this.save();
     }
     this.render();
@@ -364,15 +356,13 @@ export class SudokuUI {
     const game = this.game!;
     for (let d = 1; d <= 9; d++) {
       const btn = this.padEls[d - 1];
-      let placed = 0;
-      for (let i = 0; i < 81; i++) {
-        if (game.cells[i] === d) placed++;
-      }
-      const left = 9 - placed;
+      // Считаем только правильные вхождения: неверная цифра не должна
+      // уменьшать «осталось» и помечать клавишу завершённой.
+      const left = remainingForDigit(game.cells, game.solution, d);
       const leftEl = btn.querySelector(".pad-left") as HTMLElement;
       leftEl.textContent = left > 0 ? String(left) : "";
       btn.classList.toggle("pad-key--done", left <= 0);
-      btn.classList.toggle("pad-key--active", game.notesMode);
+      btn.disabled = left <= 0;
     }
   }
 
@@ -490,9 +480,13 @@ export class SudokuUI {
     this.timerId = window.setInterval(() => {
       if (!this.isOpen || !this.game) return;
       const now = performance.now();
-      const delta = now - this.lastTick;
+      const delta = Math.min(now - this.lastTick, 2000);
       this.lastTick = now;
-      this.game.tick(delta);
+      // Пока открыт выбор сложности или подтверждение, время партии стоит:
+      // пользователь думает о новой игре, а не играет текущую.
+      if (this.overlayMode === "none") {
+        this.game.tick(delta);
+      }
       this.timeEl.textContent = formatTime(this.game.elapsedMs);
     }, 500);
   }
@@ -519,16 +513,9 @@ export class SudokuUI {
     try {
       const raw = localStorage.getItem(SAVE_KEY);
       if (!raw) return null;
-      const save = JSON.parse(raw) as SudokuSave;
-      if (
-        !Array.isArray(save.cells) ||
-        save.cells.length !== 81 ||
-        !Array.isArray(save.solution) ||
-        !Array.isArray(save.puzzle)
-      ) {
-        return null;
-      }
-      return save;
+      const parsed: unknown = JSON.parse(raw);
+      if (!isValidSudokuSave(parsed)) return null;
+      return { ...parsed, version: 1 };
     } catch {
       return null;
     }
@@ -552,8 +539,7 @@ const SUDOKU_TEMPLATE = `
     <button class="sk-hbtn" id="sk-notes" type="button" aria-label="Карандаш: пометки" title="Пометки">✎</button>
     <button class="sk-hbtn" id="sk-pause" type="button" aria-label="Пауза" title="Пауза">⏸</button>
     <button class="sk-hbtn" id="sk-new" type="button" aria-label="Новая игра" title="Новая игра">↻</button>
-    <button class="sk-hbtn" id="sk-min" type="button" aria-label="Свернуть" title="Свернуть">−</button>
-    <button class="sk-hbtn" id="sk-close" type="button" aria-label="Закрыть" title="Закрыть">✕</button>
+    <button class="sk-hbtn" id="sk-min" type="button" aria-label="Свернуть к деке" title="Свернуть к деке">−</button>
   </div>
 </header>
 <div class="sudoku-mid">
