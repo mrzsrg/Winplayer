@@ -334,16 +334,26 @@ describe("sudoku: счётчик цифр", () => {
 describe("sudoku: отмена и пометки", () => {
   it("undo возвращает пометки соседей, стёртые верной цифрой", () => {
     const game = SudokuGame.newGame("easy");
-    const cell = game.cells.findIndex((v) => v === 0);
+    // Генератор случайный: у первой пустой клетки соседа в своём ряду может
+    // не оказаться, поэтому ищем пару пустых не-данных клеток в одном ряду.
+    let cell = -1;
+    let peer = -1;
+    search: for (let i = 0; i < 81; i++) {
+      if (game.cells[i] !== 0 || game.isGiven(i)) continue;
+      for (let j = i + 1; j < 81; j++) {
+        if (
+          game.cells[j] === 0 &&
+          !game.isGiven(j) &&
+          Math.floor(j / 9) === Math.floor(i / 9)
+        ) {
+          cell = i;
+          peer = j;
+          break search;
+        }
+      }
+    }
+    expect(cell).toBeGreaterThanOrEqual(0);
     const digit = game.solution[cell];
-    const peer = game.cells.findIndex(
-      (v, i) =>
-        i !== cell &&
-        v === 0 &&
-        !game.isGiven(i) &&
-        Math.floor(i / 9) === Math.floor(cell / 9),
-    );
-    expect(peer).toBeGreaterThanOrEqual(0);
 
     // Ставим соседу пометку той же цифры, затем верно заполняем клетку.
     game.select(peer);

@@ -39,6 +39,7 @@ import {
   type TrackRecord,
 } from "./library";
 import { SudokuUI } from "./sudoku-ui";
+import { CardsUI } from "./cards-ui";
 import { attachPinchZoom, type PinchZoom } from "./pinch";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
@@ -91,6 +92,7 @@ export class NotaApp {
   private clearTimer = 0;
   private plateTimer = 0;
   private sudoku: SudokuUI | null = null;
+  private cards: CardsUI | null = null;
   private pinch: PinchZoom | null = null;
   private pendingBackup: { blob: Blob; name: string } | null = null;
 
@@ -150,7 +152,9 @@ export class NotaApp {
     this.refs.root.classList.add("ready");
     // Щипок считаем сами: standalone-PWA на iOS не умеет системный зум.
     this.pinch = attachPinchZoom(this.appEl, this.deck, {
-      enabled: () => !this.appEl.classList.contains("sudoku-open"),
+      enabled: () =>
+        !this.appEl.classList.contains("sudoku-open") &&
+        !this.appEl.classList.contains("cards-open"),
     });
     this.resize();
     window.addEventListener("resize", () => this.resize());
@@ -347,6 +351,13 @@ export class NotaApp {
       this.openSudoku();
       return;
     }
+    // key:two — соседняя справа клавиша: карточные игры (свободная ячейка,
+    // косынка и дурак). Игры живут в своей панели, магнитофон продолжает
+    // играть, а дека уезжает вверх так же, как при судоку.
+    if (action === "key:two") {
+      this.openCards();
+      return;
+    }
     this.applyAudio(action, press.status);
     this.syncPlaybackState();
     this.refreshButtons();
@@ -370,10 +381,21 @@ export class NotaApp {
     // Перед ужатием деки возвращаем её к 1:1, иначе увеличенная дека
     // заняла бы половину экрана судоку.
     this.pinch?.reset();
+    this.cards?.minimize();
     if (!this.sudoku) {
       this.sudoku = new SudokuUI(this.appEl);
     }
     this.sudoku.open();
+  }
+
+  /** Открыть карточные игры (вызов — клавиша key:two, соседняя с судоку). */
+  private openCards(): void {
+    this.pinch?.reset();
+    this.sudoku?.minimize();
+    if (!this.cards) {
+      this.cards = new CardsUI(this.appEl);
+    }
+    this.cards.open();
   }
 
   private playPressSounds(press: NotaPress): void {
