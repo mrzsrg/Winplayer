@@ -130,8 +130,8 @@ export class CardsUI {
   private aiTimer = 0;
   private drag: DragState | null = null;
   private dragEndedAt = 0;
-  private fanTimer: number | null = null;
-  private fanCol: HTMLElement | null = null;
+  private peekTimer: number | null = null;
+  private peekEl: HTMLElement | null = null;
   private suppressClickOnce = false;
 
   constructor(app: HTMLElement) {
@@ -186,9 +186,9 @@ export class CardsUI {
     window.addEventListener("pointercancel", (event) =>
       this.onDragCancel(event),
     );
-    // Веер закрытия не зависит от drag: нажали и подержали — посмотрели.
-    window.addEventListener("pointerup", () => this.endFan());
-    window.addEventListener("pointercancel", () => this.endFan());
+    // Подглядывание не зависит от drag: нажали и подержали — посмотрели.
+    window.addEventListener("pointerup", () => this.endPeek());
+    window.addEventListener("pointercancel", () => this.endPeek());
     // Долгое нажатие на карте не должно открывать системное меню — иначе
     // на телефоне перетаскивание обрывается.
     this.bodyEl.addEventListener("contextmenu", (event) => {
@@ -810,10 +810,10 @@ export class CardsUI {
       "[data-act]",
     );
     if (!target || !this.bodyEl.contains(target)) return;
-    // Долгое нажатие на карту раскрывает колонку веером: видны все карты,
-    // в том числе те, что сейчас закрыты или недоступны для хода.
-    const fanCol = target.closest<HTMLElement>(".ncard-col");
-    if (fanCol) this.armFan(fanCol);
+    // Долгое нажатие приоткрывает саму карту: она поднимается на треть
+    // и рисуется поверх следующей — видно, что закрыто под ней.
+    const peekEl = target.closest<HTMLElement>(".ncard");
+    if (peekEl) this.armPeek(peekEl);
     const src = this.dragSource(target);
     if (!src) return;
     const rect = target.getBoundingClientRect();
@@ -902,7 +902,7 @@ export class CardsUI {
         event.clientY - drag.startY,
       );
       if (dist < 6) return;
-      this.endFan();
+      this.endPeek();
       this.beginDragVisuals(drag, event);
     }
     if (drag.ghost) {
@@ -1085,25 +1085,25 @@ export class CardsUI {
     this.clearDrag(drag);
   }
 
-  /** Таймер веера: сработает, если палец задержан на карте без движения. */
-  private armFan(col: HTMLElement): void {
-    window.clearTimeout(this.fanTimer ?? undefined);
-    this.fanTimer = window.setTimeout(() => {
-      this.fanTimer = null;
-      this.fanCol?.classList.remove("ncard-col--fan");
-      this.fanCol = col;
-      col.classList.add("ncard-col--fan");
+  /** Таймер подглядывания: сработает, если палец задержан на карте. */
+  private armPeek(el: HTMLElement): void {
+    window.clearTimeout(this.peekTimer ?? undefined);
+    this.peekTimer = window.setTimeout(() => {
+      this.peekTimer = null;
+      this.peekEl?.classList.remove("ncard--peek");
+      this.peekEl = el;
+      el.classList.add("ncard--peek");
     }, 260);
   }
 
-  /** Сложить колонку; тап после веера не должен ходить картой. */
-  private endFan(): void {
-    window.clearTimeout(this.fanTimer ?? undefined);
-    this.fanTimer = null;
-    if (!this.fanCol) return;
-    this.fanCol.classList.remove("ncard-col--fan");
-    this.fanCol = null;
-    // Хвостовой клик жеста веера не должен ходить картой; если это было
+  /** Вернуть карту на место; тап после подглядывания не ходит картой. */
+  private endPeek(): void {
+    window.clearTimeout(this.peekTimer ?? undefined);
+    this.peekTimer = null;
+    if (!this.peekEl) return;
+    this.peekEl.classList.remove("ncard--peek");
+    this.peekEl = null;
+    // Хвостовой клик жеста не должен ходить картой; если это было
     // перетаскивание, хвост глушит dragEndedAt.
     if (!this.drag) this.suppressClickOnce = true;
   }

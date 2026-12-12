@@ -1509,9 +1509,11 @@ html.deck-zoomed body {
   margin-top: calc(var(--cw) * -1.02);
 }
 
-/* Веер: нажал и подержал карту — колонка раскрыта, видны все карты. */
-.ncard-col--fan .ncard + .ncard {
-  margin-top: 6px;
+/* Подглядывание: нажал и подержал карту — она приоткрывается на треть
+   и рисуется поверх следующей; соседние карты не сдвигаются. */
+.ncard--peek {
+  z-index: 6;
+  transform: translateY(30%);
 }
 
 .ncard-col .ncard-slot {
