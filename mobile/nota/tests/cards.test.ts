@@ -383,6 +383,75 @@ describe("Косынка", () => {
 
 // ── Сохранения ─────────────────────────────────────────────────────────
 
+describe("Перетаскивание: предикаты допустимости", () => {
+  it("свободная ячейка: canMoveRun учитывает стек, серию и ёмкость", () => {
+    const game = new FreeCellGame(
+      freeCellState({
+        columns: [
+          [C("S", 10), C("H", 9), C("C", 8)],
+          [C("D", 11)],
+          [C("H", 13)],
+          [],
+          [],
+          [],
+          [],
+          [],
+        ],
+      }),
+    );
+    expect(game.canMoveRun(0, 0, 1)).toBe(true); // серия S10-H9-C8 на валете
+    expect(game.canMoveRun(0, 0, 0)).toBe(false); // та же колонка
+    expect(game.canMoveRun(0, 1, 2)).toBe(false); // H9 не серия и не встаёт на короля
+    expect(game.canMoveRun(2, 0, 3)).toBe(true); // король на пустую колонку
+
+    // Ёмкость суперхода: четыре свободные ячейки и одна пустая колонка —
+    // унести можно не больше пяти карт.
+    const packed = new FreeCellGame(
+      freeCellState({
+        columns: [
+          [C("S", 10), C("H", 9), C("S", 8), C("H", 7), C("S", 6), C("H", 5)],
+          [C("C", 2)],
+          [C("D", 2)],
+          [C("C", 3)],
+          [C("D", 3)],
+          [C("C", 4)],
+          [C("D", 4)],
+          [],
+        ],
+      }),
+    );
+    expect(packed.canMoveRun(0, 0, 7)).toBe(false); // шесть карт — сверх ёмкости
+    expect(packed.canMoveRun(0, 1, 7)).toBe(true); // пять — впритык
+  });
+
+  it("косынка: canMoveTableau и canMoveWaste по правилам", () => {
+    const game = new KlondikeGame(
+      klondikeState({
+        columns: [
+          { down: [], up: [C("H", 13), C("S", 12)] },
+          { down: [], up: [] },
+          { down: [], up: [C("D", 13)] },
+          { down: [], up: [] },
+          { down: [], up: [] },
+          { down: [], up: [] },
+          { down: [], up: [] },
+        ],
+        waste: [C("H", 13)],
+      }),
+    );
+    expect(game.canMoveTableau(0, 0, 1)).toBe(true); // K-Q на пустую колонку
+    expect(game.canMoveTableau(0, 1, 2)).toBe(true); // Q на короля-бубну
+    expect(game.canMoveTableau(0, 0, 2)).toBe(false); // K на K не встаёт
+    expect(game.canMoveTableau(0, 1, 0)).toBe(false); // та же колонка
+    expect(game.canMoveWaste(1)).toBe(true); // король на пустую
+    expect(game.canMoveWaste(0)).toBe(false); // король не на даму
+    expect(game.canMoveWaste(2)).toBe(false);
+
+    const emptyWaste = new KlondikeGame(klondikeState());
+    expect(emptyWaste.canMoveWaste(0)).toBe(false);
+  });
+});
+
 describe("Пасьянсы: проверка сохранений", () => {
   it("принимает снимки реальных партий после сериализации", () => {
     const freeCell = FreeCellGame.deal(5);

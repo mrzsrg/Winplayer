@@ -36,6 +36,30 @@ interface Selection {
   index: number;
 }
 
+/** Источник перетаскивания: откуда взята карта и что это за куча. */
+interface DragSource {
+  act: string;
+  pile: number;
+  index: number | null;
+  cardId: string | null;
+}
+
+interface DragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  source: HTMLElement;
+  src: DragSource;
+  grabX: number;
+  grabY: number;
+  /** Смещение источника внутри его колонки — для «призрака» серии. */
+  offX: number;
+  offY: number;
+  active: boolean;
+  ghost: HTMLDivElement | null;
+  targets: HTMLElement[];
+}
+
 interface CardsSave {
   version: 1;
   mode: GameMode;
@@ -104,6 +128,8 @@ export class CardsUI {
   private isOpen = false;
   private loaded = false;
   private aiTimer = 0;
+  private drag: DragState | null = null;
+  private dragEndedAt = 0;
 
   constructor(app: HTMLElement) {
     this.app = app;
@@ -146,6 +172,24 @@ export class CardsUI {
     this.toolbarEl.addEventListener("click", (event) =>
       this.onToolbarClick(event),
     );
+
+    // Перетаскивание карт: «нажал и повёл» — ход выполняется на отпускании,
+    // если правила это разрешают.Tap без смещения остаётся выделением.
+    this.bodyEl.addEventListener("pointerdown", (event) =>
+      this.onDragStart(event),
+    );
+    window.addEventListener("pointermove", (event) => this.onDragMove(event));
+    window.addEventListener("pointerup", (event) => this.onDragEnd(event));
+    window.addEventListener("pointercancel", (event) =>
+      this.onDragCancel(event),
+    );
+    // Долгое нажатие на карте не должно открывать системное меню — иначе
+    // на телефоне перетаскивание обрывается.
+    this.bodyEl.addEventListener("contextmenu", (event) => {
+      if ((event.target as Element | null)?.closest(".ncard")) {
+        event.preventDefault();
+      }
+    });
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) this.save();
@@ -587,6 +631,8 @@ export class CardsUI {
   // ── Клики ─────────────────────────────────────────────────────────────
 
   private onBodyClick(event: Event): void {
+    // Клик сразу после перетаскивания — остаток жеста, а не выбор карты.
+    if (performance.now() - this.dragEndedAt < 350) return;
     const target = (event.target as Element | null)?.closest<HTMLElement>(
       "[data-act]",
     );
@@ -657,6 +703,383 @@ export class CardsUI {
     // Остальные кнопки панели (в дураке — «Взять», «Бито», «Новая игра»)
     // разбирает общий диспетчер, повешенный на тело панели.
     else this.onBodyClick(event);
+  }
+
+  // ── Перетаскивание карт ──────────────────────────────────────────────
+
+  private onDragStart(event: PointerEvent): void {
+    if (this.drag) return;
+    if (performance.now() - this.dragEndedAt < 350) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const target = (event.target as Element | null)?.closest<HTMLElement>(
+      "[data-act]",
+    );
+    if (!target || !this.bodyEl.contains(target)) return;
+    const src = this.dragSource(target);
+    if (!src) return;
+    const rect = target.getBoundingClientRect();
+    this.drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      source: target,
+      src,
+      grabX: event.clientX - rect.left,
+      grabY: event.clientY - rect.top,
+      offX: 0,
+      offY: 0,
+      active: false,
+      ghost: null,
+      targets: [],
+    };
+  }
+
+  /** Допустим ли источник перетаскивания по правилам текущей партии. */
+  private dragSource(target: HTMLElement): DragSource | null {
+    const act = target.dataset.act ?? "";
+    const pile = Number(target.dataset.pile ?? "-1");
+    const index =
+      target.dataset.index === undefined ? null : Number(target.dataset.index);
+    switch (act) {
+      case "fc-column": {
+        const game = this.freecell;
+        if (!game || index === null || pile < 0) return null;
+        return game.runFrom(pile, index)
+          ? { act, pile, index, cardId: null }
+          : null;
+      }
+      case "fc-cell": {
+        const game = this.freecell;
+        if (!game || pile < 0 || !game.cells[pile]) return null;
+        return { act, pile, index: null, cardId: null };
+      }
+      case "fc-foundation": {
+        const game = this.freecell;
+        if (!game || pile < 0 || !game.foundations[pile]?.length) return null;
+        return { act, pile, index: null, cardId: null };
+      }
+      case "kl-column": {
+        const game = this.klondike();
+        if (!game || index === null || !game.columns[pile]?.up[index]) {
+          return null;
+        }
+        return { act, pile, index, cardId: null };
+      }
+      case "kl-waste": {
+        const game = this.klondike();
+        if (!game?.wasteTop) return null;
+        return { act, pile: 0, index: null, cardId: null };
+      }
+      case "kl-foundation": {
+        const game = this.klondike();
+        if (!game || pile < 0 || !game.foundations[pile]?.length) return null;
+        return { act, pile, index: null, cardId: null };
+      }
+      case "durak-hand": {
+        const game = this.durak;
+        const cardId = target.dataset.card;
+        if (!game || !cardId || game.over || !this.isHumanTurn(game)) {
+          return null;
+        }
+        const card = game.hands[0].find((item) => item.id === cardId);
+        if (!card) return null;
+        const playable =
+          game.attacker === 0
+            ? game.canAttack(card, 0)
+            : game.canDefendWith(card, 0);
+        return playable ? { act, pile: 0, index: null, cardId } : null;
+      }
+      default:
+        return null;
+    }
+  }
+
+  private onDragMove(event: PointerEvent): void {
+    const drag = this.drag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    if (!drag.active) {
+      const dist = Math.hypot(
+        event.clientX - drag.startX,
+        event.clientY - drag.startY,
+      );
+      if (dist < 6) return;
+      this.beginDragVisuals(drag, event);
+    }
+    if (drag.ghost) {
+      drag.ghost.style.left = `${event.clientX - drag.grabX + drag.offX}px`;
+      drag.ghost.style.top = `${event.clientY - drag.grabY + drag.offY}px`;
+    }
+  }
+
+  /** Призрак тащимой серии + подсветка допустимых куч по правилам. */
+  private beginDragVisuals(drag: DragState, event: PointerEvent): void {
+    drag.active = true;
+    const source = drag.source;
+    const col = source.closest<HTMLElement>(".ncard-col");
+    const sourceRect = source.getBoundingClientRect();
+    const base = col?.getBoundingClientRect() ?? sourceRect;
+    drag.offX = sourceRect.left - base.left;
+    drag.offY = sourceRect.top - base.top;
+
+    const ghost = document.createElement("div");
+    ghost.className = "cards-ghost";
+    ghost.style.width = `${base.width}px`;
+    ghost.style.height = `${base.height}px`;
+    ghost.style.left = `${event.clientX - drag.grabX + drag.offX}px`;
+    ghost.style.top = `${event.clientY - drag.grabY + drag.offY}px`;
+
+    const cards = [source];
+    const isColumnDrag =
+      drag.src.index !== null &&
+      (drag.src.act === "fc-column" || drag.src.act === "kl-column");
+    if (col && isColumnDrag) {
+      for (const el of col.querySelectorAll<HTMLElement>("[data-act]")) {
+        if (
+          el !== source &&
+          el.dataset.act === drag.src.act &&
+          el.dataset.pile === source.dataset.pile &&
+          el.dataset.index !== undefined &&
+          Number(el.dataset.index) > Number(drag.src.index)
+        ) {
+          cards.push(el);
+        }
+      }
+    }
+    for (const card of cards) {
+      const rect = card.getBoundingClientRect();
+      const clone = card.cloneNode(true) as HTMLElement;
+      clone.style.position = "absolute";
+      clone.style.left = `${rect.left - base.left}px`;
+      clone.style.top = `${rect.top - base.top}px`;
+      clone.style.margin = "0";
+      card.classList.add("ncard--drag-src");
+      ghost.appendChild(clone);
+    }
+    this.bodyEl.appendChild(ghost);
+    drag.ghost = ghost;
+    drag.targets = this.highlightTargets(drag);
+  }
+
+  /** Подсветить кучи, куда ход по правилам разрешён. */
+  private highlightTargets(drag: DragState): HTMLElement[] {
+    const { src } = drag;
+    const found: HTMLElement[] = [];
+    const pick = (selector: string): void => {
+      found.push(
+        ...Array.from(this.bodyEl.querySelectorAll(selector)) as HTMLElement[],
+      );
+    };
+    const foundationOf = (game: { canPlaceOnFoundation(card: Card): boolean }, card: Card): string | null =>
+      game.canPlaceOnFoundation(card) ? `[data-act="fc-foundation"][data-pile="${SUITS.indexOf(card.suit)}"]` : null;
+
+    if (src.act === "fc-column" && this.freecell && src.index !== null) {
+      const game = this.freecell;
+      for (let p = 0; p < 8; p++) {
+        if (game.canMoveRun(src.pile, src.index, p)) {
+          pick(`[data-act="fc-column"][data-pile="${p}"]`);
+        }
+      }
+      if (src.index === game.columns[src.pile].length - 1) {
+        const card = game.columns[src.pile][src.index];
+        const f = foundationOf(game, card);
+        if (f) pick(f);
+        for (let c = 0; c < 4; c++) {
+          if (!game.cells[c]) pick(`[data-act="fc-cell"][data-pile="${c}"]`);
+        }
+      }
+    } else if (src.act === "fc-cell" && this.freecell) {
+      const game = this.freecell;
+      const card = game.cells[src.pile];
+      if (card) {
+        for (let p = 0; p < 8; p++) {
+          if (game.canPlaceOnColumn(card, p)) {
+            pick(`[data-act="fc-column"][data-pile="${p}"]`);
+          }
+        }
+        for (let c = 0; c < 4; c++) {
+          if (c !== src.pile && !game.cells[c]) {
+            pick(`[data-act="fc-cell"][data-pile="${c}"]`);
+          }
+        }
+        const f = foundationOf(game, card);
+        if (f) pick(f);
+      }
+    } else if (src.act === "fc-foundation" && this.freecell) {
+      const game = this.freecell;
+      const pile = game.foundations[src.pile];
+      const card = pile[pile.length - 1];
+      for (let p = 0; p < 8; p++) {
+        if (game.canPlaceOnColumn(card, p)) {
+          pick(`[data-act="fc-column"][data-pile="${p}"]`);
+        }
+      }
+      for (let c = 0; c < 4; c++) {
+        if (!game.cells[c]) pick(`[data-act="fc-cell"][data-pile="${c}"]`);
+      }
+    } else if (this.klondike()) {
+      const game = this.klondike()!;
+      if (src.act === "kl-column" && src.index !== null) {
+        for (let p = 0; p < 7; p++) {
+          if (game.canMoveTableau(src.pile, src.index, p)) {
+            pick(`[data-act="kl-column"][data-pile="${p}"], [data-act="kl-drop"][data-pile="${p}"]`);
+          }
+        }
+        if (src.index === game.columns[src.pile].up.length - 1) {
+          const card = game.columns[src.pile].up[src.index];
+          if (game.canPlaceOnFoundation(card)) {
+            pick(`[data-act="kl-foundation"][data-pile="${SUITS.indexOf(card.suit)}"]`);
+          }
+        }
+      } else if (src.act === "kl-waste") {
+        for (let p = 0; p < 7; p++) {
+          if (game.canMoveWaste(p)) {
+            pick(`[data-act="kl-column"][data-pile="${p}"], [data-act="kl-drop"][data-pile="${p}"]`);
+          }
+        }
+        const card = game.wasteTop;
+        if (card && game.canPlaceOnFoundation(card)) {
+          pick(`[data-act="kl-foundation"][data-pile="${SUITS.indexOf(card.suit)}"]`);
+        }
+      } else if (src.act === "kl-foundation") {
+        const pile = game.foundations[src.pile];
+        const card = pile[pile.length - 1];
+        for (let p = 0; p < 7; p++) {
+          if (game.canPlaceOnTableau(card, p)) {
+            pick(`[data-act="kl-column"][data-pile="${p}"], [data-act="kl-drop"][data-pile="${p}"]`);
+          }
+        }
+      }
+    } else if (src.act === "durak-hand") {
+      const table = this.bodyEl.querySelector(".durak-table");
+      if (table) found.push(table as HTMLElement);
+    }
+    for (const el of found) el.classList.add("ncard-drop-ok");
+    return found;
+  }
+
+  private onDragEnd(event: PointerEvent): void {
+    const drag = this.drag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    this.drag = null;
+    if (!drag.active) return; // тап: выбором занимается обычный клик
+    this.dragEndedAt = performance.now();
+    const under = document.elementFromPoint(event.clientX, event.clientY);
+    const dropEl =
+      under?.closest<HTMLElement>("[data-act]") ??
+      under?.closest<HTMLElement>(".durak-table");
+    const moved = dropEl ? this.applyDragDrop(drag.src, dropEl) : false;
+    this.clearDrag(drag);
+    // В дураке onDurakCard сам сохранил, перерисовал и позвал ИИ.
+    if (drag.src.act === "durak-hand") return;
+    if (moved) {
+      this.selection = null;
+      this.afterMove();
+    }
+  }
+
+  private onDragCancel(event: PointerEvent): void {
+    const drag = this.drag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    this.drag = null;
+    this.clearDrag(drag);
+  }
+
+  /** Ход по отпусканию: правила проверяет движок, интерфейс лишь зовёт его. */
+  private applyDragDrop(src: DragSource, dropEl: HTMLElement): boolean {
+    const dropAct = dropEl.classList.contains("durak-table")
+      ? "durak-table"
+      : (dropEl.dataset.act ?? "");
+    const pile = Number(dropEl.dataset.pile ?? "-1");
+
+    if (dropAct === "durak-table") {
+      if (src.act === "durak-hand" && src.cardId) {
+        this.onDurakCard(src.cardId);
+        return true;
+      }
+      return false;
+    }
+
+    switch (src.act) {
+      case "fc-column": {
+        const game = this.freecell;
+        if (!game || src.index === null) return false;
+        const top = game.columns[src.pile].length - 1;
+        if (dropAct === "fc-column") {
+          return game.moveRun(src.pile, src.index, pile);
+        }
+        if (dropAct === "fc-cell" && src.index === top) {
+          return game.moveColumnToCell(src.pile, pile);
+        }
+        if (dropAct === "fc-foundation" && src.index === top) {
+          return game.moveToFoundation({ kind: "column", index: src.pile });
+        }
+        return false;
+      }
+      case "fc-cell": {
+        const game = this.freecell;
+        if (!game) return false;
+        if (dropAct === "fc-column") return game.moveCell(src.pile, pile);
+        if (dropAct === "fc-cell") return game.moveCellToCell(src.pile, pile);
+        if (dropAct === "fc-foundation") {
+          return game.moveToFoundation({ kind: "cell", index: src.pile });
+        }
+        return false;
+      }
+      case "fc-foundation": {
+        const game = this.freecell;
+        if (!game) return false;
+        if (dropAct === "fc-column") {
+          return game.moveFoundationToColumn(src.pile, pile);
+        }
+        if (dropAct === "fc-cell") return game.moveFoundationToCell(src.pile, pile);
+        return false;
+      }
+      case "kl-column": {
+        const game = this.klondike();
+        if (!game || src.index === null) return false;
+        if (dropAct === "kl-column" || dropAct === "kl-drop") {
+          return game.moveTableau(src.pile, src.index, pile);
+        }
+        if (
+          dropAct === "kl-foundation" &&
+          src.index === game.columns[src.pile].up.length - 1
+        ) {
+          return game.moveToFoundation({ kind: "tableau", index: src.pile });
+        }
+        return false;
+      }
+      case "kl-waste": {
+        const game = this.klondike();
+        if (!game) return false;
+        if (dropAct === "kl-column" || dropAct === "kl-drop") {
+          return game.moveWaste(pile);
+        }
+        if (dropAct === "kl-foundation") {
+          return game.moveToFoundation({ kind: "waste" });
+        }
+        return false;
+      }
+      case "kl-foundation": {
+        const game = this.klondike();
+        if (!game) return false;
+        if (dropAct === "kl-column" || dropAct === "kl-drop") {
+          return game.moveFoundationToTableau(src.pile, pile);
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  private clearDrag(drag: DragState): void {
+    drag.ghost?.remove();
+    for (const el of this.bodyEl.querySelectorAll(".ncard-drop-ok")) {
+      el.classList.remove("ncard-drop-ok");
+    }
+    for (const el of this.bodyEl.querySelectorAll(".ncard--drag-src")) {
+      el.classList.remove("ncard--drag-src");
+    }
   }
 
   // ── Ходы: Свободная ячейка ────────────────────────────────────────────

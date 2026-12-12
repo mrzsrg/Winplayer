@@ -144,13 +144,19 @@ export class FreeCellGame {
     return (freeCells + 1) * 2 ** exponent;
   }
 
-  moveRun(fromColumn: number, cardIndex: number, toColumn: number): boolean {
+  /** Можно ли унести серию из cardIndex и поставить её в колонку toColumn. */
+  canMoveRun(fromColumn: number, cardIndex: number, toColumn: number): boolean {
     if (fromColumn === toColumn) return false;
     const run = this.runFrom(fromColumn, cardIndex);
     if (!run || run.length === 0) return false;
     const toEmpty = this.columns[toColumn]?.length === 0;
     if (!this.canPlaceOnColumn(run[0], toColumn)) return false;
-    if (run.length > this.capacity(toEmpty)) return false;
+    return run.length <= this.capacity(toEmpty);
+  }
+
+  moveRun(fromColumn: number, cardIndex: number, toColumn: number): boolean {
+    if (!this.canMoveRun(fromColumn, cardIndex, toColumn)) return false;
+    const run = this.runFrom(fromColumn, cardIndex)!;
 
     this.remember();
     this.columns[fromColumn].splice(cardIndex);
@@ -413,13 +419,20 @@ export class KlondikeGame {
     return false;
   }
 
-  moveTableau(fromColumn: number, cardIndex: number, toColumn: number): boolean {
+  /** Можно ли унести серию из колонки и поставить её в колонку toColumn. */
+  canMoveTableau(fromColumn: number, cardIndex: number, toColumn: number): boolean {
     if (fromColumn === toColumn) return false;
     const source = this.columns[fromColumn];
     if (!source || cardIndex < 0 || cardIndex >= source.up.length) return false;
     const run = source.up.slice(cardIndex);
     if (!isAlternatingRun(run)) return false;
-    if (!this.canPlaceOnTableau(run[0], toColumn)) return false;
+    return this.canPlaceOnTableau(run[0], toColumn);
+  }
+
+  moveTableau(fromColumn: number, cardIndex: number, toColumn: number): boolean {
+    if (!this.canMoveTableau(fromColumn, cardIndex, toColumn)) return false;
+    const source = this.columns[fromColumn];
+    const run = source.up.slice(cardIndex);
 
     this.remember();
     source.up.splice(cardIndex);
@@ -427,6 +440,12 @@ export class KlondikeGame {
     this.flipExposed(fromColumn);
     this.moves++;
     return true;
+  }
+
+  /** Можно ли переложить верхнюю карту сброса в колонку toColumn. */
+  canMoveWaste(toColumn: number): boolean {
+    const card = this.wasteTop;
+    return card !== null && this.canPlaceOnTableau(card, toColumn);
   }
 
   moveWaste(toColumn: number): boolean {
