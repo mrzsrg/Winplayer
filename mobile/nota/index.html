@@ -70,12 +70,21 @@
         <button id="clear" class="clear" type="button">Очистить</button>
       </div>
 
+      <div class="sheet-actions sheet-actions--backup">
+        <button id="backup" class="clear backup" type="button">
+          Сохранить копию
+        </button>
+        <label class="clear backup" for="restore">Восстановить</label>
+        <input id="restore" type="file" accept=".zip,application/zip" hidden />
+      </div>
+
       <ul id="tracks" class="tracks"></ul>
 
       <p class="sheet-note">
         На iPhone музыка из «Музыки» недоступна (защита DRM). Присылайте файлы
         через «Файлы», iCloud Drive, AirDrop или «Поделиться» из другого
         приложения. После установки на экран Домой приложение работает offline.
+        Копия ленты сохраняется в «Файлы» и переживает переустановку.
       </p>
     </aside>
 

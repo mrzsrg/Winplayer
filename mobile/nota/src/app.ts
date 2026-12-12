@@ -30,6 +30,8 @@ import {
 import {
   addFiles,
   clearTracks,
+  exportLibrary,
+  importLibrary,
   listTracks,
   removeTrack,
   storageUsage,
@@ -90,6 +92,7 @@ export class NotaApp {
   private plateTimer = 0;
   private sudoku: SudokuUI | null = null;
   private pinch: PinchZoom | null = null;
+  private pendingBackup: { blob: Blob; name: string } | null = null;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -104,7 +107,9 @@ export class NotaApp {
   private readonly storage: HTMLElement;
   private readonly toast: HTMLElement;
   private readonly importInput: HTMLInputElement;
+  private readonly restoreInput: HTMLInputElement;
   private readonly clearButton: HTMLButtonElement;
+  private readonly backupButton: HTMLButtonElement;
 
   constructor() {
     this.appEl = must("app");
@@ -120,7 +125,9 @@ export class NotaApp {
     this.storage = must("storage");
     this.toast = must("toast");
     this.importInput = must<HTMLInputElement>("import");
+    this.restoreInput = must<HTMLInputElement>("restore");
     this.clearButton = must<HTMLButtonElement>("clear");
+    this.backupButton = must<HTMLButtonElement>("backup");
     this.engine.onError = (error) => {
       console.warn("audio", error);
       this.showToast(`Звук не открылся: ${audioErrorMessage(error)}`);
@@ -192,6 +199,8 @@ export class NotaApp {
     );
     this.backdrop.addEventListener("click", () => this.closeSheet());
     this.importInput.addEventListener("change", () => void this.importFiles());
+    this.backupButton.addEventListener("click", () => void this.saveBackup());
+    this.restoreInput.addEventListener("change", () => void this.restoreBackup());
     this.clearButton.addEventListener("click", () => void this.clearLibrary());
     document.addEventListener("keydown", (event) => this.onKey(event));
   }
@@ -560,8 +569,29 @@ export class NotaApp {
       return;
     }
     this.showToast("Читаю файлы…");
-    const result = await addFiles(files);
     const had = this.tracks.length;
+    const result = await addFiles(files);
+    await this.reloadLibrary(had);
+    if (result.rejected.length > 0) {
+      const first = result.rejected[0];
+      const more =
+        result.rejected.length > 1
+          ? ` (и ещё ${result.rejected.length - 1})`
+          : "";
+      this.showToast(
+        `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
+      );
+    } else if (result.added.some((track) => track.duration === 0)) {
+      this.showToast(
+        "Добавлено. Длительность части треков уточнится при воспроизведении",
+      );
+    } else {
+      this.showToast(`Добавлено треков: ${result.added.length}`);
+    }
+  }
+
+  /** Подхватывает ленту после импорта/восстановления и обновляет деку. */
+  private async reloadLibrary(had: number): Promise<void> {
     this.tracks = await listTracks();
     this.state.hasTracks = this.tracks.length > 0;
     if (this.tracks.length > 0 && had === 0) {
@@ -580,21 +610,105 @@ export class NotaApp {
     this.refreshPowerVisuals();
     this.updatePlate();
     this.updateStorage();
-    if (result.rejected.length > 0) {
-      const first = result.rejected[0];
-      const more =
-        result.rejected.length > 1
-          ? ` (и ещё ${result.rejected.length - 1})`
-          : "";
+  }
+
+  private async saveBackup(): Promise<void> {
+    // Второй клик — уже готовой копией: на iOS «Поделиться» требует
+    // свежего касания, а сборка zip может занять несколько секунд.
+    if (this.pendingBackup) {
+      await this.deliverBackup(this.pendingBackup);
+      return;
+    }
+    if (this.tracks.length === 0) {
+      this.showToast("Лента пуста — сохранять нечего");
+      return;
+    }
+    this.showToast("Собираю копию…");
+    try {
+      const blob = await exportLibrary();
+      const name = `nota203-${new Date().toISOString().slice(0, 10)}.zip`;
+      this.pendingBackup = { blob, name };
+      this.backupButton.textContent = "Сохранить в «Файлы»";
+      await this.deliverBackup(this.pendingBackup);
+    } catch (error) {
+      console.warn("backup", error);
+      this.showToast("Не удалось собрать копию");
+    }
+  }
+
+  private async deliverBackup(backup: {
+    blob: Blob;
+    name: string;
+  }): Promise<void> {
+    const file = new File([backup.blob], backup.name, {
+      type: "application/zip",
+    });
+    try {
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: "Нота-203: копия ленты",
+        });
+      } else {
+        this.downloadBackup(backup);
+      }
+      this.pendingBackup = null;
+      this.backupButton.textContent = "Сохранить копию";
+      this.showToast("Копия сохранена");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        // Лист «Поделиться» закрыли — копия остаётся готовой.
+        return;
+      }
+      console.warn("share backup", error);
+      if (
+        error instanceof DOMException &&
+        error.name === "NotAllowedError"
+      ) {
+        this.showToast("Копия готова — нажмите «Сохранить в „Файлы“» ещё раз");
+        return;
+      }
+      this.downloadBackup(backup);
+      this.pendingBackup = null;
+      this.backupButton.textContent = "Сохранить копию";
+      this.showToast("Копия скачана");
+    }
+  }
+
+  private downloadBackup(backup: { blob: Blob; name: string }): void {
+    const url = URL.createObjectURL(backup.blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = backup.name;
+    link.rel = "noopener";
+    // iOS Safari надёжнее скачивает ссылку, которая есть в документе.
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  private async restoreBackup(): Promise<void> {
+    const file = this.restoreInput.files?.[0];
+    this.restoreInput.value = "";
+    if (!file) {
+      return;
+    }
+    this.showToast("Восстанавливаю копию…");
+    try {
+      const had = this.tracks.length;
+      const result = await importLibrary(file);
+      await this.reloadLibrary(had);
+      const skipped =
+        result.skipped > 0 ? `, пропущено: ${result.skipped}` : "";
+      this.showToast(`Восстановлено: ${result.added}${skipped}`);
+    } catch (error) {
+      console.warn("restore", error);
       this.showToast(
-        `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
+        error instanceof Error
+          ? error.message
+          : "Не удалось восстановить копию",
       );
-    } else if (result.added.some((track) => track.duration === 0)) {
-      this.showToast(
-        "Добавлено. Длительность части треков уточнится при воспроизведении",
-      );
-    } else {
-      this.showToast(`Добавлено треков: ${result.added.length}`);
     }
   }
 
@@ -645,6 +759,8 @@ export class NotaApp {
     this.tracks = [];
     this.currentIndex = 0;
     this.state.hasTracks = false;
+    this.pendingBackup = null;
+    this.backupButton.textContent = "Сохранить копию";
     this.engine.element.removeAttribute("src");
     this.engine.element.load();
     this.renderTracks();
@@ -1210,10 +1326,13 @@ export class NotaApp {
       return;
     }
     try {
-      const { used, quota } = await storageUsage();
+      const { used, quota, persisted } = await storageUsage();
       const usedText = `${(used / 1_048_576).toFixed(1)} МБ`;
       const quotaText = quota > 0 ? ` из ~${(quota / 1_048_576).toFixed(0)} МБ` : "";
-      this.storage.textContent = `Память приложения: ${usedText}${quotaText}`;
+      const safe = persisted ? " · постоянная" : "";
+      const low =
+        quota > 0 && used / quota > 0.9 ? " · мало места" : "";
+      this.storage.textContent = `Память приложения: ${usedText}${quotaText}${safe}${low}`;
     } catch {
       this.storage.textContent = `Треков: ${this.tracks.length}`;
     }

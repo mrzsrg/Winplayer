@@ -4,6 +4,8 @@
 //! попадают в приложение через системный выбор файлов: «Файлы», iCloud Drive,
 //! AirDrop с компьютера или «Общий доступ» из другого приложения.
 
+import { unzip, zip, type Unzipped } from "fflate";
+
 export interface TrackRecord {
   id: string;
   name: string;
@@ -137,12 +139,205 @@ export async function updateDuration(id: string, duration: number): Promise<void
   });
 }
 
-export async function storageUsage(): Promise<{ used: number; quota: number }> {
+export async function storageUsage(): Promise<{
+  used: number;
+  quota: number;
+  persisted: boolean;
+}> {
   if (!navigator.storage?.estimate) {
-    return { used: 0, quota: 0 };
+    return { used: 0, quota: 0, persisted: false };
   }
-  const estimate = await navigator.storage.estimate();
-  return { used: estimate.usage ?? 0, quota: estimate.quota ?? 0 };
+  const [estimate, persisted] = await Promise.all([
+    navigator.storage.estimate(),
+    navigator.storage.persisted?.() ?? Promise.resolve(false),
+  ]);
+  return {
+    used: estimate.usage ?? 0,
+    quota: estimate.quota ?? 0,
+    persisted,
+  };
+}
+
+/**
+ * Просит у системы «постоянное» хранилище. На iOS это не гарантия, но
+ * установленная на экран Домой PWA и так редко вытесняется; вызов лишь
+ * снижает шанс потерять музыку при нехватке места.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (!navigator.storage?.persist) {
+    return false;
+  }
+  try {
+    if (await navigator.storage.persisted?.()) {
+      return true;
+    }
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+interface BackupTrack {
+  id: string;
+  name: string;
+  duration: number;
+  addedAt: number;
+  file: string;
+  type: string;
+}
+
+interface BackupManifest {
+  version: 1;
+  createdAt: number;
+  tracks: BackupTrack[];
+}
+
+const EXTENSION_BY_MIME: Record<string, string> = {
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/aac": ".aac",
+  "audio/flac": ".flac",
+  "audio/wav": ".wav",
+  "audio/aiff": ".aiff",
+  "audio/ogg": ".ogg",
+  "audio/x-caf": ".caf",
+};
+
+function extensionForMime(type: string): string {
+  return EXTENSION_BY_MIME[type.split(";")[0].trim().toLowerCase()] ?? ".bin";
+}
+
+/**
+ * Собирает zip-копию ленты: manifest.json + сами аудиофайлы.
+ *
+ * Нужна, потому что при удалении иконки с экрана «Домой» iOS может стереть
+ * IndexedDB, а при нехватке места — вытеснить её. Копию можно сохранить в
+ * «Файлы» и восстановить после переустановки.
+ */
+export async function exportLibrary(): Promise<Blob> {
+  const tracks = await listTracks();
+  const entries: Record<string, Uint8Array> = {};
+  const manifest: BackupManifest = {
+    version: 1,
+    createdAt: Date.now(),
+    tracks: [],
+  };
+
+  for (const track of tracks) {
+    const file = `tracks/${track.id}${extensionForMime(track.blob.type)}`;
+    entries[file] = new Uint8Array(await track.blob.arrayBuffer());
+    manifest.tracks.push({
+      id: track.id,
+      name: track.name,
+      duration: track.duration,
+      addedAt: track.addedAt,
+      file,
+      type: track.blob.type || mimeFor(track.name),
+    });
+  }
+  entries["manifest.json"] = new TextEncoder().encode(
+    JSON.stringify(manifest, null, 2),
+  );
+
+  const archive = await new Promise<Uint8Array>((resolve, reject) => {
+    zip(entries, { level: 6 }, (error, data) => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve(data);
+      }
+    });
+  });
+  return new Blob([archive.slice()], { type: "application/zip" });
+}
+
+/**
+ * Восстанавливает ленту из zip-копии. Треки с уже существующими id
+ * пропускаются, поэтому повторный импорт не плодит дубликаты.
+ */
+export async function importLibrary(
+  file: Blob,
+): Promise<{ added: number; skipped: number }> {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const entries = await new Promise<Unzipped>((resolve, reject) => {
+    unzip(data, (error, archive) => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve(archive);
+      }
+    });
+  });
+
+  const manifestBytes = entries["manifest.json"];
+  if (!manifestBytes) {
+    throw new Error("в архиве нет manifest.json");
+  }
+  let manifest: BackupManifest;
+  try {
+    manifest = JSON.parse(
+      new TextDecoder().decode(manifestBytes),
+    ) as BackupManifest;
+  } catch {
+    throw new Error("manifest.json повреждён");
+  }
+  if (!manifest || !Array.isArray(manifest.tracks)) {
+    throw new Error("неверный формат копии");
+  }
+
+  const existing = new Set((await listTracks()).map((track) => track.id));
+  const added: TrackRecord[] = [];
+  let skipped = 0;
+
+  for (const item of manifest.tracks) {
+    if (
+      !item ||
+      typeof item.id !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.file !== "string" ||
+      !item.file.startsWith("tracks/") ||
+      item.file.includes("..")
+    ) {
+      skipped += 1;
+      continue;
+    }
+    if (existing.has(item.id)) {
+      skipped += 1;
+      continue;
+    }
+    const bytes = entries[item.file];
+    if (!bytes) {
+      skipped += 1;
+      continue;
+    }
+    added.push({
+      id: item.id,
+      name: item.name,
+      blob: new Blob([bytes.slice()], {
+        type:
+          typeof item.type === "string" && item.type
+            ? item.type
+            : mimeFor(item.name),
+      }),
+      duration: Number.isFinite(item.duration)
+        ? Math.max(0, item.duration)
+        : 0,
+      addedAt: Number.isFinite(item.addedAt)
+        ? item.addedAt
+        : Date.now() + added.length,
+    });
+  }
+
+  if (added.length > 0) {
+    const db = await openDatabase();
+    const transaction = db.transaction(STORE, "readwrite");
+    for (const track of added) {
+      transaction.objectStore(STORE).put(track);
+    }
+    await transactionDone(transaction);
+  }
+
+  return { added: added.length, skipped };
 }
 
 const EXTENSIONS = new Set([

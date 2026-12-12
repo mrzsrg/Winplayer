@@ -152,6 +152,7 @@ html.deck-zoomed body {
 .sheet-close:focus-visible,
 .import:focus-visible,
 .clear:focus-visible,
+.backup:focus-visible,
 .row-play:focus-visible,
 .row-remove:focus-visible {
   outline: 2px solid var(--accent);
@@ -386,6 +387,16 @@ html.deck-zoomed body {
   background: rgba(255, 236, 205, 0.06);
 }
 
+.sheet-actions--backup {
+  margin-top: 8px;
+}
+
+/* Копия и восстановление — вторичные действия: та же рамка, что у
+   «Очистить», но обе кнопки делят строку поровну. */
+.backup {
+  flex: 1;
+}
+
 .tracks {
   flex: 1;
   min-height: 96px;
@@ -511,6 +522,44 @@ html.deck-zoomed body {
 .toast.show {
   opacity: 1;
   transform: translate(-50%, 0);
+}
+
+/* Полоска «есть новая версия»: service worker не подменяет приложение
+   посреди игры, пока пользователь сам не нажмёт «Обновить». */
+.update-banner {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  left: 50%;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 32px);
+  padding: 8px 9px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(28, 19, 11, 0.94);
+  color: var(--paper);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.4);
+  font-size: 12.5px;
+  transform: translateX(-50%);
+}
+
+.update-banner button {
+  flex: none;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-hot);
+  color: #22160b;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.update-banner button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .boot {

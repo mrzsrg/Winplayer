@@ -13,8 +13,13 @@
     "export": "python ../../tools/export_nota_web.py"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
+    "fake-indexeddb": "^6.2.9",
     "typescript": "^5.9.3",
     "vite": "^7.1.7",
     "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4"
   }
 }
