@@ -1357,8 +1357,9 @@ html.deck-zoomed body {
   box-shadow: 0 8px 18px rgba(0, 0, 0, 0.45);
 }
 
+/* Уводимая карта исчезает из стека — под ней видно, что закрыто. */
 .ncard--drag-src {
-  opacity: 0.35;
+  visibility: hidden;
 }
 
 /* Подсветка куч, куда ход по правилам разрешён. */

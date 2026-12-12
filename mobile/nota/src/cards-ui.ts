@@ -665,6 +665,22 @@ export class CardsUI {
     const pile = Number(target.dataset.pile ?? "-1");
     const index =
       target.dataset.index === undefined ? null : Number(target.dataset.index);
+
+    // Тап по карте без выделения: автоход в единственное допустимое место
+    // (фундамент — прежде всего). Если мест несколько — остаётся выбор
+    // картой, как раньше.
+    if (
+      !this.selection &&
+      (act === "fc-column" ||
+        act === "fc-cell" ||
+        act === "kl-column" ||
+        act === "kl-waste") &&
+      this.autoMove(act, pile, index)
+    ) {
+      this.afterMove();
+      return;
+    }
+
     switch (act) {
       case "fc-column":
         this.onFreeColumn(pile, index);
@@ -703,6 +719,73 @@ export class CardsUI {
     // Остальные кнопки панели (в дураке — «Взять», «Бито», «Новая игра»)
     // разбирает общий диспетчер, повешенный на тело панели.
     else this.onBodyClick(event);
+  }
+
+  /** Автоход по тапу: фундамент, иначе единственная допустимая колонка. */
+  private autoMove(act: string, pile: number, index: number | null): boolean {
+    if (act === "fc-column") {
+      const game = this.freecell;
+      if (!game || index === null) return false;
+      const column = game.columns[pile];
+      const card = column[index];
+      if (index === column.length - 1 && game.canPlaceOnFoundation(card)) {
+        return game.moveToFoundation({ kind: "column", index: pile });
+      }
+      const targets: number[] = [];
+      for (let p = 0; p < 8; p++) {
+        if (game.canMoveRun(pile, index, p)) targets.push(p);
+      }
+      if (targets.length === 1) {
+        return game.moveRun(pile, index, targets[0]);
+      }
+      return false;
+    }
+    if (act === "fc-cell") {
+      const game = this.freecell;
+      const card = game?.cells[pile];
+      if (!game || !card) return false;
+      if (game.canPlaceOnFoundation(card)) {
+        return game.moveToFoundation({ kind: "cell", index: pile });
+      }
+      const targets: number[] = [];
+      for (let p = 0; p < 8; p++) {
+        if (game.canPlaceOnColumn(card, p)) targets.push(p);
+      }
+      if (targets.length === 1) return game.moveCell(pile, targets[0]);
+      return false;
+    }
+    if (act === "kl-column") {
+      const game = this.klondike();
+      if (!game || index === null) return false;
+      const column = game.columns[pile];
+      const card = column.up[index];
+      if (index === column.up.length - 1 && game.canPlaceOnFoundation(card)) {
+        return game.moveToFoundation({ kind: "tableau", index: pile });
+      }
+      const targets: number[] = [];
+      for (let p = 0; p < 7; p++) {
+        if (game.canMoveTableau(pile, index, p)) targets.push(p);
+      }
+      if (targets.length === 1) {
+        return game.moveTableau(pile, index, targets[0]);
+      }
+      return false;
+    }
+    if (act === "kl-waste") {
+      const game = this.klondike();
+      const card = game?.wasteTop;
+      if (!game || !card) return false;
+      if (game.canPlaceOnFoundation(card)) {
+        return game.moveToFoundation({ kind: "waste" });
+      }
+      const targets: number[] = [];
+      for (let p = 0; p < 7; p++) {
+        if (game.canMoveWaste(p)) targets.push(p);
+      }
+      if (targets.length === 1) return game.moveWaste(targets[0]);
+      return false;
+    }
+    return false;
   }
 
   // ── Перетаскивание карт ──────────────────────────────────────────────
@@ -806,8 +889,9 @@ export class CardsUI {
       this.beginDragVisuals(drag, event);
     }
     if (drag.ghost) {
-      drag.ghost.style.left = `${event.clientX - drag.grabX + drag.offX}px`;
-      drag.ghost.style.top = `${event.clientY - drag.grabY + drag.offY}px`;
+      // Карта держится строго под пальцем: точка захвата не смещается.
+      drag.ghost.style.left = `${event.clientX - drag.grabX - drag.offX}px`;
+      drag.ghost.style.top = `${event.clientY - drag.grabY - drag.offY}px`;
     }
   }
 
@@ -825,8 +909,8 @@ export class CardsUI {
     ghost.className = "cards-ghost";
     ghost.style.width = `${base.width}px`;
     ghost.style.height = `${base.height}px`;
-    ghost.style.left = `${event.clientX - drag.grabX + drag.offX}px`;
-    ghost.style.top = `${event.clientY - drag.grabY + drag.offY}px`;
+    ghost.style.left = `${event.clientX - drag.grabX - drag.offX}px`;
+    ghost.style.top = `${event.clientY - drag.grabY - drag.offY}px`;
 
     const cards = [source];
     const isColumnDrag =
