@@ -1,11 +1,18 @@
 //! Звуковой тракт «Ноты» в браузере.
 //!
-//! Мастер — обычный `<audio>`: он переживает блокировку экрана и не глушится
-//! переключателем «Без звука» на iPhone (Web Audio глушится, поэтому звук
-//! идёт через медиаэлемент, а граф отвечает только за СШП и VU).
+//! Два медиаэлемента на один и тот же трек:
 //!
-//! Цепочка: element → high shelf 2 кГц (кривая СШП) → splitter →
-//! GainNode каналов I/II → анализаторы VU → merger → выход.
+//! * `element` — передний план: he → high shelf 2 кГц (кривая СШП) →
+//!   splitter → GainNode каналов I/II → анализаторы VU → merger → выход.
+//!   Граф даёт СШП и стрелки, но iOS приостанавливает `AudioContext` при
+//!   сворачивании — и всё, что через него идёт, замолкает.
+//! * `background` — фон: обычный `<audio>` без графа. Установленная PWA
+//!   играет такой элемент и с заблокированным экраном (iOS 15.4+), пока
+//!   Media Session активна.
+//!
+//! При `document.hidden` звук переезжает на `background` (позиция и скорость
+//! переносятся), при возврате — обратно на `element`. `createMediaElementSource`
+//! необратим, поэтому элемент приходится дублировать, а не отключать.
 
 import { describeError, diagLog } from "./diag";
 
@@ -36,7 +43,10 @@ const METER_BLOCK_SAMPLES = 1024;
 const REWIND_LOOP_COPIES = 8;
 
 export class AudioEngine {
+  /** Передний план: элемент, подключённый к Web Audio (СШП и VU). */
   readonly element: HTMLAudioElement;
+  /** Фон: обычный `<audio>` вне графа — iOS не глушит его при сворачивании. */
+  readonly background: HTMLAudioElement;
   private readonly rewind: HTMLAudioElement;
   private readonly effects = new Map<EffectName, HTMLAudioElement[]>();
   private context: AudioContext | null = null;
@@ -49,6 +59,20 @@ export class AudioEngine {
   private noise = { on: false, level: 1 };
   private rate = 1;
   private currentUrl: string | null = null;
+  /** Фоновый тракт включён: страница скрыта, звук должен идти через него. */
+  private backgroundActive = false;
+  /** Какой трек уже загружен в фоновый элемент. */
+  private backgroundUrl: string | null = null;
+  /** Позиция, ожидающая метаданных фонового элемента. */
+  private backgroundPending: { position: number; play: boolean } | null = null;
+  /** Позиция, с которой передний элемент должен продолжить после возврата. */
+  private foregroundPending: number | null = null;
+  /** Позиция на момент переключения тракта — пока новый не готов. */
+  private fallbackTime = 0;
+  /** Приложение хочет играть. Не совпадает с `paused`: iOS может сама
+   * приостановить элемент при уходе в фон, а звук при этом нужно отдать
+   * фоновому тракту. */
+  private wantedPlay = false;
   /** Сглаженные показания метра (линейный RMS 0..1), как `meter_l/r` в wp-audio. */
   private meter: [number, number] = [0, 0];
   private meterTime = 0;
@@ -57,31 +81,15 @@ export class AudioEngine {
   private buildingRewind = false;
 
   onError: ((error: unknown) => void) | null = null;
+  onEnded: (() => void) | null = null;
+  onTimeUpdate: (() => void) | null = null;
+  onLoadedMetadata: (() => void) | null = null;
 
   constructor() {
-    const element = new Audio();
-    element.preload = "auto";
-    element.setAttribute("playsinline", "");
-    element.setAttribute("webkit-playsinline", "");
-    element.addEventListener("error", () => {
-      const mediaError = element.error;
-      if (!mediaError) {
-        return;
-      }
-      // При быстром переключении треков ошибка может прийти от прежнего
-      // файла: элемент уже перешёл на новый src. Сообщить о ней — значит
-      // напугать пользователя «форматом» у файла, который играет нормально.
-      if (this.currentUrl !== null && element.currentSrc !== this.currentUrl) {
-        diagLog("warn", "звук: ошибка старого файла пропущена", {
-          code: mediaError.code,
-          currentSrc: element.currentSrc,
-          expected: this.currentUrl,
-        });
-        return;
-      }
-      this.onError?.(mediaError);
-    });
-    this.element = element;
+    this.element = this.createElement("auto");
+    // «metadata» — чтобы метаданные пришли до запуска: позиция восстанавливается
+    // seek-ом, а не слышимым прыжком с начала трека.
+    this.background = this.createElement("metadata");
     this.rewind = new Audio("./sfx/rewind.mp3");
     this.rewind.loop = true;
     this.rewind.volume = 0.85;
@@ -100,8 +108,79 @@ export class AudioEngine {
     }
   }
 
+  /** Элемент активного тракта: события и позиция читаются с него. */
+  get activeElement(): HTMLAudioElement {
+    return this.backgroundActive ? this.background : this.element;
+  }
+
+  /** Звук сейчас идёт фоновым трактом (страница скрыта). */
+  get hiddenMode(): boolean {
+    return this.backgroundActive;
+  }
+
+  private createElement(preload: "auto" | "metadata"): HTMLAudioElement {
+    const audio = new Audio();
+    audio.preload = preload;
+    audio.setAttribute("playsinline", "");
+    audio.setAttribute("webkit-playsinline", "");
+    audio.addEventListener("error", () => {
+      const mediaError = audio.error;
+      if (!mediaError) {
+        return;
+      }
+      // При быстром переключении треков ошибка может прийти от прежнего
+      // файла: элемент уже перешёл на новый src. Сообщить о ней — значит
+      // напугать пользователя «форматом» у файла, который играет нормально.
+      if (this.currentUrl !== null && audio.currentSrc !== this.currentUrl) {
+        diagLog("warn", "звук: ошибка старого файла пропущена", {
+          code: mediaError.code,
+          currentSrc: audio.currentSrc,
+          expected: this.currentUrl,
+          background: audio === this.background,
+        });
+        return;
+      }
+      this.onError?.(mediaError);
+    });
+    audio.addEventListener("ended", () => {
+      // Конец трека засчитываем только активному тракту: пока один элемент
+      // глушится при переключении, второй может доиграть хвост.
+      if (audio !== this.activeElement) {
+        return;
+      }
+      this.wantedPlay = false;
+      this.onEnded?.();
+    });
+    audio.addEventListener("timeupdate", () => {
+      if (audio !== this.activeElement) {
+        return;
+      }
+      this.onTimeUpdate?.();
+    });
+    audio.addEventListener("loadedmetadata", () => {
+      if (audio === this.background) {
+        this.flushBackground();
+      }
+      if (
+        audio === this.element &&
+        this.foregroundPending !== null &&
+        !this.backgroundActive
+      ) {
+        const position = this.foregroundPending;
+        this.foregroundPending = null;
+        this.setPosition(audio, position);
+        this.startAudio(audio);
+      }
+      if (audio === this.activeElement) {
+        this.onLoadedMetadata?.();
+      }
+    });
+    return audio;
+  }
+
   /** Создаёт граф в жесте пользователя: iOS не даёт это сделать позже. */
   unlock(): void {
+    this.usePlaybackSession();
     if (!this.context) {
       const Ctor =
         window.AudioContext ??
@@ -163,64 +242,122 @@ export class AudioEngine {
   }
 
   get playing(): boolean {
-    return !this.element.paused && !this.element.ended;
+    const audio = this.activeElement;
+    return !audio.paused && !audio.ended;
   }
 
   get duration(): number {
-    const value = this.element.duration;
-    return Number.isFinite(value) ? value : 0;
+    const audio = this.activeElement;
+    const value = audio.duration;
+    if (Number.isFinite(value) && value > 0) {
+      return value;
+    }
+    // Фоновый элемент мог ещё не получить метаданные — длительность у того же
+    // трека уже известна переднему.
+    const other = audio === this.background ? this.element : this.background;
+    const fallback = other.duration;
+    return Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
+  }
+
+  get playbackRate(): number {
+    return this.activeElement.playbackRate || this.rate;
   }
 
   get currentTime(): number {
-    return this.element.currentTime || 0;
+    if (this.foregroundPending !== null && !this.backgroundActive) {
+      return this.foregroundPending;
+    }
+    if (
+      this.backgroundActive &&
+      (this.backgroundPending !== null || this.backgroundUrl !== this.currentUrl)
+    ) {
+      return this.fallbackTime;
+    }
+    return this.activeElement.currentTime || 0;
   }
 
   set currentTime(value: number) {
-    try {
-      this.element.currentTime = value;
-    } catch {
-      // Метаданные ещё не пришли — позиция применится при следующем seek.
+    const position = Math.max(0, Number.isFinite(value) ? value : 0);
+    this.fallbackTime = position;
+    if (this.backgroundPending) {
+      this.backgroundPending.position = position;
+      return;
     }
+    const audio = this.activeElement;
+    // Фоновый элемент ещё не получил src — позиция применится при запуске.
+    if (audio === this.background && this.backgroundUrl !== this.currentUrl) {
+      return;
+    }
+    this.setPosition(audio, position);
   }
 
-  /** Загружает трек; `url` — blob-ссылка, созданная библиотекой. Пустой
-   * `url` сбрасывает элемент: лента пуста или файл повреждён. */
+  /** Загружает трек во оба элемента; `url` — blob-ссылка из библиотеки.
+   * Пустой `url` сбрасывает деку: лента пуста или файл повреждён. */
   load(url: string, autoplay: boolean): void {
     this.unlock();
     if (url === "") {
       // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
       if (this.currentUrl !== null) {
         this.currentUrl = null;
-        this.element.removeAttribute("src");
-        this.element.load();
+        for (const audio of [this.element, this.background]) {
+          audio.removeAttribute("src");
+          audio.load();
+        }
+        this.backgroundUrl = null;
+        this.backgroundPending = null;
+        this.foregroundPending = null;
       }
       return;
     }
+    let started = false;
     if (this.currentUrl !== url) {
       this.currentUrl = url;
-      this.element.src = url;
-      this.element.load();
-      diagLog("info", "звук: трек загружен", { url });
+      // Оба элемента грузят один и тот же трек. Фоновому хватает метаданных:
+      // так при сворачивании позиция восстанавливается seek-ом сразу, ещё до
+      // того, как iOS подвесит JavaScript вкладки, а не «дождётся событий».
+      this.backgroundUrl = url;
+      for (const audio of [this.element, this.background]) {
+        audio.src = url;
+        audio.load();
+      }
+      if (this.backgroundActive) {
+        this.startBackground(0, autoplay);
+        started = true;
+      } else {
+        this.backgroundPending = null;
+      }
+      diagLog("info", "звук: трек загружен", {
+        url,
+        background: this.backgroundActive,
+      });
       // Как в wp-audio: старые показания индикаторов не должны «залипать».
       this.meter = [0, 0];
       this.meterTime = 0;
     }
-    this.element.playbackRate = this.rate;
-    this.applyPitchMode();
-    if (autoplay) {
+    this.applyRate();
+    if (autoplay && !started) {
       this.play();
     }
   }
 
   play(): void {
     this.unlock();
-    const promise = this.element.play();
-    if (promise) {
-      promise.catch((error: unknown) => {
-        diagLog("warn", "звук: воспроизведение отклонено", describeError(error));
-        this.onError?.(error);
-      });
+    this.wantedPlay = true;
+    if (this.backgroundActive) {
+      // Фоновый элемент не в графе: iOS продолжает играть им и при
+      // заблокированном экране.
+      if (
+        this.backgroundUrl === this.currentUrl &&
+        this.backgroundPending === null &&
+        this.background.readyState >= 1
+      ) {
+        this.startAudio(this.background);
+      } else {
+        this.startBackground(this.currentTime, true);
+      }
+      return;
     }
+    this.startAudio(this.element);
   }
 
   /** Поднимает Web Audio-граф после того, как iOS подвесила его при
@@ -232,8 +369,95 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * Страница ушла в фон. Переводим звук на обычный `<audio>`: Web Audio на
+   * iOS в фоне приостанавливается вместе со всем, что через него идёт.
+   */
+  enterBackground(): void {
+    if (this.backgroundActive) {
+      return;
+    }
+    // Опираемся на намерение, а не на `paused`: iOS вправе сама остановить
+    // элемент при уходе в фон, но музыка должна продолжиться.
+    const playing = this.wantedPlay && !this.element.ended;
+    const time = this.element.currentTime;
+    this.fallbackTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    this.backgroundActive = true;
+    this.foregroundPending = null;
+    this.usePlaybackSession();
+    // Сначала запускаем фоновый тракт и только потом глушим передний: если
+    // сессия на миг останется без активного элемента, iOS может отклонить
+    // `play()` без жеста пользователя.
+    if (playing) {
+      this.startBackground(this.fallbackTime, true);
+      this.element.pause();
+    }
+    diagLog("info", "звук: фон — медиаэлемент без графа", {
+      position: Math.round(this.fallbackTime * 10) / 10,
+      playing,
+      url: this.currentUrl,
+    });
+  }
+
+  /** Страница вернулась: звук снова идёт через Web Audio (СШП и VU). */
+  enterForeground(): void {
+    if (!this.backgroundActive) {
+      this.resumeContext();
+      return;
+    }
+    const background = this.background;
+    // Фон мог быть ещё в процессе запуска (метаданные не пришли): намерение
+    // играть хранится в pending.play, а не в paused элемента.
+    const playing =
+      (this.backgroundPending?.play ?? false) ||
+      (!background.paused && !background.ended);
+    const time = background.currentTime;
+    const position = this.backgroundPending
+      ? this.backgroundPending.position
+      : Number.isFinite(time) && time > 0
+        ? time
+        : this.fallbackTime;
+    if (playing) {
+      background.pause();
+    }
+    this.backgroundActive = false;
+    this.backgroundPending = null;
+    this.fallbackTime = position;
+    if (this.currentUrl !== null) {
+      if (this.element.getAttribute("src") !== this.currentUrl) {
+        this.element.src = this.currentUrl;
+        this.element.load();
+      }
+      this.applyRate();
+      if (playing) {
+        if (this.element.readyState >= 1) {
+          this.setPosition(this.element, position);
+          this.startAudio(this.element);
+        } else {
+          // Позицию применим и запустим по loadedmetadata — seek до
+          // метаданных на iOS ставится в очередь и рвёт запуск.
+          this.foregroundPending = position;
+        }
+      } else {
+        this.setPosition(this.element, position);
+      }
+    }
+    diagLog("info", "звук: передний план — граф Web Audio", {
+      position: Math.round(position * 10) / 10,
+      playing,
+    });
+    this.resumeContext();
+  }
+
   pause(): void {
+    this.wantedPlay = false;
+    this.background.pause();
     this.element.pause();
+    // Отложенный запуск фона не должен «выстрелить» после паузы.
+    if (this.backgroundPending) {
+      this.backgroundPending.play = false;
+    }
+    this.foregroundPending = null;
   }
 
   seek(seconds: number): void {
@@ -243,8 +467,7 @@ export class AudioEngine {
   /** Скорость ленты: 19 → 1.0, 9 → 0.5 (на октаву ниже, как в оригинале). */
   setRate(rate: number): void {
     this.rate = rate;
-    this.element.playbackRate = rate;
-    this.applyPitchMode();
+    this.applyRate();
   }
 
   setChannelLevels(levels: [number, number]): void {
@@ -365,6 +588,111 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * Запускает фоновый тракт с указанной позиции. Элемент без графа грузит
+   * трек сам: seek до метаданных iOS ставит в очередь и может сорвать запуск,
+   * поэтому позиция ждёт `loadedmetadata`.
+   */
+  private startBackground(position: number, play: boolean): void {
+    if (this.currentUrl === null) {
+      return;
+    }
+    const background = this.background;
+    this.applyRate();
+    if (background.getAttribute("src") !== this.currentUrl) {
+      this.backgroundUrl = this.currentUrl;
+      const pending = { position, play };
+      this.backgroundPending = pending;
+      background.src = this.currentUrl;
+      background.load();
+      // Страховка: iOS иногда не отдаёт метаданные, пока элемент не начал
+      // играть. Запускаем как есть — позицию применит flushBackground.
+      window.setTimeout(() => {
+        if (this.backgroundPending !== pending || !this.backgroundActive) {
+          return;
+        }
+        if (pending.play) {
+          this.startAudio(background);
+        }
+      }, 700);
+      return;
+    }
+    if (background.readyState < 1) {
+      this.backgroundPending = { position, play };
+      return;
+    }
+    this.backgroundPending = null;
+    this.setPosition(background, position);
+    if (play) {
+      this.startAudio(background);
+    } else {
+      background.pause();
+    }
+  }
+
+  private flushBackground(): void {
+    const pending = this.backgroundPending;
+    if (!pending) {
+      return;
+    }
+    this.backgroundPending = null;
+    this.setPosition(this.background, pending.position);
+    if (pending.play && this.backgroundActive) {
+      this.startAudio(this.background);
+    }
+  }
+
+  private setPosition(audio: HTMLAudioElement, position: number): void {
+    try {
+      audio.currentTime = position;
+    } catch {
+      // Метаданные ещё не пришли — позиция применится при следующем seek.
+    }
+  }
+
+  private startAudio(audio: HTMLAudioElement): void {
+    const promise = audio.play();
+    if (promise) {
+      promise.catch((error: unknown) => {
+        diagLog(
+          "warn",
+          audio === this.background
+            ? "звук: фон отклонён — возврат к переднему тракту"
+            : "звук: воспроизведение отклонено",
+          describeError(error),
+        );
+        // Фоновый тракт не запустился: не оставляем активным тот, что молчит.
+        if (audio === this.background && this.backgroundActive) {
+          this.backgroundActive = false;
+          this.backgroundPending = null;
+        }
+        this.onError?.(error);
+      });
+    }
+  }
+
+  private applyRate(): void {
+    for (const audio of [this.element, this.background]) {
+      audio.playbackRate = this.rate;
+      this.applyPitchMode(audio);
+    }
+  }
+
+  /** В установленной PWA iOS держит звук в фоне только при типе сессии
+   * «playback»: иначе Safari считает вкладку обычным сайтом и глушит её. */
+  private usePlaybackSession(): void {
+    try {
+      const session = (
+        navigator as Navigator & { audioSession?: { type?: string } }
+      ).audioSession;
+      if (session) {
+        session.type = "playback";
+      }
+    } catch {
+      // Safari до 16.4 такого API не знает — медиаэлемент справится сам.
+    }
+  }
+
   private applyGains(): void {
     if (!this.gains || !this.context) {
       return;
@@ -382,9 +710,9 @@ export class AudioEngine {
     this.filter.gain.setTargetAtTime(gain, this.context.currentTime, 0.01);
   }
 
-  private applyPitchMode(): void {
+  private applyPitchMode(audio: HTMLAudioElement = this.element): void {
     // Без этого Safari сохраняет тон и «9,53 см/с» звучит как обычная запись.
-    const element = this.element as HTMLAudioElement & {
+    const element = audio as HTMLAudioElement & {
       preservesPitch?: boolean;
       webkitPreservesPitch?: boolean;
     };

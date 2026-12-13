@@ -145,8 +145,9 @@ export class NotaApp {
         reason: audioErrorMessage(error),
         blobSize: track?.blob.size ?? -1,
         blobType: track?.blob.type ?? "",
-        readyState: this.engine.element.readyState,
-        networkState: this.engine.element.networkState,
+        readyState: this.engine.activeElement.readyState,
+        networkState: this.engine.activeElement.networkState,
+        background: this.engine.hiddenMode,
         backgroundAgoSec: this.lastHiddenAt
           ? Math.round((Date.now() - this.lastHiddenAt) / 1000)
           : 0,
@@ -234,40 +235,45 @@ export class NotaApp {
       if (document.hidden) {
         this.lastHiddenAt = Date.now();
         diagLog("info", "приложение свёрнуто");
-      } else if (this.lastHiddenAt !== 0) {
-        diagLog("info", "приложение раскрыто", {
-          awaySec: Math.round((Date.now() - this.lastHiddenAt) / 1000),
-        });
-        this.lastHiddenAt = 0;
-      }
-      // iOS подвешивает Web Audio-граф при сворачивании: возвращаясь на
-      // страницу, поднимаем контекст, иначе звук не оживёт снова.
-      if (!document.hidden) {
-        this.engine.resumeContext();
+        // iOS приостанавливает AudioContext в фоне и вместе с ним глушит
+        // всё, что идёт через граф. Уводим звук на обычный медиаэлемент,
+        // который система продолжает играть при заблокированном экране.
+        this.engine.enterBackground();
+      } else {
+        if (this.lastHiddenAt !== 0) {
+          diagLog("info", "приложение раскрыто", {
+            awaySec: Math.round((Date.now() - this.lastHiddenAt) / 1000),
+          });
+          this.lastHiddenAt = 0;
+        }
+        // Возвращаемся к графу (СШП и VU) и поднимаем контекст.
+        this.engine.enterForeground();
       }
       this.kick();
     });
     // Восстановление из bfcache (кнопка «назад»): контекст тоже спал.
-    window.addEventListener("pageshow", () => this.engine.resumeContext());
+    window.addEventListener("pageshow", () => this.engine.enterForeground());
     this.refreshAll();
     this.paintKnobs();
     this.paintReels();
     this.paintCounter();
     this.updateMediaSession();
     this.maybeFirstRun();
-    this.engine.element.hidden = true;
-    document.body.append(this.engine.element);
-    this.engine.element.addEventListener("ended", () => this.onTrackEnded());
-    this.engine.element.addEventListener("timeupdate", () => {
+    for (const audio of [this.engine.element, this.engine.background]) {
+      audio.hidden = true;
+      document.body.append(audio);
+    }
+    // Слушаем оба тракта через движок: в фоне события приходят от
+    // background-элемента, на переднем плане — от элемента с графом.
+    this.engine.onEnded = () => this.onTrackEnded();
+    this.engine.onTimeUpdate = () => {
       this.updateProgress();
       this.syncPositionState();
-    });
+    };
     // iOS не отдаёт длительность части MP3 до первого воспроизведения:
     // как только медиаэлемент назвал метаданные, дописываем длительность
     // в ленту и IndexedDB.
-    this.engine.element.addEventListener("loadedmetadata", () =>
-      void this.fixDuration(),
-    );
+    this.engine.onLoadedMetadata = () => void this.fixDuration();
   }
 
   // ── Разметка и настройки ───────────────────────────────────────────────
@@ -900,8 +906,7 @@ export class NotaApp {
     this.state.hasTracks = false;
     this.pendingBackup = null;
     this.backupButton.textContent = "Сохранить копию";
-    this.engine.element.removeAttribute("src");
-    this.engine.element.load();
+    this.engine.load("", false);
     this.renderTracks();
     this.refreshAll();
     this.updateStorage();
@@ -922,8 +927,7 @@ export class NotaApp {
       this.state.transport = "none";
       this.state.paused = false;
       this.engine.pause();
-      this.engine.element.removeAttribute("src");
-      this.engine.element.load();
+      this.engine.load("", false);
     } else {
       if (removedIndex < this.currentIndex) {
         this.currentIndex -= 1;
@@ -1341,7 +1345,7 @@ export class NotaApp {
     try {
       navigator.mediaSession.setPositionState({
         duration,
-        playbackRate: this.engine.element.playbackRate,
+        playbackRate: this.engine.playbackRate,
         position: this.engine.currentTime,
       });
     } catch {
