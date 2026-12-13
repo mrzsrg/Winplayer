@@ -45,6 +45,7 @@ import { SudokuUI } from "./sudoku-ui";
 import { CardsUI } from "./cards-ui";
 import { attachPinchZoom, type PinchZoom } from "./pinch";
 import { describeError, diagClear, diagFormat, diagLog } from "./diag";
+import { singleFlight } from "./single-flight";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
 const REWIND_SPEED = 16;
@@ -88,6 +89,9 @@ export class NotaApp {
   private currentIndex = 0;
   private rewind: { dir: 1 | -1; position: number } | null = null;
   private readonly urls = new Map<string, string>();
+  /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
+   * должна запускать его несколько раз одновременно. */
+  private readonly recovering = new Map<string, Promise<boolean>>();
   private readonly needle = [0, 0];
   private raf = 0;
   private lastFrame = 0;
@@ -181,6 +185,14 @@ export class NotaApp {
     const decodeLoss =
       mediaError !== null && (mediaError.code === 3 || mediaError.code === 4);
     if (track && (decodeLoss || notSupported)) {
+      // Событие ошибки могло прийти уже после восстановления или после
+      // переключения трека: если в ленте уже другая запись, проверять
+      // нечего — иначе один сбой рождает лавину повторных циклов и
+      // устаревших тостов.
+      const current = this.tracks[this.currentIndex];
+      if (!current || current.id !== track.id || current.blob !== track.blob) {
+        return;
+      }
       const health = await inspectAudioBlob(track.blob);
       if (!health.ok) {
         await this.handleLostBlob(track, health);
@@ -216,27 +228,49 @@ export class NotaApp {
     track: TrackRecord,
     health: BlobHealth,
   ): Promise<void> {
-    if (await this.recoverTrack(track)) {
-      if (this.tracks[this.currentIndex]?.id === track.id) {
-        this.engine.load(
-          this.urlForCurrent(),
-          this.isPlaying(),
-          this.currentName(),
-        );
-      }
+    const { result: recovered, initiated } = await this.recoverTrack(track);
+    if (!recovered) {
+      diagLog("error", "звук: содержимое трека потеряно", {
+        track: track.name,
+        id: track.id,
+        reason: health.reason,
+        header: health.header,
+      });
       this.showToast(
-        `Трек «${track.name}» не читался — данные восстановлены из памяти`,
+        `Трек «${track.name}» не читается даже после повторного чтения — перезапустите плеер`,
       );
       return;
     }
-    diagLog("error", "звук: содержимое трека потеряно", {
-      track: track.name,
-      id: track.id,
-      reason: health.reason,
-      header: health.header,
-    });
+    if (!initiated) {
+      // Эту же поломку уже восстановил и перезагрузил другой вызов лавины
+      // событий: побочные действия выполняются ровно один раз.
+      return;
+    }
+    if (this.tracks[this.currentIndex]?.id === track.id) {
+      this.engine.load(
+        this.urlForCurrent(),
+        this.isPlaying(),
+        this.currentName(),
+      );
+    }
     this.showToast(
-      `Трек «${track.name}» не читается даже после повторного чтения — перезапустите плеер`,
+      `Трек «${track.name}» не читался — данные восстановлены из памяти`,
+    );
+  }
+
+  /**
+   * Восстановление трека с дедупликацией: лавина событий ошибки одного сбоя
+   * (отклонение `play()` и медиаошибки) приходит почти одновременно, и без
+   * дедупликации каждое событие перезапускало бы полный цикл «перечитать →
+   * заменить запись → перезагрузить деку». Повторные вызовы получают результат
+   * первого и молча выходят: побочные действия (перезагрузка, тост) выполняет
+   * только вызов с `initiated: true`.
+   */
+  private recoverTrack(
+    track: TrackRecord,
+  ): Promise<{ result: boolean; initiated: boolean }> {
+    return singleFlight(this.recovering, track.id, () =>
+      this.recoverTrackOnce(track),
     );
   }
 
@@ -245,7 +279,7 @@ export class NotaApp {
    * новую запись в ленту и сбрасывает устаревшую blob-ссылку. Возвращает
    * true, когда содержимое восстановилось без переустановки приложения.
    */
-  private async recoverTrack(track: TrackRecord): Promise<boolean> {
+  private async recoverTrackOnce(track: TrackRecord): Promise<boolean> {
     let fresh: TrackRecord | undefined;
     try {
       fresh = await rereadTrack(track.id);
@@ -745,11 +779,14 @@ export class NotaApp {
       // IndexedDB может сохранять прежний size. Без этого Safari сообщила бы
       // «формат не поддерживается» о файле, который просто потерялся.
       let health = await inspectAudioBlob(track.blob);
-      if (!health.ok && (await this.recoverTrack(track))) {
-        // Свежее чтение вернуло рабочие байты: данные целы, играем
-        // восстановленным треком и пользователя не пугаем.
-        track = this.tracks[this.currentIndex];
-        health = { ok: true, reason: "", header: "" };
+      if (!health.ok) {
+        const { result: recovered } = await this.recoverTrack(track);
+        if (recovered) {
+          // Свежее чтение вернуло рабочие байты: данные целы, играем
+          // восстановленным треком и пользователя не пугаем.
+          track = this.tracks[this.currentIndex];
+          health = { ok: true, reason: "", header: "" };
+        }
       }
       if (health.ok) {
         this.engine.load(this.urlFor(track), false, track.name);
