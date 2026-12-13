@@ -64,6 +64,24 @@ export async function listTracks(): Promise<TrackRecord[]> {
   return tracks.sort((a, b) => a.addedAt - b.addedAt);
 }
 
+/**
+ * Свежее чтение одной записи из базы. Нужно для восстановления: в живом
+ * процессе WebKit иногда «забывает» содержимое blob'ов, а при повторном
+ * чтении из IndexedDB байты возвращаются рабочие — трек при этом не нужно
+ * ни удалять, ни переустанавливать приложение.
+ */
+export async function rereadTrack(
+  id: string,
+): Promise<TrackRecord | undefined> {
+  const db = await openDatabase();
+  const transaction = db.transaction(STORE, "readonly");
+  const request = transaction.objectStore(STORE).get(id);
+  const track = await requestToPromise(
+    request as IDBRequest<TrackRecord | undefined>,
+  );
+  return track;
+}
+
 export interface ImportFailure {
   name: string;
   reason: string;
@@ -226,14 +244,31 @@ async function mapLimit<T, R>(
 export async function removeTrack(id: string): Promise<void> {
   const db = await openDatabase();
   const transaction = db.transaction(STORE, "readwrite");
-  transaction.objectStore(STORE).delete(id);
+  const store = transaction.objectStore(STORE);
+  // Имя читаем и пишем в журнал до удаления: журнал держит только последние
+  // 80 событий, и без этой записи нельзя восстановить, что именно стирали,
+  // когда лента уже изменилась.
+  const get = store.get(id);
+  get.onsuccess = () => {
+    const track = get.result as TrackRecord | undefined;
+    diagLog("info", "лента: трек удалён", {
+      id,
+      name: track?.name ?? "(запись не найдена)",
+    });
+    store.delete(id);
+  };
   await transactionDone(transaction);
 }
 
 export async function clearTracks(): Promise<void> {
   const db = await openDatabase();
   const transaction = db.transaction(STORE, "readwrite");
-  transaction.objectStore(STORE).clear();
+  const store = transaction.objectStore(STORE);
+  const count = store.count();
+  count.onsuccess = () => {
+    diagLog("info", "лента: очищена", { tracks: count.result });
+    store.clear();
+  };
   await transactionDone(transaction);
 }
 

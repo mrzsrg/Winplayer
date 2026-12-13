@@ -35,8 +35,10 @@ import {
   inspectAudioBlob,
   listTracks,
   removeTrack,
+  rereadTrack,
   storageUsage,
   updateDuration,
+  type BlobHealth,
   type TrackRecord,
 } from "./library";
 import { SudokuUI } from "./sudoku-ui";
@@ -161,44 +163,117 @@ export class NotaApp {
    * Уточняет причину медиаошибки. Код 4 на iOS одинаково означает «кодек не
    * поддерживается» и «blob в IndexedDB потерял содержимое»; проверяем байты,
    * чтобы не пугать пользователя форматом файла, который просто стёрся.
+   * `NotSupportedError` от `play()` — тот же сбой чтения, поэтому проверка
+   * байтов и повторное чтение идут и для него.
    */
   private async explainAudioError(
     error: unknown,
     track: TrackRecord | undefined,
   ): Promise<void> {
-    if (
-      track &&
-      typeof MediaError !== "undefined" &&
-      error instanceof MediaError &&
-      (error.code === 3 || error.code === 4)
-    ) {
+    const mediaError =
+      typeof MediaError !== "undefined" && error instanceof MediaError
+        ? error
+        : null;
+    const notSupported =
+      typeof DOMException !== "undefined" &&
+      error instanceof DOMException &&
+      error.name === "NotSupportedError";
+    const decodeLoss =
+      mediaError !== null && (mediaError.code === 3 || mediaError.code === 4);
+    if (track && (decodeLoss || notSupported)) {
       const health = await inspectAudioBlob(track.blob);
       if (!health.ok) {
-        diagLog("error", "звук: содержимое трека потеряно", {
+        await this.handleLostBlob(track, health);
+        return;
+      }
+      if (decodeLoss) {
+        diagLog("warn", "звук: файл читается, формат не открылся", {
           track: track.name,
           id: track.id,
-          reason: health.reason,
           header: health.header,
+          code: mediaError?.code,
         });
         this.showToast(
-          `Файл «${track.name}» ${health.reason}: удалите его и восстановите из копии`,
+          `Звук не открылся: ${audioErrorMessage(mediaError ?? error)} — файл читается, вероятно, кодек. Журнал — в шторке`,
         );
         return;
       }
-      diagLog("warn", "звук: файл читается, формат не открылся", {
-        track: track.name,
-        id: track.id,
-        header: health.header,
-        code: error.code,
-      });
-      this.showToast(
-        `Звук не открылся: ${audioErrorMessage(error)} — файл читается, вероятно, кодек. Журнал — в шторке`,
-      );
-      return;
+      // NotSupportedError при читаемом файле — обычный отказ проигрывания:
+      // тост остаётся общим.
     }
     this.showToast(
       `Звук не открылся: ${audioErrorMessage(error)}. Подробности — в «Журнале»`,
     );
+  }
+
+  /**
+   * Blob не читается: сначала пробуем вернуть данные повторным чтением из
+   * IndexedDB — в живом процессе WebKit иногда «забывает» содержимое
+   * blob'ов, а на диске байты обычно целы. Удалять трек и предлагать
+   * копию имеем право только если и свежее чтение не помогло.
+   */
+  private async handleLostBlob(
+    track: TrackRecord,
+    health: BlobHealth,
+  ): Promise<void> {
+    if (await this.recoverTrack(track)) {
+      if (this.tracks[this.currentIndex]?.id === track.id) {
+        this.engine.load(
+          this.urlForCurrent(),
+          this.isPlaying(),
+          this.currentName(),
+        );
+      }
+      this.showToast(
+        `Трек «${track.name}» не читался — данные восстановлены из памяти`,
+      );
+      return;
+    }
+    diagLog("error", "звук: содержимое трека потеряно", {
+      track: track.name,
+      id: track.id,
+      reason: health.reason,
+      header: health.header,
+    });
+    this.showToast(
+      `Трек «${track.name}» не читается даже после повторного чтения — перезапустите плеер`,
+    );
+  }
+
+  /**
+   * Перечитывает трек из IndexedDB: если свежие байты читаются, подставляет
+   * новую запись в ленту и сбрасывает устаревшую blob-ссылку. Возвращает
+   * true, когда содержимое восстановилось без переустановки приложения.
+   */
+  private async recoverTrack(track: TrackRecord): Promise<boolean> {
+    let fresh: TrackRecord | undefined;
+    try {
+      fresh = await rereadTrack(track.id);
+    } catch (error) {
+      console.warn("recover", error);
+      return false;
+    }
+    if (!fresh) {
+      return false;
+    }
+    const health = await inspectAudioBlob(fresh.blob);
+    if (!health.ok) {
+      return false;
+    }
+    const index = this.tracks.findIndex((item) => item.id === track.id);
+    if (index >= 0) {
+      this.tracks[index] = fresh;
+    }
+    const url = this.urls.get(track.id);
+    if (url) {
+      URL.revokeObjectURL(url);
+      this.urls.delete(track.id);
+    }
+    diagLog("info", "лента: трек восстановлен повторным чтением", {
+      track: fresh.name,
+      id: fresh.id,
+    });
+    return true;
   }
 
   async start(): Promise<void> {
@@ -576,7 +651,7 @@ export class NotaApp {
       case "play": {
         const position = this.finishRewind();
         if (position !== null) {
-          this.engine.load(this.urlForCurrent(), false);
+          this.engine.load(this.urlForCurrent(), false, this.currentName());
           this.engine.seek(position);
         }
         if (status.paused) {
@@ -665,13 +740,19 @@ export class NotaApp {
       const index = this.tracks.findIndex((track) => track.id === saved);
       this.currentIndex = index >= 0 ? index : 0;
       this.state.hasTracks = true;
-      const track = this.tracks[this.currentIndex];
+      let track = this.tracks[this.currentIndex];
       // Проверяем не только размер, но и первые байты: «мёртвый» blob из
       // IndexedDB может сохранять прежний size. Без этого Safari сообщила бы
       // «формат не поддерживается» о файле, который просто потерялся.
-      const health = await inspectAudioBlob(track.blob);
+      let health = await inspectAudioBlob(track.blob);
+      if (!health.ok && (await this.recoverTrack(track))) {
+        // Свежее чтение вернуло рабочие байты: данные целы, играем
+        // восстановленным треком и пользователя не пугаем.
+        track = this.tracks[this.currentIndex];
+        health = { ok: true, reason: "", header: "" };
+      }
       if (health.ok) {
-        this.engine.load(this.urlFor(track), false);
+        this.engine.load(this.urlFor(track), false, track.name);
       } else {
         diagLog("error", "лента: трек потерян", {
           track: track.name,
@@ -680,7 +761,7 @@ export class NotaApp {
           header: health.header,
         });
         this.showToast(
-          `Файл «${track.name}» ${health.reason}: удалите его и восстановите из копии`,
+          `Трек «${track.name}» не читается даже после повторного чтения — перезапустите плеер`,
         );
       }
     } else {
@@ -934,7 +1015,7 @@ export class NotaApp {
       } else if (removedIndex === this.currentIndex) {
         this.currentIndex = Math.min(this.currentIndex, this.tracks.length - 1);
       }
-      this.engine.load(this.urlForCurrent(), this.isPlaying());
+      this.engine.load(this.urlForCurrent(), this.isPlaying(), this.currentName());
     }
     this.renderTracks();
     this.refreshAll();
@@ -956,10 +1037,10 @@ export class NotaApp {
     const url = this.urlForCurrent();
     if (url === "") {
       this.showToast(
-        "Файл пуст — iOS сбросила память приложения. Удалите трек и импортируйте заново",
+        "Файл пуст — перезапустите плеер: данные могут вернуться из памяти",
       );
     }
-    this.engine.load(url, autoplay);
+    this.engine.load(url, autoplay, this.tracks[next].name);
     this.updateMediaSession();
     this.syncPlaybackState();
     this.updatePlate();
@@ -972,10 +1053,12 @@ export class NotaApp {
     }
     const url = this.urlForCurrent();
     if (url === "") {
-      this.showToast("Файл пуст — импортируйте трек заново");
+      this.showToast(
+        "Файл пуст — перезапустите плеер или импортируйте трек заново",
+      );
       return;
     }
-    this.engine.load(url, true);
+    this.engine.load(url, true, this.currentName());
     this.updateMediaSession();
     this.updatePlate();
   }
@@ -1061,6 +1144,10 @@ export class NotaApp {
   private urlForCurrent(): string {
     const track = this.tracks[this.currentIndex];
     return track ? this.urlFor(track) : "";
+  }
+
+  private currentName(): string {
+    return this.tracks[this.currentIndex]?.name ?? "";
   }
 
   private isPlaying(): boolean {

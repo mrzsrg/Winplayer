@@ -3,13 +3,52 @@ import "fake-indexeddb/auto";
 import { strToU8, zipSync } from "fflate";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { diagClear, diagEntries } from "../src/diag";
 import {
   clearTracks,
   exportLibrary,
   importLibrary,
   inspectAudioBlob,
   listTracks,
+  removeTrack,
+  rereadTrack,
 } from "../src/library";
+
+/** Журнал пишет в localStorage; без настоящего хранилища проверяем, что
+ * удаления и очистка попадают в записи, а не только в память процесса. */
+class MemoryStorage {
+  private map = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  get length(): number {
+    return this.map.size;
+  }
+
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
+}
+
+beforeEach(() => {
+  (globalThis as { localStorage?: Storage }).localStorage =
+    new MemoryStorage() as unknown as Storage;
+  diagClear();
+});
 
 function backupZip(): Blob {
   const manifest = {
@@ -59,6 +98,55 @@ describe("резервная копия ленты", () => {
     const restored = await importLibrary(await exportLibrary());
     expect(restored.added).toBe(0);
     expect((await listTracks())).toHaveLength(1);
+  });
+});
+
+describe("повторное чтение трека", () => {
+  beforeEach(async () => {
+    await clearTracks();
+    diagClear();
+  });
+
+  it("возвращает свежую запись по id, а на чужой id — undefined", async () => {
+    await importLibrary(backupZip());
+
+    const fresh = await rereadTrack("track-1");
+    expect(fresh?.id).toBe("track-1");
+    expect(fresh?.name).toBe("Первый трек");
+    expect(await rereadTrack("нет-такого-id")).toBeUndefined();
+  });
+});
+
+describe("журнал удаления и очистки", () => {
+  beforeEach(async () => {
+    await clearTracks();
+    diagClear();
+  });
+
+  it("removeTrack пишет в журнал имя удалённого трека", async () => {
+    await importLibrary(backupZip());
+
+    await removeTrack("track-1");
+
+    const removed = diagEntries().filter(
+      (entry) => entry.msg === "лента: трек удалён",
+    );
+    expect(removed).toHaveLength(1);
+    expect(removed[0].data).toEqual({ id: "track-1", name: "Первый трек" });
+    expect(await listTracks()).toHaveLength(0);
+  });
+
+  it("clearTracks пишет в журнал, сколько треков стёрто", async () => {
+    await importLibrary(backupZip());
+
+    await clearTracks();
+
+    const cleared = diagEntries().filter(
+      (entry) => entry.msg === "лента: очищена",
+    );
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0].data).toEqual({ tracks: 1 });
+    expect(await listTracks()).toHaveLength(0);
   });
 });
 

@@ -292,8 +292,10 @@ export class AudioEngine {
   }
 
   /** Загружает трек во оба элемента; `url` — blob-ссылка из библиотеки.
-   * Пустой `url` сбрасывает деку: лента пуста или файл повреждён. */
-  load(url: string, autoplay: boolean): void {
+   * Пустой `url` сбрасывает деку: лента пуста или файл повреждён.
+   * `name` — имя трека для журнала: по одним blob-ссылкам журнал не
+   * сопоставить с ошибками, и разбирать его приходится по uuid. */
+  load(url: string, autoplay: boolean, name?: string): void {
     this.unlock();
     if (url === "") {
       // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
@@ -328,6 +330,7 @@ export class AudioEngine {
       }
       diagLog("info", "звук: трек загружен", {
         url,
+        name: name ?? "",
         background: this.backgroundActive,
       });
       // Как в wp-audio: старые показания индикаторов не должны «залипать».

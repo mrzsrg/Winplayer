@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AudioEngine } from "../src/audio";
+import { diagClear, diagEntries } from "../src/diag";
 
 /**
  * Поддельный медиаэлемент: в Node нет ни `Audio`, ни декодера, но вся логика
@@ -200,5 +201,37 @@ describe("фоновый тракт «Ноты»", () => {
     expect(foreground(engine).getAttribute("src")).toBeNull();
     expect(background(engine).getAttribute("src")).toBeNull();
     expect(engine.playing).toBe(false);
+  });
+});
+
+describe("журнал загрузки трека", () => {
+  it("запись содержит имя трека, а не только blob-ссылку", () => {
+    diagClear();
+    const engine = new AudioEngine();
+
+    engine.load("blob:track-1", true, "11. High Hopes");
+
+    const loaded = diagEntries().filter(
+      (entry) => entry.msg === "звук: трек загружен",
+    );
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].data).toEqual({
+      url: "blob:track-1",
+      name: "11. High Hopes",
+      background: false,
+    });
+  });
+
+  it("без имени трек тоже грузится: поле пустое, а не отсутствующее", () => {
+    diagClear();
+    const engine = new AudioEngine();
+
+    engine.load("blob:track-1", false);
+
+    const loaded = diagEntries().filter(
+      (entry) => entry.msg === "звук: трек загружен",
+    );
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0].data?.name).toBe("");
   });
 });
