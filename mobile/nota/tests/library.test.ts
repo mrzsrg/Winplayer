@@ -7,6 +7,7 @@ import {
   clearTracks,
   exportLibrary,
   importLibrary,
+  inspectAudioBlob,
   listTracks,
 } from "../src/library";
 
@@ -58,5 +59,24 @@ describe("резервная копия ленты", () => {
     const restored = await importLibrary(await exportLibrary());
     expect(restored.added).toBe(0);
     expect((await listTracks())).toHaveLength(1);
+  });
+});
+
+describe("проверка содержимого трека", () => {
+  it("отличает потерю содержимого от неподдерживаемого формата", async () => {
+    expect((await inspectAudioBlob(new Blob([]))).ok).toBe(false);
+
+    const zeros = new Blob([new Uint8Array(16)]);
+    const zeroHealth = await inspectAudioBlob(zeros);
+    expect(zeroHealth.ok).toBe(false);
+    expect(zeroHealth.reason).toContain("затёрто");
+  });
+
+  it("принимает читаемый файл по сигнатуре", async () => {
+    const bytes = new Uint8Array(16);
+    bytes.set([0x49, 0x44, 0x33, 0x04]); // "ID3"
+    const health = await inspectAudioBlob(new Blob([bytes]));
+    expect(health.ok).toBe(true);
+    expect(health.header).toContain("ID3");
   });
 });

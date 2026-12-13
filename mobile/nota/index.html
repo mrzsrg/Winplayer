@@ -78,6 +78,12 @@
         <input id="restore" type="file" accept=".zip,application/zip" hidden />
       </div>
 
+      <div class="sheet-actions sheet-actions--diag">
+        <button id="diag" class="clear backup" type="button">
+          Журнал диагностики
+        </button>
+      </div>
+
       <ul id="tracks" class="tracks"></ul>
 
       <p class="sheet-note">
@@ -87,6 +93,31 @@
         Копия ленты сохраняется в «Файлы» и переживает переустановку.
       </p>
     </aside>
+
+    <div id="diag-overlay" class="diag-overlay" hidden>
+      <div
+        class="diag-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Журнал диагностики"
+      >
+        <header class="diag-head">
+          <h2>Журнал</h2>
+          <button id="diag-close" class="sheet-close" type="button" aria-label="Закрыть">
+            ×
+          </button>
+        </header>
+        <pre id="diag-log" class="diag-log"></pre>
+        <div class="diag-actions">
+          <button id="diag-copy" class="clear" type="button">Скопировать</button>
+          <button id="diag-clear" class="clear" type="button">Очистить</button>
+        </div>
+        <p class="sheet-note">
+          Последние события: запуски, импорт и ошибки звука. «Скопировать» —
+          чтобы отправить журнал на анализ.
+        </p>
+      </div>
+    </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 

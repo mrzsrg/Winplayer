@@ -6,6 +6,8 @@
 
 import { unzip, zip, type Unzipped } from "fflate";
 
+import { diagLog } from "./diag";
+
 export interface TrackRecord {
   id: string;
   name: string;
@@ -67,44 +69,158 @@ export interface ImportFailure {
   reason: string;
 }
 
+export interface ImportProgress {
+  /** Сколько файлов уже обработано (успешно или с отказом). */
+  done: number;
+  total: number;
+  /** Имя файла, который только что закончили. */
+  name: string;
+}
+
+/**
+ * Сколько файлов читаем и проверяем одновременно.
+ *
+ * Два — компромисс: чтение из iCloud и проба длительности идут параллельно
+ * (это и есть основное ускорение), но память iOS не переполняется двумя
+ * большими FLAC сразу. Строго последовательный цикл заставлял ждать каждый
+ * файл отдельно, включая таймаут пробы.
+ */
+const IMPORT_CONCURRENCY = 2;
+
 export async function addFiles(
   files: File[],
+  onProgress?: (progress: ImportProgress) => void,
 ): Promise<{ added: TrackRecord[]; rejected: ImportFailure[] }> {
+  // addedAt считается от одного момента, чтобы лента сохранила порядок
+  // выбора файлов, даже если параллельные рабочие закончили вразнобой.
+  const base = Date.now();
+  let done = 0;
+
+  const results = await mapLimit(
+    files,
+    IMPORT_CONCURRENCY,
+    async (file, index) => {
+      const result = await importOne(file, base + index);
+      done += 1;
+      try {
+        onProgress?.({ done, total: files.length, name: file.name });
+      } catch {
+        // Ошибка отрисовки прогресса не должна ломать сам импорт.
+      }
+      return result;
+    },
+  );
+
   const added: TrackRecord[] = [];
   const rejected: ImportFailure[] = [];
-  for (const file of files) {
-    if (!isMediaFile(file)) {
-      rejected.push({ name: file.name, reason: "не аудиофайл" });
-      continue;
+  for (const result of results) {
+    if ("blob" in result) {
+      added.push(result);
+    } else {
+      rejected.push(result);
     }
+  }
+  return { added, rejected };
+}
+
+async function importOne(
+  file: File,
+  addedAt: number,
+): Promise<TrackRecord | ImportFailure> {
+  if (!isMediaFile(file)) {
+    return { name: file.name, reason: "не аудиофайл" };
+  }
+  try {
     // На iOS файл из «Файлов» — часто отложенная ссылка (iCloud-плейсхолдер):
     // blob-ссылка на сам `File` может не открываться ни в <audio>, ни в
     // Web Audio. Читаем содержимое в память и кладём копию — и в ленту,
     // и на проверку длительности. Заодно это чинит известный баг iOS:
     // `File`, переживший перезапуск IndexedDB, может стать пустым.
     const blob = await copyToFileBlob(file);
+    diagLog("info", "импорт: файл прочитан", {
+      name: file.name,
+      size: blob.size,
+      type: blob.type,
+    });
+    if (blob.size === 0) {
+      // Плейсхолдер iCloud: содержимого ещё нет, проба обречена. Повтор
+      // через секунду ничего не изменит — пусть пользователь откроет файл
+      // в «Файлах» и импортирует снова.
+      const reason =
+        "пустой файл — не скачан? Откройте его в «Файлах» и импортируйте снова";
+      diagLog("warn", "импорт: файл пуст", { name: file.name });
+      return { name: file.name, reason };
+    }
     const probe = await probeDuration(blob);
     if (!probe.ok) {
-      rejected.push({ name: file.name, reason: probe.reason });
-      continue;
+      diagLog("warn", "импорт: формат не открылся", {
+        name: file.name,
+        size: blob.size,
+        type: blob.type,
+        reason: probe.reason,
+      });
+      return { name: file.name, reason: probe.reason };
     }
-    added.push({
+    const track: TrackRecord = {
       id: crypto.randomUUID(),
       name: file.name.replace(/\.[^.]+$/, ""),
       blob,
       duration: probe.duration,
-      addedAt: Date.now() + added.length,
+      addedAt,
+    };
+    // Пишем каждый трек сразу: прогресс виден, а убийство приложения
+    // посреди большой пачки больше не обнуляет весь импорт.
+    await putTrack(track);
+    diagLog("info", "импорт: трек добавлен", {
+      name: file.name,
+      size: blob.size,
+      type: blob.type,
+      duration: probe.duration,
+      deferred: probe.deferred,
     });
+    return track;
+  } catch (error) {
+    const reason =
+      error instanceof Error ? error.message : "не удалось прочитать файл";
+    diagLog("error", "импорт: сбой файла", {
+      name: file.name,
+      reason,
+    });
+    return { name: file.name, reason };
   }
-  if (added.length > 0) {
-    const db = await openDatabase();
-    const transaction = db.transaction(STORE, "readwrite");
-    for (const track of added) {
-      transaction.objectStore(STORE).put(track);
-    }
-    await transactionDone(transaction);
-  }
-  return { added, rejected };
+}
+
+async function putTrack(track: TrackRecord): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(STORE, "readwrite");
+  transaction.objectStore(STORE).put(track);
+  await transactionDone(transaction);
+}
+
+/** Выполняет задачи с ограничением параллельности, сохраняя порядок
+ * результатов — иначе лента перемешается местами. */
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  task: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    async () => {
+      while (true) {
+        const index = next;
+        next += 1;
+        if (index >= items.length) {
+          return;
+        }
+        results[index] = await task(items[index], index);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
 }
 
 export async function removeTrack(id: string): Promise<void> {
@@ -417,6 +533,96 @@ async function peekHeader(file: File | Blob): Promise<string> {
   }
 }
 
+export interface BlobHealth {
+  ok: boolean;
+  /** Человекочитаемая причина, если `ok === false`. */
+  reason: string;
+  /** Первые байты в hex — для журнала. */
+  header: string;
+}
+
+/** Проверка идёт на старте приложения, поэтому не должна зависать. */
+const HEAD_TIMEOUT_MS = 2000;
+
+function readHead(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const timer = globalThis.setTimeout(
+      () => reject(new Error("чтение зависло")),
+      HEAD_TIMEOUT_MS,
+    );
+    blob
+      .slice(0, 16)
+      .arrayBuffer()
+      .then(
+        (buffer) => {
+          globalThis.clearTimeout(timer);
+          resolve(buffer);
+        },
+        (error: unknown) => {
+          globalThis.clearTimeout(timer);
+          reject(error);
+        },
+      );
+  });
+}
+
+/**
+ * Проверяет, что содержимое трека действительно читается.
+ *
+ * Ошибка `MEDIA_ERR_SRC_NOT_SUPPORTED` (код 4) на iOS одинаково означает и
+ * «кодек не поддерживается», и «blob из IndexedDB потерял данные». Размер
+ * такой blob может остаться прежним, поэтому одной проверки `size` мало:
+ * читаем первые байты. Пустой ответ, короткое чтение или нули — это потеря
+ * содержимого, а не формат.
+ */
+export async function inspectAudioBlob(blob: Blob): Promise<BlobHealth> {
+  if (blob.size === 0) {
+    return { ok: false, reason: "пуст — содержимое потеряно", header: "" };
+  }
+  let head: Uint8Array;
+  try {
+    head = new Uint8Array(await readHead(blob));
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "содержимое не читается",
+      header: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const header = describeHeader(head);
+  if (head.length < Math.min(16, blob.size)) {
+    return {
+      ok: false,
+      reason: `обрезан (${head.length} из ${blob.size} байт)`,
+      header,
+    };
+  }
+  if (head.every((byte) => byte === 0)) {
+    return { ok: false, reason: "содержимое затёрто (нули)", header };
+  }
+  return { ok: true, reason: "", header };
+}
+
+function describeHeader(bytes: Uint8Array): string {
+  const hex = [...bytes]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join(" ");
+  let ascii = "";
+  for (const byte of bytes) {
+    ascii += byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+  }
+  return `${hex} (${ascii})`;
+}
+
+/**
+ * Столько ждём метаданные при импорте. Локальный Blob уже прочитан в память,
+ * поэтому загрузки тут нет: 4 секунд с запасом хватает, а прежние 10 секунд
+ * на каждый файл превращали импорт пачки в минуты. Если метаданные так и не
+ * пришли, файл всё равно принимается с duration=0 (`deferred`) — это
+ * известное поведение iOS с частью MP3.
+ */
+const PROBE_TIMEOUT_MS = 4000;
+
 /**
  * Длительность файла. `null` — Safari не смогла открыть формат: такой файл
  * в плейлист не берём, иначе он молча стоял бы в ленте.
@@ -436,8 +642,32 @@ interface ProbeResult {
  * берём в ленту с duration=0 (`deferred`), а реальную длительность приложение
  * поправит при первом воспроизведении (`updateDuration`). Отказываем только
  * когда медиаэлемент прямо сообщил об ошибке формата.
+ *
+ * Одна повторная проба: на iOS сбой может быть не связан с форматом — системе
+ * не хватило памяти, и медиаэлемент сдался. Вторая попытка через паузу обычно
+ * проходит. Таймаут метаданных не повторяем: это не ошибка, файл уже принят
+ * как `deferred`, и вторая попытка лишь удвоила бы ожидание.
  */
 function probeDuration(file: File | Blob): Promise<ProbeResult> {
+  return probeOnce(file).then(async (first) => {
+    if (first.ok || first.deferred) {
+      return first;
+    }
+    diagLog("warn", "проба: первая попытка не удалась", {
+      size: file.size,
+      type: file.type,
+      reason: first.reason,
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 1200));
+    const retry = await probeOnce(file);
+    if (retry.ok) {
+      return { ...retry, reason: `первая попытка не удалась: ${first.reason}` };
+    }
+    return retry;
+  });
+}
+
+function probeOnce(file: File | Blob): Promise<ProbeResult> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();
@@ -473,7 +703,7 @@ function probeDuration(file: File | Blob): Promise<ProbeResult> {
           reason: `метаданные не пришли (${header})`,
         }),
       );
-    }, 10_000);
+    }, PROBE_TIMEOUT_MS);
     audio.preload = "auto";
     audio.addEventListener("loadedmetadata", () => {
       const duration = knownDuration();

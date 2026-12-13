@@ -32,6 +32,7 @@ import {
   clearTracks,
   exportLibrary,
   importLibrary,
+  inspectAudioBlob,
   listTracks,
   removeTrack,
   storageUsage,
@@ -41,6 +42,7 @@ import {
 import { SudokuUI } from "./sudoku-ui";
 import { CardsUI } from "./cards-ui";
 import { attachPinchZoom, type PinchZoom } from "./pinch";
+import { describeError, diagClear, diagFormat, diagLog } from "./diag";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
 const REWIND_SPEED = 16;
@@ -91,6 +93,9 @@ export class NotaApp {
   private clearArmed = false;
   private clearTimer = 0;
   private plateTimer = 0;
+  /** Когда приложение ушло в фон: ошибки сразу после возврата — частый
+   * спутник убийства процесса iOS, в журнал это нужно писать. */
+  private lastHiddenAt = 0;
   private sudoku: SudokuUI | null = null;
   private cards: CardsUI | null = null;
   private pinch: PinchZoom | null = null;
@@ -131,9 +136,68 @@ export class NotaApp {
     this.clearButton = must<HTMLButtonElement>("clear");
     this.backupButton = must<HTMLButtonElement>("backup");
     this.engine.onError = (error) => {
+      // Полная картина сбоя уходит в журнал: на iPhone это единственный
+      // способ узнать, почему файл, который «иногда играет», не открылся.
+      const track = this.tracks[this.currentIndex];
+      diagLog("error", "звук: файл не открылся", {
+        track: track?.name,
+        error: describeError(error),
+        reason: audioErrorMessage(error),
+        blobSize: track?.blob.size ?? -1,
+        blobType: track?.blob.type ?? "",
+        readyState: this.engine.element.readyState,
+        networkState: this.engine.element.networkState,
+        backgroundAgoSec: this.lastHiddenAt
+          ? Math.round((Date.now() - this.lastHiddenAt) / 1000)
+          : 0,
+      });
       console.warn("audio", error);
-      this.showToast(`Звук не открылся: ${audioErrorMessage(error)}`);
+      void this.explainAudioError(error, track);
     };
+  }
+
+  /**
+   * Уточняет причину медиаошибки. Код 4 на iOS одинаково означает «кодек не
+   * поддерживается» и «blob в IndexedDB потерял содержимое»; проверяем байты,
+   * чтобы не пугать пользователя форматом файла, который просто стёрся.
+   */
+  private async explainAudioError(
+    error: unknown,
+    track: TrackRecord | undefined,
+  ): Promise<void> {
+    if (
+      track &&
+      typeof MediaError !== "undefined" &&
+      error instanceof MediaError &&
+      (error.code === 3 || error.code === 4)
+    ) {
+      const health = await inspectAudioBlob(track.blob);
+      if (!health.ok) {
+        diagLog("error", "звук: содержимое трека потеряно", {
+          track: track.name,
+          id: track.id,
+          reason: health.reason,
+          header: health.header,
+        });
+        this.showToast(
+          `Файл «${track.name}» ${health.reason}: удалите его и восстановите из копии`,
+        );
+        return;
+      }
+      diagLog("warn", "звук: файл читается, формат не открылся", {
+        track: track.name,
+        id: track.id,
+        header: health.header,
+        code: error.code,
+      });
+      this.showToast(
+        `Звук не открылся: ${audioErrorMessage(error)} — файл читается, вероятно, кодек. Журнал — в шторке`,
+      );
+      return;
+    }
+    this.showToast(
+      `Звук не открылся: ${audioErrorMessage(error)}. Подробности — в «Журнале»`,
+    );
   }
 
   async start(): Promise<void> {
@@ -164,6 +228,18 @@ export class NotaApp {
     new ResizeObserver(() => this.resize()).observe(this.deck);
     document.addEventListener("visibilitychange", () => {
       this.lastFrame = 0;
+      // iOS часто убивает приложение в фоне: журнал отмечает границу, и
+      // потом видно, случился ли сбой сразу после возврата из фона —
+      // тогда blob в IndexedDB мог вернуться пустым.
+      if (document.hidden) {
+        this.lastHiddenAt = Date.now();
+        diagLog("info", "приложение свёрнуто");
+      } else if (this.lastHiddenAt !== 0) {
+        diagLog("info", "приложение раскрыто", {
+          awaySec: Math.round((Date.now() - this.lastHiddenAt) / 1000),
+        });
+        this.lastHiddenAt = 0;
+      }
       // iOS подвешивает Web Audio-граф при сворачивании: возвращаясь на
       // страницу, поднимаем контекст, иначе звук не оживёт снова.
       if (!document.hidden) {
@@ -206,6 +282,14 @@ export class NotaApp {
     this.backupButton.addEventListener("click", () => void this.saveBackup());
     this.restoreInput.addEventListener("change", () => void this.restoreBackup());
     this.clearButton.addEventListener("click", () => void this.clearLibrary());
+    must("diag").addEventListener("click", () => this.openDiag());
+    must("diag-close").addEventListener("click", () => this.closeDiag());
+    must("diag-copy").addEventListener("click", () => void this.copyDiag());
+    must("diag-clear").addEventListener("click", () => {
+      diagClear();
+      this.renderDiag();
+      this.showToast("Журнал очищен");
+    });
     document.addEventListener("keydown", (event) => this.onKey(event));
   }
 
@@ -575,7 +659,24 @@ export class NotaApp {
       const index = this.tracks.findIndex((track) => track.id === saved);
       this.currentIndex = index >= 0 ? index : 0;
       this.state.hasTracks = true;
-      this.engine.load(this.urlFor(this.tracks[this.currentIndex]), false);
+      const track = this.tracks[this.currentIndex];
+      // Проверяем не только размер, но и первые байты: «мёртвый» blob из
+      // IndexedDB может сохранять прежний size. Без этого Safari сообщила бы
+      // «формат не поддерживается» о файле, который просто потерялся.
+      const health = await inspectAudioBlob(track.blob);
+      if (health.ok) {
+        this.engine.load(this.urlFor(track), false);
+      } else {
+        diagLog("error", "лента: трек потерян", {
+          track: track.name,
+          id: track.id,
+          reason: health.reason,
+          header: health.header,
+        });
+        this.showToast(
+          `Файл «${track.name}» ${health.reason}: удалите его и восстановите из копии`,
+        );
+      }
     } else {
       this.currentIndex = 0;
       this.state.hasTracks = false;
@@ -590,25 +691,41 @@ export class NotaApp {
     if (files.length === 0) {
       return;
     }
-    this.showToast("Читаю файлы…");
+    this.showToast(`Читаю файлы… 0 из ${files.length}`);
     const had = this.tracks.length;
-    const result = await addFiles(files);
-    await this.reloadLibrary(had);
-    if (result.rejected.length > 0) {
-      const first = result.rejected[0];
-      const more =
-        result.rejected.length > 1
-          ? ` (и ещё ${result.rejected.length - 1})`
-          : "";
+    try {
+      // Каждый трек сохраняется сразу, поэтому прогресс честный: если iOS
+      // оборвёт приложение, уже добавленные файлы останутся в памяти.
+      const result = await addFiles(files, ({ done, total, name }) => {
+        const suffix = total > 1 ? ` · ${name}` : "";
+        this.showToast(`Читаю файлы… ${done} из ${total}${suffix}`);
+      });
+      await this.reloadLibrary(had);
+      if (result.rejected.length > 0) {
+        const first = result.rejected[0];
+        const more =
+          result.rejected.length > 1
+            ? ` (и ещё ${result.rejected.length - 1})`
+            : "";
+        this.showToast(
+          `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
+        );
+      } else if (result.added.some((track) => track.duration === 0)) {
+        this.showToast(
+          "Добавлено. Длительность части треков уточнится при воспроизведении",
+        );
+      } else {
+        this.showToast(`Добавлено треков: ${result.added.length}`);
+      }
+    } catch (error) {
+      // Часть пачки уже могла сохраниться — подхватываем её, а не теряем.
+      diagLog("error", "импорт: прерван", {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      await this.reloadLibrary(had);
       this.showToast(
-        `Не открыт: ${first.name} — ${first.reason}${more}. Подробности в консоли.`,
+        "Импорт прерван — уже добавленные треки сохранены, повторите остальные",
       );
-    } else if (result.added.some((track) => track.duration === 0)) {
-      this.showToast(
-        "Добавлено. Длительность части треков уточнится при воспроизведении",
-      );
-    } else {
-      this.showToast(`Добавлено треков: ${result.added.length}`);
     }
   }
 
@@ -832,7 +949,13 @@ export class NotaApp {
     } catch {
       // необязательно
     }
-    this.engine.load(this.urlForCurrent(), autoplay);
+    const url = this.urlForCurrent();
+    if (url === "") {
+      this.showToast(
+        "Файл пуст — iOS сбросила память приложения. Удалите трек и импортируйте заново",
+      );
+    }
+    this.engine.load(url, autoplay);
     this.updateMediaSession();
     this.syncPlaybackState();
     this.updatePlate();
@@ -843,7 +966,12 @@ export class NotaApp {
     if (!this.state.hasTracks || !this.tracks[this.currentIndex]) {
       return;
     }
-    this.engine.load(this.urlForCurrent(), true);
+    const url = this.urlForCurrent();
+    if (url === "") {
+      this.showToast("Файл пуст — импортируйте трек заново");
+      return;
+    }
+    this.engine.load(url, true);
     this.updateMediaSession();
     this.updatePlate();
   }
@@ -910,6 +1038,13 @@ export class NotaApp {
   }
 
   private urlFor(track: TrackRecord): string {
+    // После убийства приложения iOS в фоне blob в IndexedDB может вернуться
+    // пустым (известный баг WebKit). Такой файл не проиграется: лучше
+    // сказать прямо, чем рапортовать «формат не поддерживается».
+    if (track.blob.size === 0) {
+      diagLog("error", "лента: файл пуст", { track: track.name, id: track.id });
+      return "";
+    }
     const cached = this.urls.get(track.id);
     if (cached) {
       return cached;
@@ -1370,6 +1505,47 @@ export class NotaApp {
       // необязательно
     }
     window.setTimeout(() => this.openSheet(), 700);
+  }
+
+  // ── Журнал диагностики ────────────────────────────────────────────────
+
+  private openDiag(): void {
+    this.renderDiag();
+    must("diag-overlay").hidden = false;
+  }
+
+  private closeDiag(): void {
+    must("diag-overlay").hidden = true;
+  }
+
+  private renderDiag(): void {
+    const log = diagFormat();
+    must<HTMLElement>("diag-log").textContent = log || "Журнал пуст";
+  }
+
+  /** Копирует журнал в буфер обмена, чтобы отправить на анализ. */
+  private async copyDiag(): Promise<void> {
+    const text = diagFormat();
+    try {
+      await navigator.clipboard.writeText(text);
+      this.showToast("Журнал скопирован");
+    } catch {
+      // Safari изредка отказывает в буфере обмена: запасной вариант —
+      // временный textarea и выделение.
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.focus();
+      area.select();
+      area.setSelectionRange(0, text.length);
+      const copied = document.execCommand("copy");
+      area.remove();
+      this.showToast(
+        copied ? "Журнал скопирован" : "Не удалось скопировать — сфотографируйте журнал",
+      );
+    }
   }
 
   private showToast(text: string): void {

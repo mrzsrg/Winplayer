@@ -524,6 +524,83 @@ html.deck-zoomed body {
   transform: translate(-50%, 0);
 }
 
+/* Журнал диагностики: последние события в localStorage. На iPhone
+   отладчик не подключишь, поэтому журнал — единственный способ узнать,
+   почему файл, который «иногда играет», не открылся. */
+.diag-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(5, 4, 3, 0.7);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+}
+
+.diag-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: 84dvh;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background:
+    linear-gradient(180deg, rgba(255, 236, 205, 0.055), transparent 30%),
+    var(--ink-soft);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+}
+
+.diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.diag-head h2 {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.diag-log {
+  flex: 1;
+  min-height: 140px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--muted);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-overflow-scrolling: touch;
+}
+
+.diag-actions {
+  display: flex;
+  gap: 9px;
+  margin-top: 12px;
+}
+
+.diag-actions .clear {
+  flex: 1;
+}
+
 /* Полоска «есть новая версия»: service worker не подменяет приложение
    посреди игры, пока пользователь сам не нажмёт «Обновить». */
 .update-banner {

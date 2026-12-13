@@ -3,6 +3,7 @@
 import "./style.css";
 import { NotaApp } from "./app";
 import { requestPersistentStorage } from "./library";
+import { diagBoot, diagLog } from "./diag";
 
 let updateBannerShown = false;
 
@@ -83,6 +84,10 @@ async function setupServiceWorker(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  // Первая строка журнала каждой сессии: по ней видно, что iOS убила
+  // приложение в фоне и оно открылось заново.
+  diagBoot();
+
   // Регистрируем service worker сразу, не дожидаясь деки: иначе на первом
   // запуске пользователь может закрыть приложение раньше, чем весь кэш
   // скачается, и офлайн-версия останется неполной.
@@ -105,6 +110,9 @@ async function boot(): Promise<void> {
 }
 
 void boot().catch((error: unknown) => {
+  diagLog("error", "сбой запуска", {
+    message: error instanceof Error ? error.message : String(error),
+  });
   console.error("nota", error);
   const overlay = document.getElementById("boot");
   if (overlay) {

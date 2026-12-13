@@ -7,6 +7,8 @@
 //! Цепочка: element → high shelf 2 кГц (кривая СШП) → splitter →
 //! GainNode каналов I/II → анализаторы VU → merger → выход.
 
+import { describeError, diagLog } from "./diag";
+
 export type EffectName = "pressed" | "stop" | "on_powered_btn" | "off_powered_btn";
 
 const EFFECT_FILES: EffectName[] = [
@@ -62,9 +64,22 @@ export class AudioEngine {
     element.setAttribute("playsinline", "");
     element.setAttribute("webkit-playsinline", "");
     element.addEventListener("error", () => {
-      if (element.error) {
-        this.onError?.(element.error);
+      const mediaError = element.error;
+      if (!mediaError) {
+        return;
       }
+      // При быстром переключении треков ошибка может прийти от прежнего
+      // файла: элемент уже перешёл на новый src. Сообщить о ней — значит
+      // напугать пользователя «форматом» у файла, который играет нормально.
+      if (this.currentUrl !== null && element.currentSrc !== this.currentUrl) {
+        diagLog("warn", "звук: ошибка старого файла пропущена", {
+          code: mediaError.code,
+          currentSrc: element.currentSrc,
+          expected: this.currentUrl,
+        });
+        return;
+      }
+      this.onError?.(mediaError);
     });
     this.element = element;
     this.rewind = new Audio("./sfx/rewind.mp3");
@@ -93,46 +108,54 @@ export class AudioEngine {
         (window as unknown as { webkitAudioContext?: typeof AudioContext })
           .webkitAudioContext;
       if (!Ctor) {
+        diagLog("warn", "звук: Web Audio недоступен — без СШП и метра");
         return;
       }
-      const context = new Ctor({ latencyHint: "interactive" });
-      const source = context.createMediaElementSource(this.element);
-      const filter = context.createBiquadFilter();
-      filter.type = "highshelf";
-      filter.frequency.value = NOISE_SHELF_HZ;
-      filter.gain.value = 0;
-      const splitter = context.createChannelSplitter(2);
-      const merger = context.createChannelMerger(2);
-      const left = context.createGain();
-      const right = context.createGain();
-      const analyserLeft = context.createAnalyser();
-      const analyserRight = context.createAnalyser();
-      analyserLeft.fftSize = 2048;
-      analyserRight.fftSize = 2048;
-      source.connect(filter);
-      filter.connect(splitter);
-      splitter.connect(left, 0);
-      splitter.connect(right, 1);
-      left.connect(analyserLeft);
-      right.connect(analyserRight);
-      analyserLeft.connect(merger, 0, 0);
-      analyserRight.connect(merger, 0, 1);
-      merger.connect(context.destination);
-      this.context = context;
-      this.filter = filter;
-      this.gains = [left, right];
-      this.analysers = [analyserLeft, analyserRight];
-      this.buffers = [
-        new Float32Array(analyserLeft.fftSize),
-        new Float32Array(analyserRight.fftSize),
-      ];
-      this.applyGains();
-      this.applyNoise();
-      // Готовим бесшовный луп перемотки заранее: decodeAudioData работает
-      // и без запущенного контекста, а к первому нажатию FF/REW WAV уже будет.
-      void this.buildSeamlessRewind();
+      try {
+        const context = new Ctor({ latencyHint: "interactive" });
+        const source = context.createMediaElementSource(this.element);
+        const filter = context.createBiquadFilter();
+        filter.type = "highshelf";
+        filter.frequency.value = NOISE_SHELF_HZ;
+        filter.gain.value = 0;
+        const splitter = context.createChannelSplitter(2);
+        const merger = context.createChannelMerger(2);
+        const left = context.createGain();
+        const right = context.createGain();
+        const analyserLeft = context.createAnalyser();
+        const analyserRight = context.createAnalyser();
+        analyserLeft.fftSize = 2048;
+        analyserRight.fftSize = 2048;
+        source.connect(filter);
+        filter.connect(splitter);
+        splitter.connect(left, 0);
+        splitter.connect(right, 1);
+        left.connect(analyserLeft);
+        right.connect(analyserRight);
+        analyserLeft.connect(merger, 0, 0);
+        analyserRight.connect(merger, 0, 1);
+        merger.connect(context.destination);
+        this.context = context;
+        this.filter = filter;
+        this.gains = [left, right];
+        this.analysers = [analyserLeft, analyserRight];
+        this.buffers = [
+          new Float32Array(analyserLeft.fftSize),
+          new Float32Array(analyserRight.fftSize),
+        ];
+        this.applyGains();
+        this.applyNoise();
+        // Готовим бесшовный луп перемотки заранее: decodeAudioData работает
+        // и без запущенного контекста, а к первому нажатию FF/REW WAV уже будет.
+        void this.buildSeamlessRewind();
+      } catch (error) {
+        // На iOS граф может не построениться при нехватке памяти. Дека
+        // продолжает работать: звук идёт напрямую через элемент.
+        diagLog("error", "звук: граф не построен", describeError(error));
+        this.context = null;
+      }
     }
-    void this.context.resume();
+    void this.context?.resume();
   }
 
   get ready(): boolean {
@@ -160,13 +183,24 @@ export class AudioEngine {
     }
   }
 
-  /** Загружает трек; `url` — blob-ссылка, созданная библиотекой. */
+  /** Загружает трек; `url` — blob-ссылка, созданная библиотекой. Пустой
+   * `url` сбрасывает элемент: лента пуста или файл повреждён. */
   load(url: string, autoplay: boolean): void {
     this.unlock();
+    if (url === "") {
+      // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
+      if (this.currentUrl !== null) {
+        this.currentUrl = null;
+        this.element.removeAttribute("src");
+        this.element.load();
+      }
+      return;
+    }
     if (this.currentUrl !== url) {
       this.currentUrl = url;
       this.element.src = url;
       this.element.load();
+      diagLog("info", "звук: трек загружен", { url });
       // Как в wp-audio: старые показания индикаторов не должны «залипать».
       this.meter = [0, 0];
       this.meterTime = 0;
@@ -182,7 +216,10 @@ export class AudioEngine {
     this.unlock();
     const promise = this.element.play();
     if (promise) {
-      promise.catch((error: unknown) => this.onError?.(error));
+      promise.catch((error: unknown) => {
+        diagLog("warn", "звук: воспроизведение отклонено", describeError(error));
+        this.onError?.(error);
+      });
     }
   }
 
