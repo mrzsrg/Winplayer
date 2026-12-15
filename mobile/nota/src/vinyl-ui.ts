@@ -297,7 +297,9 @@ export function buildVinyl(
     element.style.left = pxX(spec.rect[0]);
     element.style.top = pxY(spec.rect[1]);
     element.style.width = pxX(spec.rect[2]);
-    element.style.height = pxX(spec.rect[3]);
+    // Высота — через pxY (доля от ВЫСОТЫ полотна). pxX делил бы на ширину
+    // (2498 вместо 1940), и кнопки выходили сплюснутыми — не как в PSD.
+    element.style.height = pxY(spec.rect[3]);
     // Слои всех состояний сразу: hover у винила совпадает с normal, поэтому
     // обычно получается два слоя.
     const images: Record<string, HTMLImageElement> = {};

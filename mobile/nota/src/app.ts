@@ -123,6 +123,8 @@ export class NotaApp {
   private sudoku: SudokuUI | null = null;
   private cards: CardsUI | null = null;
   private pinch: PinchZoom | null = null;
+  /** Щипок окна «винил»: отдельный от деки «Ноты». */
+  private vinylPinch: PinchZoom | null = null;
   private pendingBackup: { blob: Blob; name: string } | null = null;
 
   private readonly appEl: HTMLElement;
@@ -366,10 +368,17 @@ export class NotaApp {
     window.setTimeout(() => this.boot.remove(), 450);
     this.refs.root.classList.add("ready");
     // Щипок считаем сами: standalone-PWA на iOS не умеет системный зум.
+    // Каждое окно зумится только само: щипок на «виниле» не трогает деку
+    // «Ноты» (и наоборот) — иначе увеличенная скрытая страница «вылезала»
+    // бы из-за карусели поверх соседнего окна.
+    const gameClosed = () =>
+      !this.appEl.classList.contains("sudoku-open") &&
+      !this.appEl.classList.contains("cards-open");
     this.pinch = attachPinchZoom(this.appEl, this.deck, {
-      enabled: () =>
-        !this.appEl.classList.contains("sudoku-open") &&
-        !this.appEl.classList.contains("cards-open"),
+      enabled: () => this.activeWindow === "nota" && gameClosed(),
+    });
+    this.vinylPinch = attachPinchZoom(this.appEl, this.vinylRefs.root, {
+      enabled: () => this.activeWindow === "vinyl" && gameClosed(),
     });
     this.resize();
     window.addEventListener("resize", () => this.resize());
@@ -589,10 +598,13 @@ export class NotaApp {
 
   // ── Механика ───────────────────────────────────────────────────────────
 
-  private onAction(action: NotaAction): void {
+  private onAction(action: NotaAction, playSound = true): void {
     this.engine.unlock();
     const press = notaApply(this.state, action);
-    this.playPressSounds(press);
+    // Звуки нажатий — механика деки «Ноты»; кнопки «винила» молчат.
+    if (playSound) {
+      this.playPressSounds(press);
+    }
     // key:one — самая левая маленькая клавиша под индикаторами VU — кнопка
     // вызова встроенного судоку. Как в настоящем механизме: клавиша отпружинивает
     // и щёлкает, но само действие принадлежит игре, а не магнитофону.
@@ -630,6 +642,7 @@ export class NotaApp {
     // Перед ужатием деки возвращаем её к 1:1, иначе увеличенная дека
     // заняла бы половину экрана судоку.
     this.pinch?.reset();
+    this.vinylPinch?.reset();
     this.cards?.minimize();
     if (!this.sudoku) {
       this.sudoku = new SudokuUI(this.appEl);
@@ -640,6 +653,7 @@ export class NotaApp {
   /** Открыть карточные игры (вызов — клавиша key:two, соседняя с судоку). */
   private openCards(): void {
     this.pinch?.reset();
+    this.vinylPinch?.reset();
     this.sudoku?.minimize();
     if (!this.cards) {
       this.cards = new CardsUI(this.appEl);
@@ -684,7 +698,10 @@ export class NotaApp {
     }
     this.activeWindow = next;
     this.updateWindowDots();
+    // Уходящее окно возвращаем к 1:1: иначе его зум и класс deck-zoomed
+    // «залипают» и мешают соседнему окну (скрытая страница остаётся в DOM).
     if (next === "vinyl") {
+      this.pinch?.reset();
       // Вход при уже идущей музыке: тонарм и диск встают на место
       // мгновенно (vinyl_snap_mechanics в Windows-версии).
       this.syncVinyl(true);
@@ -692,6 +709,7 @@ export class NotaApp {
       this.engine.setPitch(this.vinylMech.pitchFactor());
       diagLog("info", "окно: винил");
     } else {
+      this.vinylPinch?.reset();
       this.engine.setVinylMode(false);
       if (this.vinylPendingStart) {
         // Окно закрыли, а запуск запрошен: звук начинается сразу.
@@ -754,22 +772,24 @@ export class NotaApp {
    * «Ноты»; Play запрошивает старт по касанию иглы. */
   private onVinylAction(action: VinylAction): void {
     this.engine.unlock();
+    // Кнопки «винила» не издают звуков нажатий деки «Ноты» (playSound=false):
+    // механика клинков принадлежит «ноте», а не проигрывателю.
     switch (action) {
       case "power":
-        this.onAction("power");
+        this.onAction("power", false);
         break;
       case "prev":
-        this.onAction("prev");
+        this.onAction("prev", false);
         break;
       case "next":
-        this.onAction("next");
+        this.onAction("next", false);
         break;
       case "stop":
-        this.onAction("stop");
+        this.onAction("stop", false);
         break;
       case "play": {
         if (this.isPlaying()) {
-          this.onAction("pause");
+          this.onAction("pause", false);
           return;
         }
         const ready =
@@ -777,18 +797,17 @@ export class NotaApp {
           this.state.hasTracks &&
           Boolean(this.tracks[this.currentIndex]);
         if (!ready) {
-          // Нет питания или пуста лента: обычная кнопка (защёлка без звука).
-          this.onAction("play");
+          // Нет питания или пуста лента: обычная кнопка (защёлка).
+          this.onAction("play", false);
           return;
         }
         if (this.vinylPendingStart || this.vinylMech.tonearmCue) {
           return; // Запуск уже запрошен — ждём касания иглы.
         }
         this.finishRewind();
-        const press = notaApply(this.state, "play");
-        this.playPressSounds(press);
+        notaApply(this.state, "play");
         // Звук начнётся, только когда тонарм сядет на пластинку
-        // (cue_vinyl_start в wp-app).
+        // (cue_vinyl_start в wp-app); звуков нажатия здесь нет.
         this.vinylMech.cue();
         this.vinylPendingStart = true;
         this.syncPlaybackState();
