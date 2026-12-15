@@ -329,11 +329,11 @@ export function buildVinyl(
   // ── Зоны захвата регуляторов ────────────────────────────────────────────
   const strobeZone = hitZone(rects.strobeKnob, "Темп (строуб)");
   root.append(strobeZone);
-  attachPitch(strobeZone, window_, callbacks);
+  attachPitch(strobeZone, root, callbacks);
 
   const volumeZone = hitZone(rects.volumeZone, "Громкость");
   root.append(volumeZone);
-  attachVolume(volumeZone, window_, callbacks);
+  attachVolume(volumeZone, root, callbacks);
 
   // ── Ссылки и обновления ─────────────────────────────────────────────────
   const refs: VinylRefs = {
@@ -470,12 +470,16 @@ function setButtonLayer(ref: VinylButtonRef, name: string): void {
  * захвата (как регуляторы «Ноты», но отсчёт от граббера). */
 function attachPitch(
   zone: HTMLDivElement,
-  windowEl: HTMLDivElement,
+  root: HTMLDivElement,
   callbacks: VinylCallbacks,
 ): void {
   let dragging = false;
   let startY = 0;
   let startLevel = 0.5;
+  // Design-единиц на пиксель экрана: считается по трансформированному корню
+  // (его `getBoundingClientRect` включает щипок-зум), поэтому при увеличении
+  // деки ручка не начинает «улетать» от пальца.
+  let designPerPixel = 1;
 
   zone.addEventListener("pointerdown", (event) => {
     event.preventDefault();
@@ -483,6 +487,7 @@ function attachPitch(
     dragging = true;
     zone.classList.add("dragging");
     startY = event.clientY;
+    designPerPixel = W / Math.max(1, root.getBoundingClientRect().width);
     // Отсчёт от текущего положения ручки (её хранит приложение).
     startLevel = callbacks.getPitchLevel();
   });
@@ -491,8 +496,6 @@ function attachPitch(
     if (!dragging) {
       return;
     }
-    const width = windowEl.clientWidth || 1;
-    const designPerPixel = W / width;
     const dyDesign = (startY - event.clientY) * designPerPixel * PITCH_TOUCH_GAIN;
     callbacks.onPitch(vinylPitchDragLevel(startLevel, dyDesign), true);
   });
@@ -517,27 +520,32 @@ function attachPitch(
  * `vinyl_volume_to` в Windows-версии). */
 function attachVolume(
   zone: HTMLDivElement,
-  windowEl: HTMLDivElement,
+  root: HTMLDivElement,
   callbacks: VinylCallbacks,
 ): void {
   let dragging = false;
-  let rect: DOMRect | null = null;
+  // Верх и масштаб полотна в координатах экрана: снимаются в момент захвата
+  // с трансформированного корня, поэтому абсолютная привязка к Y работает и
+  // на увеличенной щипком деке (иначе бегунок прыгал бы мимо пальца).
+  let top = 0;
+  let scale = 1;
 
   zone.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     zone.setPointerCapture(event.pointerId);
     dragging = true;
     zone.classList.add("dragging");
-    rect = windowEl.getBoundingClientRect();
+    const rect = root.getBoundingClientRect();
+    top = rect.top;
+    scale = Math.max(1, rect.width) / W;
     move(event.clientY);
   });
 
   const move = (clientY: number) => {
-    if (!dragging || !rect) {
+    if (!dragging) {
       return;
     }
-    const scale = rect.width / W;
-    const yDesign = (clientY - rect.top) / scale;
+    const yDesign = (clientY - top) / scale;
     callbacks.onVolume(vinylVolumeLevel(yDesign), true);
   };
 
@@ -552,11 +560,8 @@ function attachVolume(
     if (zone.hasPointerCapture(event.pointerId)) {
       zone.releasePointerCapture(event.pointerId);
     }
-    if (rect) {
-      const scale = rect.width / W;
-      const yDesign = (event.clientY - rect.top) / scale;
-      callbacks.onVolume(vinylVolumeLevel(yDesign), false);
-    }
+    const yDesign = (event.clientY - top) / scale;
+    callbacks.onVolume(vinylVolumeLevel(yDesign), false);
   };
   zone.addEventListener("pointerup", finish);
   zone.addEventListener("pointercancel", finish);
