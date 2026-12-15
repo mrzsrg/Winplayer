@@ -442,6 +442,10 @@ function attachKnob(
   let startLevel = 0;
   let dragging = false;
 
+  // Ручка тянется вертикально сама, и свайп окна, и панорама увеличенной
+  // деки с неё не начинаются: `data-noswipe` читают windows.ts и pinch.ts.
+  element.dataset.noswipe = "1";
+
   element.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     element.setPointerCapture(event.pointerId);

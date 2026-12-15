@@ -12,6 +12,7 @@ import layoutJson from "./generated/vinyl-layout.json";
 import {
   VINYL_HOLD_DELAY_MS,
   VINYL_TONEARM_ON_ANGLE,
+  vinylButtonLit,
   vinylPitchAngle,
   vinylPitchDragLevel,
   vinylVolumeLevel,
@@ -396,24 +397,15 @@ export function buildVinyl(
   return refs;
 }
 
-/** Лампочки подсветки: правило `button_lit` из Windows-версии. На выключенном
- * приборе горит только лампа самой кнопки питания; при включённом — кнопка
- * питания, идущее воспроизведение и нажатая кнопка. */
+/** Лампочки подсветки: правило `button_lit` из Windows-версии (см.
+ * `vinylButtonLit`). На выключенном приборе индикация обесточена, поэтому
+ * раньше всех гаснет лампа PLAY, а кнопка питания светится только под пальцем. */
 function refreshLamps(
   buttons: VinylButtonRef[],
   state: VinylState,
 ): void {
   for (const button of buttons) {
-    let lit = false;
-    if (!state.powerOn) {
-      lit = button.spec.action === "power";
-    } else if (button.held) {
-      lit = true;
-    } else if (button.spec.action === "power") {
-      lit = true;
-    } else if (button.spec.action === "play") {
-      lit = state.playing;
-    }
+    const lit = vinylButtonLit(button.spec.action, state, button.held);
     button.lamp.style.display = lit ? "" : "none";
   }
 }

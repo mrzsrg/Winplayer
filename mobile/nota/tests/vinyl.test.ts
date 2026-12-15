@@ -22,6 +22,7 @@ import {
   VINYL_TONEARM_ON_ANGLE,
   VINYL_VOLUME_THUMB,
   VinylMechanics,
+  vinylButtonLit,
   vinylPitchAngle,
   vinylPitchDragLevel,
   vinylPitchFactor,
@@ -238,5 +239,42 @@ describe("раскладка vinyl-layout.json", () => {
       );
       expect(existsSync(file), `нет спрайта ${name}`).toBe(true);
     }
+  });
+});
+
+describe("лампочки подсветки кнопок (button_lit в pointer.rs)", () => {
+  const on = { powerOn: true, playing: true };
+  const off = { powerOn: false, playing: false };
+
+  it("на выключенном приборе индикация не горит", () => {
+    // Раньше лампа питания горела всегда, и выключенный «винил» выглядел
+    // включённым.
+    expect(vinylButtonLit("power", off)).toBe(false);
+    expect(vinylButtonLit("play", off)).toBe(false);
+    expect(vinylButtonLit("prev", off)).toBe(false);
+    expect(vinylButtonLit("next", off)).toBe(false);
+    expect(vinylButtonLit("stop", off)).toBe(false);
+  });
+
+  it("под пальцем кнопка питания светится и на выключенном приборе", () => {
+    expect(vinylButtonLit("power", off, true)).toBe(true);
+    // Остальные кнопки обесточены даже при нажатии.
+    expect(vinylButtonLit("play", off, true)).toBe(false);
+  });
+
+  it("на включённом приборе горит питание и идущее воспроизведение", () => {
+    expect(vinylButtonLit("power", on)).toBe(true);
+    expect(vinylButtonLit("play", on)).toBe(true);
+    // Prev/Next/Stop — только отклик на нажатие, своих состояний у них нет.
+    expect(vinylButtonLit("prev", on)).toBe(false);
+    expect(vinylButtonLit("stop", on)).toBe(false);
+  });
+
+  it("пауза гасит лампу PLAY, но питание остаётся", () => {
+    const paused = { powerOn: true, playing: false };
+    expect(vinylButtonLit("play", paused)).toBe(false);
+    expect(vinylButtonLit("power", paused)).toBe(true);
+    // Любая нажатая кнопка на включённом приборе загорается.
+    expect(vinylButtonLit("stop", paused, true)).toBe(true);
   });
 });

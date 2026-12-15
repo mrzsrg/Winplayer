@@ -18,6 +18,7 @@ import {
   type VinylRefs,
 } from "./vinyl-ui";
 import {
+  VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_TIMELINE_SPEED,
   VinylMechanics,
   vinylPrevTarget,
@@ -122,6 +123,11 @@ export class NotaApp {
     speed: number;
     silent: boolean;
   } | null = null;
+  /** Удержание NEXT/PREV на «виниле» при идущем звуке: как `seek_hold` в
+   * wp-app, позиция переставляется шагами, а воспроизведение не глушится. */
+  private vinylSeekLive = false;
+  /** Накопитель шага живой перемотки, секунды (см. `tickRewind`). */
+  private vinylSeekClock = 0;
   private readonly urls = new Map<string, string>();
   /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
    * должна запускать его несколько раз одновременно. */
@@ -931,9 +937,10 @@ export class NotaApp {
     this.select(this.currentIndex - 1, this.isPlaying());
   }
 
-  /** Удержание NEXT/PREV на «виниле»: лента едет молча, пока кнопка нажата
-   * (`HoldRepeat`/`seek_hold` в wp-app). Шум перемотки не включается: на
-   * пластинке перематывают рукой, а не кнопкой деки «Ноты». */
+  /** Удержание NEXT/PREV на «виниле»: лента едет, пока кнопка нажата
+   * (`HoldRepeat`/`seek_hold` в wp-app). Если трек играл, звук не глушится —
+   * позиция переставляется шагами, и слышно, как пластинка «проезжает»
+   * вперёд или назад; на паузе перемотка молчаливая, как у деки «Ноты». */
   private onVinylSeekHold(action: "prev" | "next", active: boolean): void {
     this.engine.unlock();
     if (!active) {
@@ -949,7 +956,13 @@ export class NotaApp {
       return;
     }
     this.cancelVinylPendingStart();
-    this.engine.pause();
+    // `seek_hold_to` в Windows ставит позицию в работающий декодер: пауза
+    // только там, где её и так слышно не было.
+    this.vinylSeekLive = this.isPlaying();
+    this.vinylSeekClock = 0;
+    if (!this.vinylSeekLive) {
+      this.engine.pause();
+    }
     this.rewind = {
       dir: action === "next" ? 1 : -1,
       position: this.timelinePosition(),
@@ -960,22 +973,29 @@ export class NotaApp {
     this.refreshVinyl();
   }
 
-  /** Конец удержания: позиция применяется одним seek-ом, звук возвращается,
-   * если он играл. Как `finishRewind`, но без остановки шума перемотки. */
+  /** Конец удержания: звук продолжает с точки перемотки, если он играл. */
   private endVinylSeek(): void {
     const rewind = this.rewind;
     if (!rewind || !rewind.silent) {
       return;
     }
+    const live = this.vinylSeekLive;
     const wasPlaying = this.isPlaying();
     const position = this.finishRewind();
     if (position === null) {
       return;
     }
-    this.engine.load(this.urlForCurrent(), false, this.currentName());
-    this.engine.seek(position);
-    if (wasPlaying) {
-      this.startCurrent();
+    if (live && wasPlaying) {
+      // Звук уже ехал за лентой (на границе трек мог смениться) — досылаем
+      // точную позицию и продолжаем: перезагружать трек незачем.
+      this.engine.seek(position);
+      this.engine.play();
+    } else {
+      this.engine.load(this.urlForCurrent(), false, this.currentName());
+      this.engine.seek(position);
+      if (wasPlaying) {
+        this.startCurrent();
+      }
     }
     this.updatePlate();
     this.kick();
@@ -1126,6 +1146,11 @@ export class NotaApp {
   private finishRewind(): number | null {
     const rewind = this.rewind;
     this.rewind = null;
+    // Смена трека на живой перемотке должна продолжить воспроизведение —
+    // как `open_entry(index, was_playing)` в `seek_hold_change_track`.
+    const live = this.vinylSeekLive;
+    this.vinylSeekLive = false;
+    this.vinylSeekClock = 0;
     if (rewind && !rewind.silent) {
       this.engine.stopRewind();
     }
@@ -1134,7 +1159,7 @@ export class NotaApp {
     }
     const [index, local] = this.splitPosition(rewind.position);
     if (index !== this.currentIndex) {
-      this.select(index, false);
+      this.select(index, live);
     }
     // Как `cancel_nota_rewind`: снятая перемотка оставляет деку на позиции
     // ленты, чтобы Stop → Play продолжил с того же места.
@@ -1156,17 +1181,39 @@ export class NotaApp {
       0,
       total,
     );
-    const [index] = this.splitPosition(rewind.position);
+    const [index, local] = this.splitPosition(rewind.position);
+    const live = rewind.silent && this.vinylSeekLive;
     if (index !== this.currentIndex) {
-      this.select(index, false);
+      // На границе трека перемотка не останавливается (`seek_hold` в
+      // playback.rs): NEXT открывает следующий трек и продолжает движение
+      // от его начала, PREV — предыдущий и продолжает от его конца.
+      this.select(index, live);
+      if (live) {
+        this.vinylSeekClock = 0;
+        this.engine.seek(local);
+      }
     }
-    // Во время перемотки аудиоэлемент НЕ перематываем. На iOS Safari пачка
-    // seek-команд ставится в очередь и рвёт запуск: после Play трек на
-    // мгновение играл бы со старой (доремоточной) позиции, пока очередь не
-    // доедет — то самое «остаточное воспроизведение». Позиция ленты живёт в
-    // rewind.position (её читают таймлайн и катушки), а в звук конечная
-    // точка применяется одним заходом в finishRewind() — как в Windows, где
-    // трек во время перемотки не переоткрывается и не перематывается.
+    if (!live) {
+      // Перемотка защёлкой «Ноты»: аудиоэлемент НЕ перематываем. На iOS Safari
+      // пачка seek-команд ставится в очередь и рвёт запуск: после Play трек на
+      // мгновение играл бы со старой (доремоточной) позиции, пока очередь не
+      // доедет — то самое «остаточное воспроизведение». Позиция ленты живёт в
+      // rewind.position (её читают таймлайн и катушки), а в звук конечная
+      // точка применяется одним заходом в finishRewind() — как в Windows, где
+      // трек во время перемотки не переоткрывается и не перематывается.
+      return;
+    }
+    // Удержание NEXT/PREV на «виниле»: как `seek_hold_to` в wp-app, позиция
+    // переставляется шагами по `VINYL_SEEK_HOLD_REPEAT_MS`, а сам звук не
+    // останавливается — слышно, как пластинка «проезжает» вперёд или назад.
+    // Шаг в 100 мс живой ленты и скорость 10× дают ровно `SEEK_HOLD_STEP_SECS`
+    // за срабатывание, как у автоповтора Windows.
+    this.vinylSeekClock += dt;
+    if (this.vinylSeekClock * 1000 < VINYL_SEEK_HOLD_REPEAT_MS) {
+      return;
+    }
+    this.vinylSeekClock = 0;
+    this.engine.seek(local);
   }
 
   // ── Лента ──────────────────────────────────────────────────────────────

@@ -41,6 +41,28 @@ export function vinylPrevTarget(position: number): "restart" | "previous" {
   return position > VINYL_PREV_RESTART_SECS ? "restart" : "previous";
 }
 
+/** Горит ли «лампочка» подсветки под кнопкой — `button_lit` из
+ * `wp-ui/src/renderer/pointer.rs`. */
+export function vinylButtonLit(
+  action: string,
+  state: { powerOn: boolean; playing: boolean },
+  held = false,
+): boolean {
+  // На выключенном приборе индикация обесточена: остаётся только кнопка
+  // питания — и та загорается лишь под пальцем (наведение/нажатие).
+  if (!state.powerOn && action !== "power") {
+    return false;
+  }
+  if (held) {
+    return true;
+  }
+  if (action === "power") {
+    // Кнопка питания горит, пока прибор включён.
+    return state.powerOn;
+  }
+  return action === "play" ? state.playing : false;
+}
+
 /** Нейтральное положение ручки: середина полного хода. */
 export const VINYL_PITCH_NEUTRAL = 0.5;
 

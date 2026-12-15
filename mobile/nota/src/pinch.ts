@@ -1,11 +1,13 @@
-//! Двухпальцевый зум деки.
+//! Зум и панорама деки: два пальца — масштаб, один — сдвиг.
 //!
 //! В Safari щипок масштабирует саму страницу, но приложение, установленное
 //! на экран Домой, запускается в standalone-WKWebView — системный щипок там
 //! недоступен. Поэтому жест считаем сами: расстояние между пальцами задаёт
 //! масштаб, движение их середины — сдвиг, а `#deck` получает
-//! `translate(...) scale(...)`. Страница при этом не зумится: `touch-action`
-//! у деки и органов управления выставлен в `none`, у `#app` — `pan-x pan-y`.
+//! `translate(...) scale(...)`. Один палец на увеличенной деке ведёт
+//! панораму — в обеих ориентациях, размеры окна читаются на каждом шаге.
+//! Страница при этом не зумится: `touch-action` у деки и органов управления
+//! выставлен в `none`, у `#app` — `pan-x pan-y`.
 
 export interface Point {
   x: number;
@@ -113,11 +115,69 @@ export interface PinchZoomOptions {
   enabled?: () => boolean;
 }
 
+/** Порог, с которого касание одним пальцем считается панорамой (px).
+ * Короче — это нажатие: увеличенная дека не должна съедать клики по кнопкам. */
+export const PAN_THRESHOLD = 4;
+
+/** Сдвиг деки пальцем: `delta` — смещение пальца по экрану. */
+export function panState(start: ZoomState, delta: Point): ZoomState {
+  return { scale: start.scale, x: start.x + delta.x, y: start.y + delta.y };
+}
+
 /**
- * Включает щипок на `host` и трансформирует `target`.
+ * Жест в работе: либо два пальца (масштаб), либо один (панорама).
+ *
+ * Пара пальцев запоминается по `identifier`: `TouchList` перенумеровывается
+ * при каждом касании, и «первые два» после поднятия одного пальца могли
+ * оказаться совсем другими пальцами — поза прыгала.
+ */
+type Gesture =
+  | {
+      kind: "pinch";
+      ids: [number, number];
+      start: ZoomState;
+      startMid: Point;
+      distance: number;
+    }
+  | {
+      kind: "pan";
+      id: number;
+      start: ZoomState;
+      startPoint: Point;
+      moved: boolean;
+    };
+
+function findTouch(touches: TouchList, id: number): Touch | null {
+  for (let index = 0; index < touches.length; index += 1) {
+    const touch = touches[index];
+    if (touch.identifier === id) {
+      return touch;
+    }
+  }
+  return null;
+}
+
+/**
+ * Размер окна для границ зума.
+ *
+ * `documentElement.clientHeight`, а не `window.innerHeight`: в альбомной
+ * ориентации iOS отдаёт в `innerHeight` высоту вместе с областями под
+ * панелями, и нижняя граница уезжала — панорама «прыгала» вниз.
+ */
+function viewportBox(): { width: number; height: number } {
+  return {
+    width: document.documentElement.clientWidth,
+    height: document.documentElement.clientHeight,
+  };
+}
+
+/**
+ * Включает щипок и панораму на `host` и трансформирует `target`.
  *
  * Слушатели висят на `host`, а не на `target`: после увеличения дека
  * выходит за свою раскладку, и жест должен работать по всей видимой области.
+ * Два пальца задают масштаб, один палец на увеличенной деке — панораму
+ * (в обеих ориентациях: размеры окна читаются на каждом шаге).
  */
 export function attachPinchZoom(
   host: HTMLElement,
@@ -127,12 +187,7 @@ export function attachPinchZoom(
   let state: ZoomState = { scale: 1, x: 0, y: 0 };
   let origin: Point = { x: 0, y: 0 };
   let size = { width: 0, height: 0 };
-  let pinch: {
-    start: ZoomState;
-    startMid: Point;
-    distance: number;
-    viewport: { width: number; height: number };
-  } | null = null;
+  let gesture: Gesture | null = null;
 
   // Трансформ пишем не чаще кадра: на iPhone touchmove приходит быстрее,
   // и лишние записи в style вместе с пересчётом layout дают рывки.
@@ -178,51 +233,119 @@ export function attachPinchZoom(
     size = { width: target.clientWidth, height: target.clientHeight };
   };
 
+  /**
+   * Собирает жест заново по текущему набору пальцев.
+   *
+   * Вызывается при каждом касании и отпускании: старт берётся от текущей позы,
+   * поэтому поза не скачет, а вид жеста меняется по числу пальцев — щипок
+   * становится панорамой (и наоборот), когда палец снимают или добавляют.
+   */
+  const arrange = (touches: TouchList): void => {
+    gesture = null;
+    if (!enabled()) {
+      return;
+    }
+    if (touches.length >= 2) {
+      const first = touches[0];
+      const second = touches[1];
+      if (!first || !second) {
+        return;
+      }
+      refreshBox();
+      const firstPoint = touchPoint(first);
+      const secondPoint = touchPoint(second);
+      gesture = {
+        kind: "pinch",
+        ids: [first.identifier, second.identifier],
+        start: { ...state },
+        startMid: midpoint(firstPoint, secondPoint),
+        distance: Math.max(1, distance(firstPoint, secondPoint)),
+      };
+      return;
+    }
+    // Один палец ведёт панораму только на увеличенном окне: на 1:1 касание
+    // остаётся нажатием по кнопке или свайпом карусели.
+    if (touches.length === 1 && state.scale > 1.0001) {
+      const touch = touches[0];
+      if (!touch) {
+        return;
+      }
+      // Регуляторы (ручки «Ноты», строуб, громкость) тянутся сами: панорама
+      // с них не начинается, иначе один палец крутил бы ручку и вёл деку.
+      const from = touch.target;
+      if (from instanceof Element && from.closest("[data-noswipe]")) {
+        return;
+      }
+      refreshBox();
+      gesture = {
+        kind: "pan",
+        id: touch.identifier,
+        start: { ...state },
+        startPoint: touchPoint(touch),
+        moved: false,
+      };
+    }
+  };
+
   const reset = (): void => {
-    pinch = null;
+    gesture = null;
     state = { scale: 1, x: 0, y: 0 };
     apply();
     refreshBox();
   };
 
-  const begin = (touches: TouchList): void => {
-    if (!enabled() || touches.length < 2) {
+  const updatePinch = (first: Touch, second: Touch): void => {
+    if (!gesture || gesture.kind !== "pinch") {
       return;
     }
-    refreshBox();
-    const first = touchPoint(touches[0]);
-    const second = touchPoint(touches[1]);
-    pinch = {
-      start: { ...state },
-      startMid: midpoint(first, second),
-      distance: Math.max(1, distance(first, second)),
-      // Размер окна не меняется во время жеста — читаем один раз, чтобы
-      // не дёргать layout на каждом touchmove.
-      viewport: {
-        width: document.documentElement.clientWidth,
-        height: window.innerHeight,
-      },
-    };
-  };
-
-  const update = (touches: TouchList): void => {
-    if (!pinch || touches.length < 2) {
-      return;
-    }
-    const first = touchPoint(touches[0]);
-    const second = touchPoint(touches[1]);
-    const mid = midpoint(first, second);
-    const ratio = distance(first, second) / pinch.distance;
-    state = pinchState(pinch.start, origin, pinch.startMid, mid, ratio);
-    state = clampZoomToViewport(state, origin, size, pinch.viewport);
+    const firstPoint = touchPoint(first);
+    const secondPoint = touchPoint(second);
+    const ratio = distance(firstPoint, secondPoint) / gesture.distance;
+    state = clampZoomToViewport(
+      pinchState(
+        gesture.start,
+        origin,
+        gesture.startMid,
+        midpoint(firstPoint, secondPoint),
+        ratio,
+      ),
+      origin,
+      size,
+      viewportBox(),
+    );
     scheduleApply();
   };
 
+  /** Сдвиг деки одним пальцем. `false` — палец ещё не сдвинулся на порог. */
+  const updatePan = (touch: Touch): boolean => {
+    if (!gesture || gesture.kind !== "pan") {
+      return false;
+    }
+    const point = touchPoint(touch);
+    const delta = {
+      x: point.x - gesture.startPoint.x,
+      y: point.y - gesture.startPoint.y,
+    };
+    // Мелкое дрожание пальца — ещё нажатие: клик по кнопке не отбираем.
+    if (!gesture.moved && Math.hypot(delta.x, delta.y) < PAN_THRESHOLD) {
+      return false;
+    }
+    gesture.moved = true;
+    state = clampZoomToViewport(
+      panState(gesture.start, delta),
+      origin,
+      size,
+      viewportBox(),
+    );
+    scheduleApply();
+    return true;
+  };
+
   const finish = (): void => {
-    if (!pinch) {
+    if (!gesture) {
       return;
     }
-    pinch = null;
+    gesture = null;
     if (state.scale < 1.02) {
       reset();
       return;
@@ -231,28 +354,51 @@ export function attachPinchZoom(
   };
 
   const onTouchStart = (event: TouchEvent): void => {
-    if (event.touches.length === 2) {
-      begin(event.touches);
+    // Один палец — только если окно уже увеличено; два пальца — всегда.
+    if (event.touches.length >= 2 || state.scale > 1.0001) {
+      arrange(event.touches);
     }
   };
 
   const onTouchMove = (event: TouchEvent): void => {
-    if (!pinch) {
+    if (!gesture) {
+      arrange(event.touches);
+    }
+    const current = gesture;
+    if (!current) {
       return;
     }
-    if (event.touches.length < 2) {
-      finish();
+    if (current.kind === "pinch") {
+      const first = findTouch(event.touches, current.ids[0]);
+      const second = findTouch(event.touches, current.ids[1]);
+      if (!first || !second) {
+        // Один из двух пальцев ушёл — жест пересобирается по остатку.
+        arrange(event.touches);
+        return;
+      }
+      // Держим жест себе: без этого Safari может увести страницу в свой зум.
+      event.preventDefault();
+      updatePinch(first, second);
       return;
     }
-    // Держим жест себе: без этого Safari может увести страницу в свой зум.
-    event.preventDefault();
-    update(event.touches);
+    const touch = findTouch(event.touches, current.id);
+    if (!touch) {
+      arrange(event.touches);
+      return;
+    }
+    if (updatePan(touch)) {
+      event.preventDefault();
+    }
   };
 
   const onTouchEnd = (event: TouchEvent): void => {
-    if (pinch && event.touches.length < 2) {
+    if (event.touches.length === 0) {
       finish();
+      return;
     }
+    // Палец снят, остальные на месте: продолжаем с новой точки отсчёта —
+    // щипок становится панорамой, не меняя позу.
+    arrange(event.touches);
   };
 
   const onGestureStart = (event: Event): void => {
@@ -262,19 +408,24 @@ export function attachPinchZoom(
   };
 
   const onResize = (): void => {
-    if (pinch) {
-      return;
-    }
-    if (state.scale <= 1.0001) {
-      refreshBox();
-      return;
-    }
+    // Координаты жеста относятся к прежним размерам окна — начинаем заново.
+    gesture = null;
     refreshBox();
-    state = clampZoomToViewport(state, origin, size, {
-      width: document.documentElement.clientWidth,
-      height: window.innerHeight,
-    });
+    if (state.scale <= 1.0001) {
+      return;
+    }
+    // Увеличенное окно остаётся увеличенным и после поворота: только
+    // подтягиваем его в границы нового экрана вместо сброса в 1:1 —
+    // сброс посреди работы выглядел как рывок.
+    state = clampZoomToViewport(state, origin, size, viewportBox());
     apply();
+  };
+
+  const onOrientation = (): void => {
+    // Safari обновляет размеры окна уже после события, а анимация поворота
+    // длится дольше: замер откладываем, иначе кламп считается по старым
+    // размерам и дека прыгает.
+    window.setTimeout(onResize, 150);
   };
 
   host.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -283,7 +434,7 @@ export function attachPinchZoom(
   host.addEventListener("touchcancel", onTouchEnd, { passive: true });
   host.addEventListener("gesturestart", onGestureStart);
   window.addEventListener("resize", onResize);
-  window.addEventListener("orientationchange", reset);
+  window.addEventListener("orientationchange", onOrientation);
   reset();
 
   return {
@@ -298,7 +449,7 @@ export function attachPinchZoom(
       host.removeEventListener("touchcancel", onTouchEnd);
       host.removeEventListener("gesturestart", onGestureStart);
       window.removeEventListener("resize", onResize);
-      window.removeEventListener("orientationchange", reset);
+      window.removeEventListener("orientationchange", onOrientation);
       reset();
     },
   };

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { clampZoomToViewport, pinchState, ZOOM_MAX } from "../src/pinch";
+import {
+  clampZoomToViewport,
+  PAN_THRESHOLD,
+  panState,
+  pinchState,
+  ZOOM_MAX,
+} from "../src/pinch";
 
 describe("pinchState", () => {
   it("держит точку деки под серединой пальцев", () => {
@@ -171,5 +177,49 @@ describe("clampZoomToViewport", () => {
       viewport,
     );
     expect(state).toEqual({ scale: 1, x: 0, y: 0 });
+  });
+});
+
+describe("panState", () => {
+  // Один палец на увеличенной деке ведёт панораму: масштаб не меняется,
+  // поза смещается ровно на ход пальца — и в портрете, и в альбоме.
+  it("сдвигает позу на ход пальца, не трогая масштаб", () => {
+    expect(panState({ scale: 2, x: -100, y: -50 }, { x: 30, y: -20 })).toEqual({
+      scale: 2,
+      x: -70,
+      y: -70,
+    });
+  });
+
+  it("работает в альбомной ориентации: оси считаются независимо", () => {
+    const land = { width: 852, height: 393 };
+    const size = { width: 393, height: 415 };
+    // При 2× дека 786×830: по ширине она уже окна, по высоте — выше.
+    const down = clampZoomToViewport(
+      panState({ scale: 2, x: 0, y: 0 }, { x: -500, y: 400 }),
+      { x: 0, y: 0 },
+      size,
+      land,
+    );
+    // По ширине дека помещается целиком — её не сдвинуть за край окна…
+    expect(down.x).toBe(0);
+    // …а по высоте она выше окна и упирается верхним краем.
+    expect(down.y).toBe(0);
+
+    const up = clampZoomToViewport(
+      panState({ scale: 2, x: 0, y: 0 }, { x: 0, y: -400 }),
+      { x: 0, y: 0 },
+      size,
+      land,
+    );
+    expect(up.y).toBe(-400);
+    // Верхний край ушёл за окно, нижний закрывает его без пустоты.
+    expect(up.y + size.height * 2).toBeGreaterThanOrEqual(land.height);
+  });
+
+  it("порог нажатия больше нуля: короткое касание остаётся кликом", () => {
+    // Иначе кнопка под пальцем не нажималась бы вовсе на увеличенной деке.
+    expect(PAN_THRESHOLD).toBeGreaterThan(0);
+    expect(PAN_THRESHOLD).toBeLessThan(16);
   });
 });
