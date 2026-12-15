@@ -13,6 +13,9 @@ export type SwitchSource = "swipe" | "dots" | "program";
 
 export interface CarouselOptions {
   onChange?: (index: WindowIndex, source: SwitchSource) => void;
+  /** Окно увеличено щипком: свайп отключён, пока зум не сброшен. Иначе
+   * палец, ведущий увеличенную деку, утаскивал бы за собой всю ленту окон. */
+  locked?: () => boolean;
 }
 
 /** Решение карусели по прогрессу перетаскивания и скорости жеста.
@@ -43,6 +46,8 @@ export class WindowCarousel {
   private dragging = false;
   private moved = false;
   private pointerId: number | null = null;
+  /** Пальцы, лежащие на сцене: два пальца — это щипок, а не свайп. */
+  private readonly pointers = new Set<number>();
   private startX = 0;
   private startY = 0;
   private lastX = 0;
@@ -98,6 +103,17 @@ export class WindowCarousel {
     this.show(0, "program");
   }
 
+  /** Переставить ленту под новый размер сцены: поворот экрана меняет ширину
+   * окна, а сдвиг ленты хранится в пикселях. Без этого после поворота
+   * открывалось «половина винила и половина ноты» — как будто окно сменилось
+   * само. */
+  layout(): void {
+    if (this.dragging) {
+      return;
+    }
+    this.apply(this.current, false);
+  }
+
   dispose(): void {
     for (const dispose of this.disposers) {
       dispose();
@@ -106,8 +122,24 @@ export class WindowCarousel {
   }
 
   private onDown(event: PointerEvent): void {
-    if (!event.isPrimary) {
-      // Второй палец — это пинч-зум, жест карусели отменяем.
+    this.pointers.add(event.pointerId);
+    if (this.pointers.size === 1) {
+      // Прошлый жест мог закончиться вне сцены: его pointerup не приходил,
+      // и «залипший» идентификатор навсегда запретил бы свайп.
+      this.pointers.clear();
+      this.pointers.add(event.pointerId);
+    }
+    if (this.pointers.size > 1 || !event.isPrimary) {
+      // Второй палец — это пинч-зум: свайп окон отменяется. Раньше здесь
+      // сбрасывался только указатель перетаскивания, а сама карусель
+      // продолжала слушать первый палец: щипок уезжал вместе с окнами и
+      // «переключал» их, хотя палец просто масштабировал деку.
+      this.abortDrag();
+      return;
+    }
+    if (this.options.locked?.()) {
+      // Увеличенную деку водят пальцем, чтобы рассмотреть деталь, а не
+      // переключить окно.
       this.abortDrag();
       return;
     }
@@ -127,6 +159,13 @@ export class WindowCarousel {
   }
 
   private onMove(event: PointerEvent): void {
+    if (this.pointers.size > 1 || this.options.locked?.()) {
+      // Два пальца — жест принадлежит зуму, окна не двигаются.
+      if (this.dragging) {
+        this.abortDrag();
+      }
+      return;
+    }
     if (this.pointerId === null || event.pointerId !== this.pointerId) {
       return;
     }
@@ -154,6 +193,7 @@ export class WindowCarousel {
   }
 
   private onUp(event: PointerEvent): void {
+    this.pointers.delete(event.pointerId);
     if (this.pointerId === null || event.pointerId !== this.pointerId) {
       return;
     }
@@ -177,12 +217,13 @@ export class WindowCarousel {
   }
 
   private abortDrag(): void {
-    if (!this.dragging) {
-      return;
-    }
+    const wasDragging = this.dragging;
     this.dragging = false;
     this.pointerId = null;
-    this.apply(this.current, true);
+    if (wasDragging) {
+      // Жест прерван (второй палец, отмена): лента возвращается на место.
+      this.apply(this.current, true);
+    }
   }
 
   private onClick(event: Event): void {

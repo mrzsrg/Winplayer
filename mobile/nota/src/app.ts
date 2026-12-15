@@ -17,7 +17,12 @@ import {
   type VinylAction,
   type VinylRefs,
 } from "./vinyl-ui";
-import { VinylMechanics, type VinylPlayback } from "./vinyl";
+import {
+  VINYL_SEEK_TIMELINE_SPEED,
+  VinylMechanics,
+  vinylPrevTarget,
+  type VinylPlayback,
+} from "./vinyl";
 import { WindowCarousel } from "./windows";
 import {
   KNOB_TARGETS,
@@ -105,7 +110,18 @@ export class NotaApp {
   private vinylPendingStart = false;
   private tracks: TrackRecord[] = [];
   private currentIndex = 0;
-  private rewind: { dir: 1 | -1; position: number } | null = null;
+  /**
+   * Перемотка ленты. `silent` — удержание NEXT/PREV на «виниле»: звук стоит,
+   * лента едет молча (в Windows её ведёт `seek_hold`), поэтому шум перемотки
+   * не включается. `speed` — секунд ленты за секунду (16 у защёлки «Ноты»,
+   * 10 у удержания на «виниле»).
+   */
+  private rewind: {
+    dir: 1 | -1;
+    position: number;
+    speed: number;
+    silent: boolean;
+  } | null = null;
   private readonly urls = new Map<string, string>();
   /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
    * должна запускать его несколько раз одновременно. */
@@ -340,6 +356,7 @@ export class NotaApp {
     // по сцене или точками под ней.
     this.vinylRefs = buildVinyl(must("vinyl"), {
       onAction: (action) => this.onVinylAction(action),
+      onSeekHold: (action, active) => this.onVinylSeekHold(action, active),
       onPitch: (level, live) => this.onVinylPitch(level, live),
       onVolume: (level, live) => this.onVinylVolume(level, live),
       getPitchLevel: () => this.vinylMech.pitchLevel,
@@ -351,6 +368,11 @@ export class NotaApp {
       {
         onChange: (index) =>
           this.onWindowChange(index === 1 ? "vinyl" : "nota"),
+        // Увеличенное окно не свайпают: палец на увеличенной деке ведёт
+        // панораму, а не переключает окна.
+        locked: () =>
+          (this.pinch?.scale ?? 1) > 1.0001 ||
+          (this.vinylPinch?.scale ?? 1) > 1.0001,
       },
     );
     must("dot-nota").addEventListener("click", () =>
@@ -779,12 +801,19 @@ export class NotaApp {
         this.onAction("power", false);
         break;
       case "prev":
-        this.onAction("prev", false);
+        this.vinylPrev();
         break;
       case "next":
-        this.onAction("next", false);
+        this.vinylNext();
         break;
       case "stop":
+        // Первое нажатие останавливает ленту (`stop_playback` в wp-app).
+        // Второе, когда транспорт уже стоит, открывает шторку с лентой:
+        // так выбор трека остаётся под рукой и на «виниле».
+        if (this.vinylStopped()) {
+          this.openSheet();
+          return;
+        }
         this.onAction("stop", false);
         break;
       case "play": {
@@ -848,6 +877,123 @@ export class NotaApp {
     this.vinylPendingStart = false;
     this.vinylMech.cancelCue();
     diagLog("warn", "винил: запрошенный запуск отменён");
+  }
+
+  /** Транспорт уже стоит: Stop нечего останавливать, и нажатие может значить
+   * только «выбрать трек». */
+  private vinylStopped(): boolean {
+    return (
+      this.state.powerOn &&
+      this.state.transport === "none" &&
+      this.rewind === null &&
+      !this.vinylPendingStart
+    );
+  }
+
+  /** Общая подготовка короткого клика NEXT/PREV: снять отложенный старт и
+   * недожитую перемотку, иначе новый трек заведётся дважды. */
+  private settleVinylTap(): void {
+    this.cancelVinylPendingStart();
+    this.finishRewind();
+  }
+
+  /** Короткое нажатие NEXT на «виниле» — соседний трек (`next_track` в
+   * wp-app); за последним треком лента останавливается, как в оригинале без
+   * повтора. */
+  private vinylNext(): void {
+    if (!this.state.powerOn || this.tracks.length === 0) {
+      return;
+    }
+    this.settleVinylTap();
+    if (this.currentIndex + 1 < this.tracks.length) {
+      this.select(this.currentIndex + 1, this.isPlaying());
+      return;
+    }
+    this.onAction("stop", false);
+  }
+
+  /** Короткое нажатие PREV — `previous_track` в wp-app: трек, играющий
+   * дольше трёх секунд, начинается заново, иначе включается предыдущий. */
+  private vinylPrev(): void {
+    if (!this.state.powerOn || this.tracks.length === 0) {
+      return;
+    }
+    this.settleVinylTap();
+    const restart =
+      this.currentIndex === 0 ||
+      vinylPrevTarget(this.engine.currentTime) === "restart";
+    if (restart) {
+      this.engine.seek(0);
+      this.updatePlate();
+      this.kick();
+      return;
+    }
+    this.select(this.currentIndex - 1, this.isPlaying());
+  }
+
+  /** Удержание NEXT/PREV на «виниле»: лента едет молча, пока кнопка нажата
+   * (`HoldRepeat`/`seek_hold` в wp-app). Шум перемотки не включается: на
+   * пластинке перематывают рукой, а не кнопкой деки «Ноты». */
+  private onVinylSeekHold(action: "prev" | "next", active: boolean): void {
+    this.engine.unlock();
+    if (!active) {
+      this.endVinylSeek();
+      return;
+    }
+    if (
+      this.rewind !== null ||
+      !this.state.powerOn ||
+      this.state.transport !== "play" ||
+      this.tracks.length === 0
+    ) {
+      return;
+    }
+    this.cancelVinylPendingStart();
+    this.engine.pause();
+    this.rewind = {
+      dir: action === "next" ? 1 : -1,
+      position: this.timelinePosition(),
+      speed: VINYL_SEEK_TIMELINE_SPEED,
+      silent: true,
+    };
+    this.kick();
+    this.refreshVinyl();
+  }
+
+  /** Конец удержания: позиция применяется одним seek-ом, звук возвращается,
+   * если он играл. Как `finishRewind`, но без остановки шума перемотки. */
+  private endVinylSeek(): void {
+    const rewind = this.rewind;
+    if (!rewind || !rewind.silent) {
+      return;
+    }
+    const wasPlaying = this.isPlaying();
+    const position = this.finishRewind();
+    if (position === null) {
+      return;
+    }
+    this.engine.load(this.urlForCurrent(), false, this.currentName());
+    this.engine.seek(position);
+    if (wasPlaying) {
+      this.startCurrent();
+    }
+    this.updatePlate();
+    this.kick();
+  }
+
+  /** Перемотка ленты защёлкой «Ноты» (prev/next — `nota_rewind`): звук
+   * останавливается, слышен шум перемотки, лента едет в 16 раз быстрее. */
+  private beginRewind(direction: 1 | -1): void {
+    this.engine.pause();
+    this.engine.stopRewind();
+    this.rewind = {
+      dir: direction,
+      position: this.timelinePosition(),
+      speed: REWIND_SPEED,
+      silent: false,
+    };
+    this.engine.startRewind();
+    this.kick();
   }
 
   /** Запрошенный запуск живёт, пока транспорт играет: stop, пауза,
@@ -976,19 +1122,13 @@ export class NotaApp {
     }
   }
 
-  private beginRewind(direction: 1 | -1): void {
-    this.engine.pause();
-    this.engine.stopRewind();
-    this.rewind = { dir: direction, position: this.timelinePosition() };
-    this.engine.startRewind();
-    this.kick();
-  }
-
   /** Снимает перемотку и возвращает локальную позицию на текущей ленте. */
   private finishRewind(): number | null {
     const rewind = this.rewind;
     this.rewind = null;
-    this.engine.stopRewind();
+    if (rewind && !rewind.silent) {
+      this.engine.stopRewind();
+    }
     if (!rewind) {
       return null;
     }
@@ -1011,7 +1151,11 @@ export class NotaApp {
     if (total <= 0) {
       return;
     }
-    rewind.position = clamp(rewind.position + rewind.dir * REWIND_SPEED * dt, 0, total);
+    rewind.position = clamp(
+      rewind.position + rewind.dir * rewind.speed * dt,
+      0,
+      total,
+    );
     const [index] = this.splitPosition(rewind.position);
     if (index !== this.currentIndex) {
       this.select(index, false);
@@ -1799,6 +1943,10 @@ export class NotaApp {
     this.scale = this.deck.clientWidth / layout.design[0];
     this.paintCounter();
     this.vinylRefs?.resize();
+    // Лента окон держит сдвиг в пикселях: после поворота экрана или ресайза
+    // старый сдвиг показывал половину соседнего окна — как будто окно
+    // сменилось само.
+    this.carousel?.layout();
   }
 
   private async preloadSprites(): Promise<void> {

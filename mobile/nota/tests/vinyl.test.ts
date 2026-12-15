@@ -10,7 +10,12 @@ import layout from "../src/generated/vinyl-layout.json";
 import { TAU } from "../src/nota";
 import {
   VINYL_DISK_SPEED,
+  VINYL_HOLD_DELAY_MS,
+  VINYL_PREV_RESTART_SECS,
+  VINYL_SEEK_HOLD_REPEAT_MS,
+  VINYL_SEEK_HOLD_STEP_SECS,
   VINYL_SEEK_SPEED_FACTOR,
+  VINYL_SEEK_TIMELINE_SPEED,
   VINYL_SPIN_DOWN_RATE,
   VINYL_SPIN_EPS,
   VINYL_SPIN_UP_RATE,
@@ -20,6 +25,7 @@ import {
   vinylPitchAngle,
   vinylPitchDragLevel,
   vinylPitchFactor,
+  vinylPrevTarget,
   vinylSpinStep,
   vinylTargetSpeed,
   vinylVolumeLevel,
@@ -176,6 +182,33 @@ describe("механика VinylMechanics", () => {
     mech.snap("playing");
     mech.advance(0.5, "paused");
     expect(mech.spin).toBeGreaterThan(0);
+  });
+});
+
+describe("удержание NEXT/PREV и Prev на «виниле»", () => {
+  it("короткое нажатие отличается от удержания паузой 320 мс", () => {
+    // Как HOLD_DELAY в wp-app: короче — соседний трек, дольше — перемотка.
+    expect(VINYL_HOLD_DELAY_MS).toBe(320);
+  });
+
+  it("перемотка удержанием идёт 10 секунд ленты за секунду", () => {
+    // SEEK_HOLD_STEP_SECS / SEEK_HOLD_REPEAT в wp-app: 1 с каждые 100 мс.
+    expect(VINYL_SEEK_HOLD_REPEAT_MS).toBe(100);
+    expect(VINYL_SEEK_HOLD_STEP_SECS).toBe(1.0);
+    expect(VINYL_SEEK_TIMELINE_SPEED).toBeCloseTo(10.0, 10);
+  });
+
+  it("диск на перемотке крутится в 10× быстрее — вместе с лентой", () => {
+    expect(VINYL_SEEK_SPEED_FACTOR).toBeCloseTo(VINYL_SEEK_TIMELINE_SPEED, 10);
+  });
+
+  it("Prev: дольше трёх секунд — заново, короче — предыдущий", () => {
+    // `previous_track` в playback.rs: `position_secs() > 3.0`.
+    expect(VINYL_PREV_RESTART_SECS).toBe(3.0);
+    expect(vinylPrevTarget(0)).toBe("previous");
+    expect(vinylPrevTarget(3.0)).toBe("previous");
+    expect(vinylPrevTarget(3.01)).toBe("restart");
+    expect(vinylPrevTarget(180)).toBe("restart");
   });
 });
 

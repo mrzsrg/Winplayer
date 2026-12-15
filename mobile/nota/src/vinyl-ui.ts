@@ -10,6 +10,7 @@
 
 import layoutJson from "./generated/vinyl-layout.json";
 import {
+  VINYL_HOLD_DELAY_MS,
   VINYL_TONEARM_ON_ANGLE,
   vinylPitchAngle,
   vinylPitchDragLevel,
@@ -94,6 +95,9 @@ export interface VinylRefs {
 
 export interface VinylCallbacks {
   onAction: (action: VinylAction) => void;
+  /** Удержание NEXT/PREV: перемотка ленты, пока кнопка нажата (`active`
+   * включается после `VINYL_HOLD_DELAY_MS` и снимается на отпускании). */
+  onSeekHold: (action: "prev" | "next", active: boolean) => void;
   onPitch: (level: number, live: boolean) => void;
   onVolume: (level: number, live: boolean) => void;
   /** Текущее положение ручки строуба: от него идёт отсчёт перетаскивания. */
@@ -419,6 +423,37 @@ function attachVinylButton(
   callbacks: VinylCallbacks,
   refreshLamps: () => void,
 ): void {
+  // Удержание NEXT/PREV (`HoldRepeat` в wp-app): короткое нажатие — соседний
+  // трек на отпускании, удержание дольше HOLD_DELAY — перемотка, пока палец
+  // на кнопке. Автоповтор идёт не здесь, а часами приложения (tickRewind):
+  // так перемотка не зависит от частоты таймеров и не рвёт звук на iOS.
+  let holdTimer = 0;
+  let holding = false;
+  const seekAction = (): "prev" | "next" | null => {
+    const action = ref.spec.action;
+    return action === "prev" || action === "next" ? action : null;
+  };
+  const clearHold = (): void => {
+    if (holdTimer !== 0) {
+      window.clearTimeout(holdTimer);
+      holdTimer = 0;
+    }
+  };
+  /** Отпускание без действия: конец перемотки, если она шла. */
+  const release = (): void => {
+    if (!ref.held) {
+      return;
+    }
+    ref.held = false;
+    ref.element.classList.remove("held");
+    setButtonLayer(ref, ref.spec.normal);
+    clearHold();
+    if (holding) {
+      holding = false;
+      callbacks.onSeekHold(seekAction() ?? "next", false);
+    }
+    refreshLamps();
+  };
   const down = (event: PointerEvent) => {
     event.preventDefault();
     if (ref.held) {
@@ -428,33 +463,41 @@ function attachVinylButton(
     ref.element.setPointerCapture(event.pointerId);
     ref.element.classList.add("held");
     setButtonLayer(ref, ref.spec.pressed);
-    callbacks.onAction(ref.spec.action as VinylAction);
     // Лампа нажатой кнопки горит сразу, не дожидаясь обновления состояния.
     refreshLamps();
+    const seek = seekAction();
+    if (seek) {
+      holdTimer = window.setTimeout(() => {
+        holdTimer = 0;
+        holding = true;
+        callbacks.onSeekHold(seek, true);
+      }, VINYL_HOLD_DELAY_MS);
+      return;
+    }
+    callbacks.onAction(ref.spec.action as VinylAction);
   };
   const up = (event: PointerEvent) => {
     if (!ref.held) {
       return;
     }
-    ref.held = false;
-    ref.element.classList.remove("held");
-    setButtonLayer(ref, ref.spec.normal);
+    const seek = seekAction();
+    const wasHolding = holding;
+    release();
     if (ref.element.hasPointerCapture(event.pointerId)) {
       ref.element.releasePointerCapture(event.pointerId);
     }
-    refreshLamps();
+    // Клик считается только на настоящем отпускании: отмена жеста и уход
+    // пальца с кнопки трек не переключают. Если шла перемотка, клика нет —
+    // как `repeated` в event.rs.
+    if (seek && !wasHolding && event.type === "pointerup") {
+      callbacks.onAction(seek);
+    }
   };
+  const leave = (): void => release();
   ref.element.addEventListener("pointerdown", down);
   ref.element.addEventListener("pointerup", up);
   ref.element.addEventListener("pointercancel", up);
-  ref.element.addEventListener("pointerleave", () => {
-    if (ref.held) {
-      ref.held = false;
-      ref.element.classList.remove("held");
-      setButtonLayer(ref, ref.spec.normal);
-      refreshLamps();
-    }
-  });
+  ref.element.addEventListener("pointerleave", leave);
   ref.element.addEventListener("contextmenu", (event) =>
     event.preventDefault(),
   );

@@ -18,6 +18,29 @@ export const VINYL_SEEK_SPEED_FACTOR = 10.0;
 /** Диапазон регулировки скорости ручкой строуба: ±8 % (Technics SL-1210). */
 export const VINYL_PITCH_RANGE = 0.08;
 
+/** Удержание NEXT/PREV в Windows-версии (`HOLD_DELAY`, `SEEK_HOLD_REPEAT`,
+ * `SEEK_HOLD_STEP_SECS` в wp-app): сначала пауза 320 мс, потом шаг в секунду
+ * каждые 100 мс. Короткое нажатие — соседний трек, удержание — перемотка. */
+export const VINYL_HOLD_DELAY_MS = 320;
+export const VINYL_SEEK_HOLD_REPEAT_MS = 100;
+export const VINYL_SEEK_HOLD_STEP_SECS = 1.0;
+
+/** Скорость ленты при перемотке удержанием: секунда за 100 мс, то есть
+ * 10 с звука в секунду. Ровно столько же оборотов (`VINYL_SEEK_SPEED_FACTOR`)
+ * набирает диск, поэтому пластинка и таймлайн едут вместе. */
+export const VINYL_SEEK_TIMELINE_SPEED =
+  VINYL_SEEK_HOLD_STEP_SECS * (1000.0 / VINYL_SEEK_HOLD_REPEAT_MS);
+
+/** Prev на играющем дольше трёх секунд треке начинает его заново — как
+ * `previous_track` в wp-app. */
+export const VINYL_PREV_RESTART_SECS = 3.0;
+
+/** Что делает короткое нажатие Prev: перезапуск текущего трека или переход
+ * к предыдущему (`previous_track` в wp-app). */
+export function vinylPrevTarget(position: number): "restart" | "previous" {
+  return position > VINYL_PREV_RESTART_SECS ? "restart" : "previous";
+}
+
 /** Нейтральное положение ручки: середина полного хода. */
 export const VINYL_PITCH_NEUTRAL = 0.5;
 

@@ -53,34 +53,47 @@ describe("clampZoomToViewport", () => {
   const size = { width: 393, height: 415 };
   const viewport = { width: 393, height: 852 };
 
-  it("широкую деку можно сдвинуть только до половины", () => {
+  it("широкую деку держит за краем окна, а не за середину", () => {
+    // При 2× дека 786×830 шире окна: панорама идёт до края, а не до центра.
     const state = clampZoomToViewport(
       { scale: 2, x: -500, y: 0 },
       origin,
       size,
       viewport,
     );
-    expect(state.x).toBe(-(size.width * 2) / 2);
+    expect(state.x).toBe(-393);
+    // Правый край деки упирается в правый край окна — пустоты нет.
+    expect(state.x + size.width * 2).toBe(viewport.width);
   });
 
-  it("низкую деку тоже держит за середину", () => {
-    const state = clampZoomToViewport(
+  it("деку ниже окна можно поставить только внутрь окна целиком", () => {
+    // При 2× высота деки 830 меньше окна 852: она обязана быть видна вся.
+    const up = clampZoomToViewport(
       { scale: 2, x: 0, y: -500 },
       origin,
       size,
       viewport,
     );
-    expect(state.y).toBe(-(size.height * 2) / 2);
+    expect(up.y).toBe(0);
+    const down = clampZoomToViewport(
+      { scale: 2, x: 0, y: 500 },
+      origin,
+      size,
+      viewport,
+    );
+    expect(down.y).toBe(viewport.height - size.height * 2);
   });
 
-  it("высокую деку можно панорамировать, пока её центр в окне", () => {
+  it("высокую деку можно панорамировать, пока она кроет окно без пустоты", () => {
     const state = clampZoomToViewport(
       { scale: 3, x: 0, y: -5000 },
       origin,
       size,
       viewport,
     );
-    expect(state.y).toBe(-(size.height * 3) / 2);
+    // Нижний край деки упирается в нижний край окна.
+    expect(state.y).toBe(viewport.height - size.height * 3);
+    expect(state.y + size.height * 3).toBe(viewport.height);
   });
 
   it("не сдвигает деку, которая уже помещается", () => {
@@ -91,6 +104,29 @@ describe("clampZoomToViewport", () => {
       { width: 820, height: 852 },
     );
     expect(state).toEqual({ scale: 1, x: 0, y: 0 });
+  });
+
+  it("на любом масштабе дека либо видна вся, либо кроет окно без пустоты", () => {
+    for (const scale of [1, 1.5, 2, 2.05, 2.5, 3, ZOOM_MAX]) {
+      for (const raw of [-5000, -300, -40, 0, 40, 300, 5000]) {
+        const state = clampZoomToViewport(
+          { scale, x: raw, y: raw },
+          origin,
+          size,
+          viewport,
+        );
+        for (const [pos, box, view, start] of [
+          [state.x, size.width * scale, viewport.width, origin.x],
+          [state.y, size.height * scale, viewport.height, origin.y],
+        ] as const) {
+          const near = start + pos;
+          const far = near + box;
+          const inside = near >= -1e-9 && far <= view + 1e-9;
+          const covering = near <= 1e-9 && far >= view - 1e-9;
+          expect(inside || covering).toBe(true);
+        }
+      }
+    }
   });
 
   it("не прыгает, когда дека становится выше окна", () => {
@@ -123,5 +159,17 @@ describe("clampZoomToViewport", () => {
       }
       previous = state.y;
     }
+  });
+
+  it("на 1:1 нулевая поза остаётся нулевой: transform не пишется", () => {
+    // Дека «Ноты» стоит не у самого верха окна (y = 170): без этого свойства
+    // при отпускании пальцев дека уезжала бы вверх на высоту шапки.
+    const state = clampZoomToViewport(
+      { scale: 1, x: 0, y: 0 },
+      { x: 0, y: 170 },
+      size,
+      viewport,
+    );
+    expect(state).toEqual({ scale: 1, x: 0, y: 0 });
   });
 });
