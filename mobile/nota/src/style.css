@@ -80,12 +80,69 @@ html.deck-zoomed body {
   overflow: hidden;
 }
 
-/* ── Дека ─────────────────────────────────────────────────────────────── */
+/* ── Сцена с окнами плеера ────────────────────────────────────────────── */
 
-#deck {
+/* Сцена держит два окна («нота» и «винил») и размер одного окна: при
+   переключении высота не прыгает. Свайп ловит карусель окон (windows.ts). */
+#stage {
   position: relative;
   width: min(100%, 620px);
   aspect-ratio: 2564 / 2705;
+  overflow: hidden;
+  /* Горизонтальный жест забирает карусель, вертикальный остаётся
+     браузеру (прокрутка страницы в игровом режиме). */
+  touch-action: pan-y;
+}
+
+#stage-track {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 200%;
+  display: flex;
+  will-change: transform;
+}
+
+#stage-track.animated {
+  transition: transform 0.34s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.stage-page {
+  position: relative;
+  flex: 0 0 50%;
+  width: 50%;
+  height: 100%;
+}
+
+/* Точки переключения окон под сценой. */
+#window-dots {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.window-dot {
+  width: 8px;
+  height: 8px;
+  border: 0;
+  border-radius: 50%;
+  padding: 0;
+  background: rgba(255, 255, 255, 0.22);
+  transition: background 0.2s ease, transform 0.2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.window-dot.is-active {
+  background: #d8b06a;
+  transform: scale(1.3);
+}
+
+/* ── Дека ─────────────────────────────────────────────────────────────── */
+
+#deck {
+  position: absolute;
+  inset: 0;
   isolation: isolate;
   filter: drop-shadow(0 22px 34px rgba(0, 0, 0, 0.5));
   /* Щипок по деке обрабатывает pinch.ts; браузеру здесь делать нечего. */
@@ -101,6 +158,72 @@ html.deck-zoomed body {
      перерисовывать всю деку каждый кадр. На увеличенной деке тень не видна,
      поэтому убираем её ради плавности. */
   filter: none;
+}
+
+/* ── Окно «винил» ─────────────────────────────────────────────────────── */
+
+/* Полотно проигрывателя (2498×1940) по центру страницы сцены: размер окна
+   не зависит от того, какое окно открыто. */
+.vinyl-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  aspect-ratio: 2498 / 1940;
+  isolation: isolate;
+  filter: drop-shadow(0 18px 28px rgba(0, 0, 0, 0.5));
+  /* Свайп окна ловит сцена; по регуляторам (строуб, громкость) жест идёт
+     в них — у зон touch-action: none. */
+  touch-action: pan-y;
+}
+
+.vinyl-inner {
+  position: absolute;
+  inset: 0;
+}
+
+/* Надпись на этикетке пластинки: крутится вместе с диском, поэтому
+   transform-origin задаёт приложение (ось шпинделя). */
+.vinyl-title {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #e6e9f2;
+  text-align: center;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+/* Бегунок громкости и лампа подсветки: контейнер стоит в точке,
+   картинка внутри — со смещением alpha-bbox. */
+.vinyl-thumb-box,
+.vinyl-lamp {
+  position: absolute;
+  pointer-events: none;
+}
+
+.thumb-sprite {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* Зоны захвата регуляторов: вертикальные жесты забирают себе. */
+.vinyl-zone {
+  touch-action: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #stage-track.animated {
+    transition: none;
+  }
 }
 
 .deck-inner {
@@ -716,10 +839,15 @@ html.deck-zoomed body {
   overflow-y: auto; /* страховка для маленьких экранов */
 }
 
-#app.sudoku-open #deck {
+#app.sudoku-open #stage {
   width: min(56vw, 200px);
   flex: 0 0 auto;
-  /* Дека — только показ: управление плеером через «Свернуть»/«Закрыть». */
+}
+
+/* Дека и винил — только показ: управление плеером через «Свернуть»/«Закрыть».
+   Свайп окон при этом работает: жест ловит сама сцена (#stage). */
+#app.sudoku-open #deck,
+#app.sudoku-open #vinyl {
   pointer-events: none;
 }
 
@@ -1130,9 +1258,13 @@ html.deck-zoomed body {
   overflow-y: auto;
 }
 
-#app.cards-open #deck {
+#app.cards-open #stage {
   width: min(56vw, 200px);
   flex: 0 0 auto;
+}
+
+#app.cards-open #deck,
+#app.cards-open #vinyl {
   pointer-events: none;
 }
 

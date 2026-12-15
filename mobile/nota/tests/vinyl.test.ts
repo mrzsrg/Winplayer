@@ -1,0 +1,209 @@
+//! Проверки механики «винила» для «Ноты-203».
+//!
+//! Прямой перенос сценариев `crates/wp-ui/src/vinyl.rs` и
+//! `advance_vinyl` из `crates/wp-ui/src/renderer/vinyl.rs`: те же числа, те
+//! же границы. Если Rust-версия и веб-«винил» разойдутся, эти тесты поймают
+//! расхождение до установки на телефон.
+
+import { describe, expect, it } from "vitest";
+import layout from "../src/generated/vinyl-layout.json";
+import { TAU } from "../src/nota";
+import {
+  VINYL_DISK_SPEED,
+  VINYL_SEEK_SPEED_FACTOR,
+  VINYL_SPIN_DOWN_RATE,
+  VINYL_SPIN_EPS,
+  VINYL_SPIN_UP_RATE,
+  VINYL_TONEARM_ON_ANGLE,
+  VINYL_VOLUME_THUMB,
+  VinylMechanics,
+  vinylPitchAngle,
+  vinylPitchDragLevel,
+  vinylPitchFactor,
+  vinylSpinStep,
+  vinylTargetSpeed,
+  vinylVolumeLevel,
+  vinylVolumeThumbRect,
+} from "../src/vinyl";
+
+describe("строуб (регулировка темпа)", () => {
+  it("нейтраль — норма, края — ±8 %", () => {
+    expect(vinylPitchFactor(0.5)).toBeCloseTo(1.0, 10);
+    expect(vinylPitchFactor(0)).toBeCloseTo(0.92, 10);
+    expect(vinylPitchFactor(1)).toBeCloseTo(1.08, 10);
+  });
+
+  it("уровень зажат в 0..1", () => {
+    expect(vinylPitchFactor(-3)).toBeCloseTo(0.92, 10);
+    expect(vinylPitchFactor(7)).toBeCloseTo(1.08, 10);
+  });
+
+  it("угол ручки: нейтраль — 0, крайние — ±половина хода", () => {
+    expect(vinylPitchAngle(0.5)).toBeCloseTo(0, 10);
+    expect(vinylPitchAngle(0)).toBeCloseTo(-(240 * Math.PI) / 360, 10);
+    expect(vinylPitchAngle(1)).toBeCloseTo((240 * Math.PI) / 360, 10);
+  });
+
+  it("перетаскивание: полный ход — 400 design-единиц", () => {
+    expect(vinylPitchDragLevel(0.5, 200)).toBeCloseTo(1.0, 10);
+    expect(vinylPitchDragLevel(0.5, -200)).toBeCloseTo(0.0, 10);
+    expect(vinylPitchDragLevel(0.6, 1000)).toBeCloseTo(1.0, 10);
+    expect(vinylPitchDragLevel(0.4, -1000)).toBeCloseTo(0.0, 10);
+  });
+});
+
+describe("громкость", () => {
+  it("уровень: верх шкалы — 1, низ — 0", () => {
+    expect(vinylVolumeLevel(1215)).toBeCloseTo(1.0, 10);
+    expect(vinylVolumeLevel(1635)).toBeCloseTo(0.0, 10);
+    expect(vinylVolumeLevel(900)).toBeCloseTo(1.0, 10);
+    expect(vinylVolumeLevel(2000)).toBeCloseTo(0.0, 10);
+  });
+
+  it("бегунок едет по шкале и держит свой размер", () => {
+    const top = vinylVolumeThumbRect(1);
+    const bottom = vinylVolumeThumbRect(0);
+    const mid = vinylVolumeThumbRect(0.5);
+    expect(top[1]).toBeCloseTo(1215 - VINYL_VOLUME_THUMB[3] * 0.5, 10);
+    expect(bottom[1]).toBeCloseTo(1635 - VINYL_VOLUME_THUMB[3] * 0.5, 10);
+    expect(mid[1]).toBeCloseTo((top[1] + bottom[1]) * 0.5, 10);
+    expect(mid[2]).toBe(VINYL_VOLUME_THUMB[2]);
+    expect(mid[3]).toBe(VINYL_VOLUME_THUMB[3]);
+  });
+});
+
+describe("скорость пластинки", () => {
+  it("мотор крутит до 33⅓, перемотка — до 10×, питание — закон", () => {
+    expect(vinylTargetSpeed(true, 0, true)).toBeCloseTo(VINYL_DISK_SPEED, 10);
+    expect(vinylTargetSpeed(true, 1, true)).toBeCloseTo(
+      VINYL_DISK_SPEED * VINYL_SEEK_SPEED_FACTOR,
+      10,
+    );
+    expect(vinylTargetSpeed(true, -1, true)).toBeCloseTo(
+      -VINYL_DISK_SPEED * VINYL_SEEK_SPEED_FACTOR,
+      10,
+    );
+    expect(vinylTargetSpeed(false, 0, true)).toBe(0);
+    expect(vinylTargetSpeed(true, 1, false)).toBe(0);
+  });
+
+  it("выбег: мотор выключен — скорость гаснет и обнуляется", () => {
+    let spin = VINYL_DISK_SPEED;
+    for (let i = 0; i < 600; i += 1) {
+      spin = vinylSpinStep(spin, 0, VINYL_SPIN_DOWN_RATE, false, 1 / 60);
+    }
+    expect(spin).toBe(0);
+  });
+
+  it("разгон: мотор включён — скорость выходит на цель", () => {
+    let spin = 0;
+    for (let i = 0; i < 120; i += 1) {
+      spin = vinylSpinStep(spin, VINYL_DISK_SPEED, VINYL_SPIN_UP_RATE, true, 1 / 60);
+    }
+    expect(spin).toBeGreaterThan(VINYL_DISK_SPEED * 0.99);
+  });
+});
+
+describe("механика VinylMechanics", () => {
+  it("тонарм: играет — на пластинке, пауза и стОп — на штатном месте", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    expect(mech.armTarget("playing")).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+    expect(mech.armTarget("paused")).toBe(0);
+    expect(mech.armTarget("stopped")).toBe(0);
+    mech.powerOn = false;
+    expect(mech.armTarget("playing")).toBe(0);
+  });
+
+  it("мотор: играет и пауза крутят диск, запрошенный запуск — заранее", () => {
+    const mech = new VinylMechanics();
+    expect(mech.motorRunning("playing")).toBe(false);
+    mech.powerOn = true;
+    expect(mech.motorRunning("playing")).toBe(true);
+    expect(mech.motorRunning("paused")).toBe(true);
+    expect(mech.motorRunning("stopped")).toBe(false);
+    mech.cue();
+    expect(mech.motorRunning("stopped")).toBe(true);
+    expect(mech.armTarget("stopped")).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+  });
+
+  it("advance: пластинка крутится, тонарм едет к цели", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.cue();
+    let moved = false;
+    for (let i = 0; i < 240; i += 1) {
+      moved = mech.advance(1 / 60, "stopped") || moved;
+    }
+    expect(moved).toBe(true);
+    expect(mech.angle).toBeGreaterThan(0);
+    expect(mech.spin).toBeGreaterThan(VINYL_DISK_SPEED * 0.9);
+    expect(mech.tonearmOnRecord()).toBe(true);
+  });
+
+  it("запрошенный запуск снимается отменой", () => {
+    const mech = new VinylMechanics();
+    expect(mech.cue()).toBe(true);
+    expect(mech.cue()).toBe(false);
+    expect(mech.cancelCue()).toBe(true);
+    expect(mech.cancelCue()).toBe(false);
+  });
+
+  it("перемотка назад: угол остаётся в [0, TAU)", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.setSeek(-1);
+    for (let i = 0; i < 600; i += 1) {
+      mech.advance(1 / 60, "stopped");
+      expect(mech.angle).toBeGreaterThanOrEqual(0);
+      expect(mech.angle).toBeLessThan(TAU);
+    }
+  });
+
+  it("snap: вход в окно ставит тонарм и диск на место", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    expect(mech.armAngle).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+    expect(mech.spin).toBeCloseTo(VINYL_DISK_SPEED, 10);
+    mech.snap("stopped");
+    expect(mech.armAngle).toBe(0);
+  });
+
+  it("пауза: диск продолжает крутиться (опорный маховик)", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    mech.advance(0.5, "paused");
+    expect(mech.spin).toBeGreaterThan(0);
+  });
+});
+
+describe("раскладка vinyl-layout.json", () => {
+  it("полотно 2498×1940 и пять кнопок", () => {
+    expect(layout.design).toEqual([2498, 1940]);
+    expect(layout.buttons).toHaveLength(5);
+    const actions = layout.buttons.map((button) => button.action);
+    expect(actions).toEqual(["power", "prev", "play", "next", "stop"]);
+  });
+
+  it("оси вращения: шпиндель, тонарм и строуб", () => {
+    expect(layout.pivots.disk).toEqual([1069, 937.5]);
+    expect(layout.pivots.tonarm[0]).toBeGreaterThan(1800);
+    expect(layout.pivots.strobe).toEqual([290, 1472]);
+  });
+
+  it("все спрайты раскладки есть в public/sprites", async () => {
+    const { existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    for (const [name, geometry] of Object.entries(layout.sprites)) {
+      const file = join(
+        __dirname,
+        "..",
+        "public",
+        geometry.src.replace("./", ""),
+      );
+      expect(existsSync(file), `нет спрайта ${name}`).toBe(true);
+    }
+  });
+});

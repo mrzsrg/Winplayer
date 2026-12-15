@@ -12,6 +12,14 @@ import {
   type DeckRefs,
 } from "./deck";
 import {
+  buildVinyl,
+  vinylImageSources,
+  type VinylAction,
+  type VinylRefs,
+} from "./vinyl-ui";
+import { VinylMechanics, type VinylPlayback } from "./vinyl";
+import { WindowCarousel } from "./windows";
+import {
   KNOB_TARGETS,
   NotaState,
   VU_SWEEP,
@@ -79,12 +87,22 @@ interface Settings {
   recordLevels: [number, number];
   noiseLevel: number;
   speed19: boolean;
+  /** Общая громкость: бегунок «винила» управляет и «нотой». */
+  volume: number;
 }
 
 export class NotaApp {
   private readonly state = new NotaState();
   private readonly engine = new AudioEngine();
   private refs!: DeckRefs;
+  /** Окно «винил»: DOM-раскладка и ссылки на кнопки. */
+  private vinylRefs!: VinylRefs;
+  private readonly vinylMech = new VinylMechanics();
+  /** Карусель окон: свайп «нота» ↔ «винил». */
+  private carousel!: WindowCarousel;
+  private activeWindow: "nota" | "vinyl" = "nota";
+  /** Запрошенный запуск «винила»: звук ждёт касания иглы пластинки. */
+  private vinylPendingStart = false;
   private tracks: TrackRecord[] = [];
   private currentIndex = 0;
   private rewind: { dir: 1 | -1; position: number } | null = null;
@@ -316,6 +334,29 @@ export class NotaApp {
       onKnob: (index, level, live) => this.onKnob(index, level, live),
       onLogo: () => this.toggleSheet(),
     });
+    // Второе окно плеера — виниловый проигрыватель; переключение — свайпом
+    // по сцене или точками под ней.
+    this.vinylRefs = buildVinyl(must("vinyl"), {
+      onAction: (action) => this.onVinylAction(action),
+      onPitch: (level, live) => this.onVinylPitch(level, live),
+      onVolume: (level, live) => this.onVinylVolume(level, live),
+      getPitchLevel: () => this.vinylMech.pitchLevel,
+    });
+    this.carousel = new WindowCarousel(
+      must("stage"),
+      must("stage-track"),
+      [must("page-nota"), must("page-vinyl")],
+      {
+        onChange: (index) =>
+          this.onWindowChange(index === 1 ? "vinyl" : "nota"),
+      },
+    );
+    must("dot-nota").addEventListener("click", () =>
+      this.carousel.show(0, "dots"),
+    );
+    must("dot-vinyl").addEventListener("click", () =>
+      this.carousel.show(1, "dots"),
+    );
     this.restoreSettings();
     this.bindUi();
     this.bindButtons();
@@ -427,6 +468,11 @@ export class NotaApp {
       [
         "play",
         () => {
+          if (this.activeWindow === "vinyl" && !this.isPlaying()) {
+            // Кнопка Play повторяет механику «винила»: старт по касанию иглы.
+            this.onVinylAction("play");
+            return;
+          }
           if (this.state.transport !== "play") {
             this.onAction("play");
           } else if (this.state.paused) {
@@ -518,6 +564,9 @@ export class NotaApp {
       if (typeof settings.speed19 === "boolean") {
         this.state.speed19 = settings.speed19;
       }
+      if (typeof settings.volume === "number") {
+        this.engine.setVolume(settings.volume);
+      }
     } catch {
       // Битые настройки не должны мешать запуску.
     }
@@ -529,6 +578,7 @@ export class NotaApp {
       recordLevels: this.state.recordLevels,
       noiseLevel: this.state.noiseLevel,
       speed19: this.state.speed19,
+      volume: this.engine.volume,
     };
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -625,6 +675,201 @@ export class NotaApp {
     }
   }
 
+  // ── Винил ────────────────────────────────────────────────────────────────
+
+  /** Переключение окон: «нота» ↔ «винил» (свайп, точки или код). */
+  private onWindowChange(next: "nota" | "vinyl"): void {
+    if (next === this.activeWindow) {
+      return;
+    }
+    this.activeWindow = next;
+    this.updateWindowDots();
+    if (next === "vinyl") {
+      // Вход при уже идущей музыке: тонарм и диск встают на место
+      // мгновенно (vinyl_snap_mechanics в Windows-версии).
+      this.syncVinyl(true);
+      this.engine.setVinylMode(true);
+      this.engine.setPitch(this.vinylMech.pitchFactor());
+      diagLog("info", "окно: винил");
+    } else {
+      this.engine.setVinylMode(false);
+      if (this.vinylPendingStart) {
+        // Окно закрыли, а запуск запрошен: звук начинается сразу.
+        this.pumpVinylPendingStart(true);
+      }
+      diagLog("info", "окно: нота");
+    }
+    this.refreshVinyl();
+    this.kick();
+  }
+
+  private updateWindowDots(): void {
+    const vinyl = this.activeWindow === "vinyl";
+    must("dot-nota").classList.toggle("is-active", !vinyl);
+    must("dot-vinyl").classList.toggle("is-active", vinyl);
+  }
+
+  /** Состояние транспорта для механики «винила». */
+  private vinylPlayback(): VinylPlayback {
+    if (!this.state.powerOn || this.state.transport !== "play") {
+      return "stopped";
+    }
+    return this.state.paused ? "paused" : "playing";
+  }
+
+  /** Переносит состояние прибора в механику винила; `snap` — вход в окно. */
+  private syncVinyl(snap: boolean): void {
+    const mech = this.vinylMech;
+    mech.powerOn = this.state.powerOn;
+    mech.hasTracks = this.state.hasTracks;
+    mech.setSeek(this.rewind ? this.rewind.dir : 0);
+    if (snap) {
+      mech.snap(this.vinylPlayback());
+    }
+  }
+
+  /** Название на этикетке: как в Windows-версии, пусто пока трек не
+   * загружен (без «unknown»). */
+  private vinylTitle(): string {
+    const track = this.tracks[this.currentIndex];
+    return this.state.hasTracks && track ? track.name : "";
+  }
+
+  private refreshVinyl(): void {
+    if (!this.vinylRefs) {
+      return;
+    }
+    this.syncVinyl(false);
+    this.vinylRefs.setTitle(this.vinylTitle());
+    this.vinylRefs.update({
+      powerOn: this.state.powerOn,
+      playing: this.isPlaying(),
+      hasTracks: this.state.hasTracks,
+    });
+    this.vinylRefs.setVolume(this.engine.volume);
+    this.vinylRefs.paint(this.vinylMech);
+  }
+
+  /** Кнопки панели «винила»: питание, перемотка и стоп — общий транспорт
+   * «Ноты»; Play запрошивает старт по касанию иглы. */
+  private onVinylAction(action: VinylAction): void {
+    this.engine.unlock();
+    switch (action) {
+      case "power":
+        this.onAction("power");
+        break;
+      case "prev":
+        this.onAction("prev");
+        break;
+      case "next":
+        this.onAction("next");
+        break;
+      case "stop":
+        this.onAction("stop");
+        break;
+      case "play": {
+        if (this.isPlaying()) {
+          this.onAction("pause");
+          return;
+        }
+        const ready =
+          this.state.powerOn &&
+          this.state.hasTracks &&
+          Boolean(this.tracks[this.currentIndex]);
+        if (!ready) {
+          // Нет питания или пуста лента: обычная кнопка (защёлка без звука).
+          this.onAction("play");
+          return;
+        }
+        if (this.vinylPendingStart || this.vinylMech.tonearmCue) {
+          return; // Запуск уже запрошен — ждём касания иглы.
+        }
+        this.finishRewind();
+        const press = notaApply(this.state, "play");
+        this.playPressSounds(press);
+        // Звук начнётся, только когда тонарм сядет на пластинку
+        // (cue_vinyl_start в wp-app).
+        this.vinylMech.cue();
+        this.vinylPendingStart = true;
+        this.syncPlaybackState();
+        this.refreshButtons();
+        this.refreshPowerVisuals();
+        this.refreshVinyl();
+        this.updatePlate();
+        this.showPlate();
+        this.kick();
+        break;
+      }
+    }
+  }
+
+  /** Отложенный старт: звук идёт, когда тонарм сядет на пластинку.
+   * `force` — окно закрыли, стартуем сразу. */
+  private pumpVinylPendingStart(force = false): void {
+    if (!this.vinylPendingStart) {
+      return;
+    }
+    const landed =
+      force ||
+      (this.activeWindow === "vinyl" && this.vinylMech.tonearmOnRecord());
+    if (!landed) {
+      return;
+    }
+    this.vinylPendingStart = false;
+    this.vinylMech.cancelCue();
+    this.startCurrent();
+    diagLog("info", "винил: игла на пластинке — старт");
+    this.refreshVinyl();
+  }
+
+  private cancelVinylPendingStart(): void {
+    if (!this.vinylPendingStart) {
+      return;
+    }
+    this.vinylPendingStart = false;
+    this.vinylMech.cancelCue();
+    diagLog("warn", "винил: запрошенный запуск отменён");
+  }
+
+  /** Запрошенный запуск живёт, пока транспорт играет: stop, пауза,
+   * выключение питания и смена трека его снимают. */
+  private syncVinylPending(): void {
+    if (!this.vinylPendingStart) {
+      return;
+    }
+    if (
+      this.state.transport !== "play" ||
+      this.state.paused ||
+      !this.state.powerOn
+    ) {
+      this.cancelVinylPendingStart();
+    }
+  }
+
+  /** Ручка строуба: темп диска и звука (±8 %). */
+  private onVinylPitch(level: number, live: boolean): void {
+    const value = clamp(level, 0, 1);
+    this.vinylMech.pitchLevel = value;
+    const factor = this.vinylMech.pitchFactor();
+    if (this.activeWindow === "vinyl") {
+      this.engine.setPitch(factor);
+    }
+    if (!live) {
+      diagLog("info", "винил: темп", { pitch: Number(factor.toFixed(3)) });
+    }
+    this.vinylRefs?.paint(this.vinylMech);
+  }
+
+  /** Бегунок громкости: одна громкость на оба плеера. */
+  private onVinylVolume(level: number, live: boolean): void {
+    const value = clamp(level, 0, 1);
+    this.engine.setVolume(value);
+    this.vinylRefs?.setVolume(value);
+    if (!live) {
+      this.saveSettings();
+    }
+  }
+
   private applyAudio(action: NotaAction, status: NotaStatus): void {
     this.engine.setNoiseReduction(status.noise, this.state.noiseLevel);
     this.engine.setRate(status.speed19 ? 1 : 0.5);
@@ -673,6 +918,8 @@ export class NotaApp {
         break;
       }
     }
+    // Отложенный запуск «винила» живёт, пока транспорт играет.
+    this.syncVinylPending();
   }
 
   private applyTransport(status: NotaStatus): void {
@@ -1009,6 +1256,7 @@ export class NotaApp {
     this.clearArmed = false;
     window.clearTimeout(this.clearTimer);
     this.clearButton.textContent = "Очистить";
+    this.cancelVinylPendingStart();
     this.engine.pause();
     this.engine.stopRewind();
     this.rewind = null;
@@ -1031,6 +1279,7 @@ export class NotaApp {
   }
 
   private async deleteTrack(track: TrackRecord): Promise<void> {
+    this.cancelVinylPendingStart();
     await removeTrack(track.id);
     const url = this.urls.get(track.id);
     if (url) {
@@ -1063,6 +1312,9 @@ export class NotaApp {
     if (this.tracks.length === 0) {
       return;
     }
+    // Смена трека снимает запрошенный запуск «винила»: новый трек уже
+    // грузится с нужным автозапуском, а игла едет к пластинке по состоянию.
+    this.cancelVinylPendingStart();
     const length = this.tracks.length;
     const next = ((index % length) + length) % length;
     this.currentIndex = next;
@@ -1113,6 +1365,7 @@ export class NotaApp {
     // Конец ленты: прибор останавливается, клавиша Play отжимается.
     this.state.transport = "none";
     this.state.paused = false;
+    this.syncVinylPending();
     this.syncPlaybackState();
     this.refreshButtons();
     this.refreshPowerVisuals();
@@ -1219,6 +1472,16 @@ export class NotaApp {
     }
     this.tickRewind(dt);
 
+    // Винил: пластинка и тонарм живут, пока открыто их окно; запрошенный
+    // запуск стартует с касания иглы.
+    let vinylMoving = false;
+    if (this.activeWindow === "vinyl") {
+      this.vinylMech.setSeek(this.rewind ? this.rewind.dir : 0);
+      vinylMoving = this.vinylMech.advance(dt, this.vinylPlayback());
+      this.vinylRefs.paint(this.vinylMech);
+      this.pumpVinylPendingStart();
+    }
+
     const hearing =
       this.state.powerOn &&
       this.state.transport === "play" &&
@@ -1247,7 +1510,13 @@ export class NotaApp {
       this.updateProgress();
     }
 
-    if (reelsMoving || settling || this.rewind) {
+    if (
+      reelsMoving ||
+      settling ||
+      this.rewind ||
+      vinylMoving ||
+      this.vinylPendingStart
+    ) {
       this.raf = requestAnimationFrame(this.frame);
     } else {
       this.raf = 0;
@@ -1401,6 +1670,8 @@ export class NotaApp {
     this.plateMeta.textContent = this.plateHint();
     this.plateBar.style.width = "0%";
     this.updateProgress();
+    // Табличка и этикетка винила показывают одно и то же название трека.
+    this.refreshVinyl();
   }
 
   private plateHint(): string {
@@ -1508,10 +1779,14 @@ export class NotaApp {
   private resize(): void {
     this.scale = this.deck.clientWidth / layout.design[0];
     this.paintCounter();
+    this.vinylRefs?.resize();
   }
 
   private async preloadSprites(): Promise<void> {
-    const sources = deckImageSources(this.refs);
+    const sources = [
+      ...deckImageSources(this.refs),
+      ...vinylImageSources(this.vinylRefs),
+    ];
     await Promise.race([
       Promise.all(
         sources.map(

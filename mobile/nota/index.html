@@ -20,7 +20,22 @@
   </head>
   <body>
     <div id="app">
-      <div id="deck" aria-label="Магнитофон Нота-203"></div>
+      <!-- Сцена с двумя окнами плеера: «нота» и «винил». Переключение —
+           свайпом по сцене или точками под ней (см. src/windows.ts). -->
+      <div id="stage">
+        <div id="stage-track">
+          <div class="stage-page" id="page-nota" aria-label="Магнитофон Нота-203">
+            <div id="deck"></div>
+          </div>
+          <div class="stage-page" id="page-vinyl" aria-label="Проигрыватель виниловых дисков" inert>
+            <div id="vinyl"></div>
+          </div>
+        </div>
+      </div>
+      <div id="window-dots" role="group" aria-label="Окна плеера">
+        <button id="dot-nota" class="window-dot is-active" type="button" aria-label="Нота-203"></button>
+        <button id="dot-vinyl" class="window-dot" type="button" aria-label="Винил"></button>
+      </div>
 
       <button
         id="plate"

@@ -58,6 +58,12 @@ export class AudioEngine {
   private levels: [number, number] = [1, 1];
   private noise = { on: false, level: 1 };
   private rate = 1;
+  /** Винил-режим: темп задаёт ручка строуба, а не скорости «Ноты». */
+  private vinylMode = false;
+  /** Множитель темпа от ручки строуба (1.0 — норма, ±8 %). */
+  private pitch = 1;
+  /** Общая громкость: одна на оба плеера (бегунок на «виниле»). */
+  private masterVolume = 1;
   private currentUrl: string | null = null;
   /** Фоновый тракт включён: страница скрыта, звук должен идти через него. */
   private backgroundActive = false;
@@ -260,7 +266,12 @@ export class AudioEngine {
   }
 
   get playbackRate(): number {
-    return this.activeElement.playbackRate || this.rate;
+    return this.activeElement.playbackRate || (this.vinylMode ? this.pitch : this.rate);
+  }
+
+  /** Общая громкость плеера (0..1): её ставит бегунок «винила». */
+  get volume(): number {
+    return this.masterVolume;
   }
 
   get currentTime(): number {
@@ -473,6 +484,26 @@ export class AudioEngine {
     this.applyRate();
   }
 
+  /** Винил-режим: пока открыто окно «винил», темп идёт от ручки строуба.
+   * При возвращении к «ноте» скорости снова выбирают кнопки 19/9. */
+  setVinylMode(on: boolean): void {
+    this.vinylMode = on;
+    this.applyRate();
+  }
+
+  /** Множитель темпа от строуба «винила» (1.0 — норма). */
+  setPitch(pitch: number): void {
+    this.pitch = Math.min(1.5, Math.max(0.5, pitch));
+    this.applyRate();
+  }
+
+  /** Общая громкость: бегунок «винила» управляет и «нотой» — звук один. */
+  setVolume(volume: number): void {
+    this.masterVolume = Math.min(1, Math.max(0, volume));
+    this.element.volume = this.masterVolume;
+    this.background.volume = this.masterVolume;
+  }
+
   setChannelLevels(levels: [number, number]): void {
     this.levels = [levels[0], levels[1]];
     this.applyGains();
@@ -675,8 +706,9 @@ export class AudioEngine {
   }
 
   private applyRate(): void {
+    const rate = this.vinylMode ? this.pitch : this.rate;
     for (const audio of [this.element, this.background]) {
-      audio.playbackRate = this.rate;
+      audio.playbackRate = rate;
       this.applyPitchMode(audio);
     }
   }

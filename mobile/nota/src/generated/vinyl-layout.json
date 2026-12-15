@@ -1,0 +1,485 @@
+{
+  "design": [
+    2498.0,
+    1940.0
+  ],
+  "sprites": {
+    "backlighting_on": {
+      "src": "./sprites/backlighting_on.webp",
+      "x": 1.0,
+      "y": 1.0,
+      "w": 31,
+      "h": 31,
+      "canvas": [
+        32,
+        32
+      ]
+    },
+    "speed_control_light_off": {
+      "src": "./sprites/speed_control_light_off.webp",
+      "x": 218.0,
+      "y": 1274.0,
+      "w": 343,
+      "h": 302,
+      "canvas": [
+        370,
+        302
+      ]
+    },
+    "speed_control_light_on": {
+      "src": "./sprites/speed_control_light_on.webp",
+      "x": 218.0,
+      "y": 1274.0,
+      "w": 343,
+      "h": 302,
+      "canvas": [
+        370,
+        302
+      ]
+    },
+    "vinyl_background": {
+      "src": "./sprites/vinyl_background.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 2498,
+      "h": 1940,
+      "canvas": [
+        2498,
+        1940
+      ]
+    },
+    "vinyl_btn_next": {
+      "src": "./sprites/vinyl_btn_next.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 130,
+      "h": 47,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_next_pressed": {
+      "src": "./sprites/vinyl_btn_next_pressed.webp",
+      "x": 5.0,
+      "y": 2.0,
+      "w": 120,
+      "h": 43,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_play_pause": {
+      "src": "./sprites/vinyl_btn_play_pause.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 130,
+      "h": 47,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_play_pause_pressed": {
+      "src": "./sprites/vinyl_btn_play_pause_pressed.webp",
+      "x": 5.0,
+      "y": 2.0,
+      "w": 120,
+      "h": 43,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_power": {
+      "src": "./sprites/vinyl_btn_power.webp",
+      "x": 0.0,
+      "y": 1.0,
+      "w": 134,
+      "h": 134,
+      "canvas": [
+        135,
+        135
+      ]
+    },
+    "vinyl_btn_power_pressed": {
+      "src": "./sprites/vinyl_btn_power_pressed.webp",
+      "x": 5.0,
+      "y": 5.0,
+      "w": 124,
+      "h": 124,
+      "canvas": [
+        135,
+        135
+      ]
+    },
+    "vinyl_btn_prew": {
+      "src": "./sprites/vinyl_btn_prew.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 130,
+      "h": 47,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_prew_pressed": {
+      "src": "./sprites/vinyl_btn_prew_pressed.webp",
+      "x": 5.0,
+      "y": 2.0,
+      "w": 120,
+      "h": 43,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_stop": {
+      "src": "./sprites/vinyl_btn_stop.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 130,
+      "h": 47,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_btn_stop_pressed": {
+      "src": "./sprites/vinyl_btn_stop_pressed.webp",
+      "x": 5.0,
+      "y": 2.0,
+      "w": 120,
+      "h": 43,
+      "canvas": [
+        130,
+        47
+      ]
+    },
+    "vinyl_disk": {
+      "src": "./sprites/vinyl_disk.webp",
+      "x": 354.0,
+      "y": 222.0,
+      "w": 1431,
+      "h": 1432,
+      "canvas": [
+        1500,
+        1484
+      ]
+    },
+    "vinyl_disk_glint": {
+      "src": "./sprites/vinyl_disk_glint.webp",
+      "x": 354.0,
+      "y": 220.0,
+      "w": 1430,
+      "h": 1438,
+      "canvas": [
+        1501,
+        1501
+      ]
+    },
+    "vinyl_fixator_closed": {
+      "src": "./sprites/vinyl_fixator_closed.webp",
+      "x": 2016.0,
+      "y": 734.0,
+      "w": 97,
+      "h": 53,
+      "canvas": [
+        97,
+        53
+      ]
+    },
+    "vinyl_fixator_open": {
+      "src": "./sprites/vinyl_fixator_open.webp",
+      "x": 2016.0,
+      "y": 734.0,
+      "w": 187,
+      "h": 53,
+      "canvas": [
+        188,
+        53
+      ]
+    },
+    "vinyl_mechanism": {
+      "src": "./sprites/vinyl_mechanism.webp",
+      "x": 1731.0,
+      "y": 166.0,
+      "w": 662,
+      "h": 697,
+      "canvas": [
+        662,
+        697
+      ]
+    },
+    "vinyl_platter": {
+      "src": "./sprites/vinyl_platter.webp",
+      "x": 252.0,
+      "y": 118.0,
+      "w": 1636,
+      "h": 1636,
+      "canvas": [
+        1636,
+        1636
+      ]
+    },
+    "vinyl_spindle": {
+      "src": "./sprites/vinyl_spindle.webp",
+      "x": 1044.0,
+      "y": 912.0,
+      "w": 46,
+      "h": 46,
+      "canvas": [
+        46,
+        46
+      ]
+    },
+    "vinyl_strobe_knob": {
+      "src": "./sprites/vinyl_strobe_knob.webp",
+      "x": 222.0,
+      "y": 1404.0,
+      "w": 136,
+      "h": 136,
+      "canvas": [
+        136,
+        136
+      ]
+    },
+    "vinyl_strobe_knob_glint": {
+      "src": "./sprites/vinyl_strobe_knob_glint.webp",
+      "x": 234.0,
+      "y": 1420.0,
+      "w": 107,
+      "h": 102,
+      "canvas": [
+        137,
+        136
+      ]
+    },
+    "vinyl_tonarm": {
+      "src": "./sprites/vinyl_tonarm.webp",
+      "x": 1775.0,
+      "y": 145.0,
+      "w": 411,
+      "h": 1653,
+      "canvas": [
+        411,
+        1653
+      ]
+    },
+    "vinyl_track_title": {
+      "src": "./sprites/vinyl_track_title.webp",
+      "x": 881.0,
+      "y": 1024.0,
+      "w": 386,
+      "h": 129,
+      "canvas": [
+        386,
+        129
+      ]
+    },
+    "vinyl_under_tonarm": {
+      "src": "./sprites/vinyl_under_tonarm.webp",
+      "x": 1885.0,
+      "y": 341.0,
+      "w": 321,
+      "h": 253,
+      "canvas": [
+        321,
+        253
+      ]
+    },
+    "vinyl_volume_thumb": {
+      "src": "./sprites/vinyl_volume_thumb.webp",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 95,
+      "h": 110,
+      "canvas": [
+        95,
+        110
+      ]
+    }
+  },
+  "buttons": [
+    {
+      "rect": [
+        178.0,
+        1638.0,
+        135.0,
+        135.0
+      ],
+      "normal": "vinyl_btn_power",
+      "pressed": "vinyl_btn_power_pressed",
+      "action": "power",
+      "label": "Сеть"
+    },
+    {
+      "rect": [
+        1654.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_prew",
+      "pressed": "vinyl_btn_prew_pressed",
+      "action": "prev",
+      "label": "Предыдущий трек"
+    },
+    {
+      "rect": [
+        1848.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_play_pause",
+      "pressed": "vinyl_btn_play_pause_pressed",
+      "action": "play",
+      "label": "Воспроизведение/пауза"
+    },
+    {
+      "rect": [
+        2042.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_next",
+      "pressed": "vinyl_btn_next_pressed",
+      "action": "next",
+      "label": "Следующий трек"
+    },
+    {
+      "rect": [
+        2236.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_stop",
+      "pressed": "vinyl_btn_stop_pressed",
+      "action": "stop",
+      "label": "Стоп"
+    }
+  ],
+  "pivots": {
+    "disk": [
+      1069.0,
+      937.5
+    ],
+    "tonarm": [
+      2079.25,
+      507.5
+    ],
+    "strobe": [
+      290.0,
+      1472.0
+    ]
+  },
+  "rects": {
+    "platter": [
+      252.0,
+      118.0,
+      1636.0,
+      1636.0
+    ],
+    "disk": [
+      319.0,
+      188.0,
+      1500.0,
+      1484.0
+    ],
+    "diskGlint": [
+      319.0,
+      186.0,
+      1501.0,
+      1501.0
+    ],
+    "trackTitle": [
+      881.0,
+      1024.0,
+      386.0,
+      129.0
+    ],
+    "titleText": [
+      926.18,
+      1043.35,
+      285.64,
+      64.5
+    ],
+    "strobeKnob": [
+      222.0,
+      1404.0,
+      136.0,
+      136.0
+    ],
+    "strobeGlint": [
+      221.0,
+      1402.0,
+      137.0,
+      136.0
+    ],
+    "speedControl": [
+      191.0,
+      1274.0,
+      370.0,
+      302.0
+    ],
+    "spindle": [
+      1044.0,
+      912.0,
+      46.0,
+      46.0
+    ],
+    "mechanism": [
+      1731.0,
+      166.0,
+      662.0,
+      697.0
+    ],
+    "tonarm": [
+      1775.0,
+      145.0,
+      411.0,
+      1653.0
+    ],
+    "underTonarm": [
+      1885.0,
+      341.0,
+      321.0,
+      253.0
+    ],
+    "fixatorOpen": [
+      2016.0,
+      734.0,
+      188.0,
+      53.0
+    ],
+    "fixatorClosed": [
+      2016.0,
+      734.0,
+      97.0,
+      53.0
+    ],
+    "volumeThumb": [
+      2277.0,
+      1288.0,
+      95.0,
+      110.0
+    ],
+    "volumeZone": [
+      2255.0,
+      1150.0,
+      140.0,
+      560.0
+    ]
+  },
+  "backlightSize": 30.0,
+  "tonearmOnAngle": 25.35,
+  "volumeTrack": {
+    "top": 1215.0,
+    "bottom": 1635.0
+  }
+}
