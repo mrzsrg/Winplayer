@@ -5,14 +5,12 @@
 //! созданные слои с переключением видимости. Порядок слоёв повторяет
 //! `paint/sprites.rs` из Windows-версии: опорный диск, лампа регулятора
 //! скорости поверх опорного диска, пластинка с бликом и этикеткой, шпиндель,
-//! база тонарма, открытая защёлка под тонармом, сам тонарм, пластина под
-//! тонармом, закрытая защёлка поверх тонарма, ручка строуба с бликом,
-//! бегунок громкости и кнопки с лампочками подсветки.
+//! база тонарма, защёлка под тонармом, сам тонарм, пластина под тонармом,
+//! ручка строуба с бликом, бегунок громкости и кнопки с лампочками подсветки.
 
 import layoutJson from "./generated/vinyl-layout.json";
 import {
   VINYL_HOLD_DELAY_MS,
-  VINYL_TONEARM_ON_ANGLE,
   vinylButtonLit,
   vinylPitchAngle,
   vinylPitchDragLevel,
@@ -236,11 +234,11 @@ export function buildVinyl(
   const spindle = canvasSprite("vinyl_spindle");
   root.append(spindle);
 
-  // База тонарма, открытая защёлка ПОД тонармом (при движении рука проходит
-  // поверх неё), сам тонарм, пластина под ним и закрытая защёлка ПОВЕРХ
-  // тонарма (накрывает руку у стойки, когда та на месте).
+  // База тонарма, защёлка и сам тонарм. Защёлка всегда лежит ПОД тонармом:
+  // открытая — пока рука идёт к пластинке, закрытая — после возврата на
+  // место. Сам тонарм выше любой защёлки; пластина под ним остаётся сверху.
   const mechanism = canvasSprite("vinyl_mechanism");
-  // Защёлка тонарма: открыта, пока тонарм ушёл с штатного места, защёлкнута
+  // Защёлка тонарма: открыта, пока рука ушла с штатного места, защёлкнута
   // — в покое и на обесточенном приборе.
   const fixatorClosed = canvasSprite("vinyl_fixator_closed", undefined);
   const fixatorOpen = canvasSprite("vinyl_fixator_open");
@@ -249,10 +247,10 @@ export function buildVinyl(
   const underTonarm = canvasSprite("vinyl_under_tonarm");
   root.append(
     mechanism,
+    fixatorClosed,
     fixatorOpen,
     tonarm,
     underTonarm,
-    fixatorClosed,
   );
 
   // Ручка строуба (pitch): крутится вокруг своего центра; блик поверх и не
@@ -377,10 +375,9 @@ export function buildVinyl(
       titleText.style.transform = angle;
       tonarm.style.transform = `rotate(${mechanics.armAngle}rad)`;
       strobe.style.transform = `rotate(${vinylPitchAngle(mechanics.pitchLevel)}rad)`;
-      // Защёлка открыта, пока тонарм ушёл с штатного места.
-      const open = mechanics.armAngle > VINYL_TONEARM_ON_ANGLE * 0.5;
-      fixatorOpen.style.display = open ? "" : "none";
-      fixatorClosed.style.display = open ? "none" : "";
+      // Защёлка открыта с начала хода тонарма и до его возврата на место.
+      fixatorOpen.style.display = mechanics.fixatorOpen ? "" : "none";
+      fixatorClosed.style.display = mechanics.fixatorOpen ? "none" : "";
     },
     setVolume(volume: number): void {
       const rect = vinylVolumeThumbRect(volume);

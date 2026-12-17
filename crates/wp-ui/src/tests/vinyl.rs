@@ -131,6 +131,50 @@ fn vinyl_tonearm_targets_match_the_transport() {
 }
 
 #[test]
+fn vinyl_fixator_opens_before_arm_and_closes_after_return() {
+    let mut vinyl = VinylState::new();
+    vinyl.power_on = true;
+    vinyl.tonearm_cue = true;
+    let target = vinyl.arm_target(PlaybackState::Stopped);
+    assert!(vinyl.advance_arm(target, 0.05));
+    assert!(vinyl.fixator_open, "защёлка должна открыться сразу");
+    assert_eq!(vinyl.arm_angle, 0.0, "тонарм ещё не должен двигаться");
+    vinyl.advance_arm(target, VINYL_FIXATOR_OPEN_DELAY - 0.05);
+    assert_eq!(
+        vinyl.arm_angle, 0.0,
+        "тонарм ждёт окончания паузы после открытия защёлки"
+    );
+    vinyl.advance_arm(target, 0.1);
+    assert!(vinyl.arm_angle > 0.0, "после паузы тонарм трогается");
+    assert!(vinyl.fixator_open);
+    for _ in 0..240 {
+        vinyl.advance_arm(target, 1.0 / 60.0);
+    }
+    assert!((vinyl.arm_angle - VINYL_TONEARM_ON_ANGLE).abs() <= 0.002);
+    assert!(vinyl.fixator_open);
+
+    // Обратный путь: сначала рука доходит до места, потом закрывается защёлка.
+    vinyl.tonearm_cue = false;
+    let home = vinyl.arm_target(PlaybackState::Stopped);
+    assert_eq!(home, 0.0);
+    vinyl.advance_arm(home, 1.0 / 60.0);
+    assert!(vinyl.arm_angle > 0.0);
+    assert!(vinyl.fixator_open);
+    for _ in 0..600 {
+        vinyl.advance_arm(home, 1.0 / 60.0);
+        if vinyl.arm_angle == 0.0 {
+            break;
+        }
+        assert!(
+            vinyl.fixator_open,
+            "защёлка не должна закрываться до возврата тонарма"
+        );
+    }
+    assert_eq!(vinyl.arm_angle, 0.0);
+    assert!(!vinyl.fixator_open);
+}
+
+#[test]
 fn vinyl_motor_runs_on_play_pause_and_cue() {
     let mut vinyl = VinylState::new();
     vinyl.power_on = true;

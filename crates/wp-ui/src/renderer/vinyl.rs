@@ -56,14 +56,10 @@ impl Renderer {
             dirty = true;
         }
         // Тонарм идёт к цели с плавным затуханием: без рывков в начале и в
-        // конце хода, как у настоящего привода тонарма.
+        // конце хода, как у настоящего привода тонарма. Защёлка открывается
+        // до начала движения и закрывается после возврата руки.
         let target = vinyl.arm_target(self.playback);
-        let diff = target - vinyl.arm_angle;
-        if diff.abs() > 0.002 {
-            vinyl.arm_angle += diff * (1.0 - (-dt * 5.0).exp());
-            dirty = true;
-        } else if vinyl.arm_angle != target {
-            vinyl.arm_angle = target;
+        if vinyl.advance_arm(target, dt) {
             dirty = true;
         }
         if dirty {
@@ -162,6 +158,12 @@ impl Renderer {
             vinyl.arm_angle = target;
             moved = true;
         }
+        let fixator_open = target > 0.0;
+        if vinyl.fixator_open != fixator_open {
+            vinyl.fixator_open = fixator_open;
+            moved = true;
+        }
+        vinyl.fixator_delay = 0.0;
         if vinyl.motor_running(self.playback) {
             let target_spin = VINYL_DISK_SPEED * vinyl.pitch_factor();
             if (vinyl.spin - target_spin).abs() > f32::EPSILON {

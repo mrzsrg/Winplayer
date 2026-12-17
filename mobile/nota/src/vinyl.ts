@@ -91,6 +91,11 @@ export const VINYL_TONEARM_EPS = 0.002;
 /** Скорость хода тонарма (1/с): плавное затухание без рывков. */
 export const VINYL_TONEARM_RATE = 5.0;
 
+/** Пауза после открытия защёлки перед началом хода тонарма (с): сначала
+ * защёлка открывается, затем рука трогается с места. На обратном пути
+ * порядок обратный — защёлка закрывается после возврата руки. */
+export const VINYL_FIXATOR_OPEN_DELAY = 0.2;
+
 /** Ход бегунка громкости (центр бегунка, design-единицы). Верх подобран
  * так, чтобы при максимуме верхний край бегунка (высота 110) доходил до
  * верхней границы утопленной панели шкалы (y = 1145). */
@@ -195,6 +200,11 @@ export class VinylMechanics {
   /** Текущий поворот тонарма: 0 — штатное место, на пластинке —
    * [`VINYL_TONEARM_ON_ANGLE`]. */
   armAngle = 0.0;
+  /** Защёлка открыта: включается до начала хода руки и остаётся открытой,
+   * пока рука не вернётся на штатное место. */
+  fixatorOpen = false;
+  /** Остаток паузы после открытия защёлки до начала хода тонарма (с). */
+  fixatorDelay = 0.0;
   /** Запрошен запуск: звук начнётся только после касания иглы диска. */
   tonearmCue = false;
   /** Направление перемотки: 0 — нет, +1 — вперёд, −1 — назад. */
@@ -272,6 +282,8 @@ export class VinylMechanics {
    * скорость: нужно при входе в окно «винил», пока музыка уже играет. */
   snap(playback: VinylPlayback): void {
     this.armAngle = this.armTarget(playback);
+    this.fixatorOpen = this.armAngle > 0;
+    this.fixatorDelay = 0;
     if (this.motorRunning(playback)) {
       this.spin = VINYL_DISK_SPEED * this.pitchFactor();
     }
@@ -300,17 +312,49 @@ export class VinylMechanics {
       dirty = true;
     }
     // Тонарм идёт к цели с плавным затуханием: без рывков в начале и в
-    // конце хода, как у настоящего привода тонарма.
+    // конце хода, как у настоящего привода тонарма. Защёлка открывается до
+    // начала движения и закрывается после возврата руки.
     const target = this.armTarget(playback);
-    const diff = target - this.armAngle;
-    if (Math.abs(diff) > VINYL_TONEARM_EPS) {
-      this.armAngle += diff * (1.0 - Math.exp(-step * VINYL_TONEARM_RATE));
-      dirty = true;
-    } else if (this.armAngle !== target) {
-      this.armAngle = target;
+    if (this.advanceArm(target, step)) {
       dirty = true;
     }
     return dirty;
+  }
+
+  /** Продвигает защёлку и тонарм к цели `target` на `dt` секунд. При
+   * движении на пластинку сначала открывается защёлка, затем после
+   * [`VINYL_FIXATOR_OPEN_DELAY`] начинает двигаться тонарм. На обратном пути
+   * тонарм доходит до штатного места, и только потом защёлка закрывается. */
+  private advanceArm(target: number, dt: number): boolean {
+    const step = Math.max(0, dt);
+    let moved = false;
+    if (target > 0 && !this.fixatorOpen) {
+      this.fixatorOpen = true;
+      this.fixatorDelay = VINYL_FIXATOR_OPEN_DELAY;
+      moved = true;
+    }
+    let armStep = step;
+    if (target > 0 && this.fixatorDelay > 0) {
+      const wait = Math.min(this.fixatorDelay, armStep);
+      this.fixatorDelay -= wait;
+      armStep -= wait;
+    }
+    if (armStep > 0) {
+      const diff = target - this.armAngle;
+      if (Math.abs(diff) > VINYL_TONEARM_EPS) {
+        this.armAngle += diff * (1.0 - Math.exp(-armStep * VINYL_TONEARM_RATE));
+        moved = true;
+      } else if (this.armAngle !== target) {
+        this.armAngle = target;
+        moved = true;
+      }
+    }
+    if (target === 0 && this.armAngle === 0 && this.fixatorOpen) {
+      this.fixatorOpen = false;
+      this.fixatorDelay = 0;
+      moved = true;
+    }
+    return moved;
   }
 }
 

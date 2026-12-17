@@ -52,6 +52,11 @@ pub(crate) const VINYL_TONEARM_PIVOT: [f32; 2] = [2079.25, 507.5];
 /// позу PSD (`tonarm_off`) в позу над пластинкой (`tonarm_on`).
 pub(crate) const VINYL_TONEARM_ON_ANGLE: f32 = 25.35_f32.to_radians();
 
+/// Пауза после открытия защёлки перед началом хода тонарма (с): сначала
+/// защёлка открывается, и только потом рука трогается с места. На обратном
+/// пути порядок обратный — защёлка закрывается после возврата руки.
+pub(crate) const VINYL_FIXATOR_OPEN_DELAY: f32 = 0.2;
+
 /// Скорость вращения пластинки: стандарт LP — 33⅓ оборота в минуту
 /// (0,5556 об/с ≈ 3,49 рад/с). На этикетке в PSD тоже «33».
 pub(crate) const VINYL_DISK_SPEED: f32 = TAU * (100.0 / 3.0) / 60.0;
@@ -249,6 +254,11 @@ pub(crate) struct VinylState {
     /// Текущий поворот тонарма вокруг оси: 0 — штатное место,
     /// [`VINYL_TONEARM_ON_ANGLE`] — на пластинке.
     pub(crate) arm_angle: f32,
+    /// Защёлка тонарма открыта: включается до начала хода руки и остаётся
+    /// открытой, пока рука не вернётся на штатное место.
+    pub(crate) fixator_open: bool,
+    /// Остаток паузы после открытия защёлки до начала хода тонарма (с).
+    pub(crate) fixator_delay: f32,
     /// Запрошен запуск: тонарм едет на пластинку, а звук должен начаться
     /// только после того, как игла коснётся диска (приложение ждёт
     /// [`Renderer::vinyl_tonearm_on_record`]).
@@ -277,6 +287,8 @@ impl VinylState {
             angle: 0.0,
             spin: 0.0,
             arm_angle: 0.0,
+            fixator_open: false,
+            fixator_delay: 0.0,
             tonearm_cue: false,
             seek_dir: 0,
             pitch_level: VINYL_PITCH_NEUTRAL,
@@ -321,6 +333,44 @@ impl VinylState {
     /// Угол поворота спрайта ручки строуба.
     pub(crate) fn pitch_angle(&self) -> f32 {
         vinyl_pitch_angle(self.pitch_level)
+    }
+
+    /// Продвигает защёлку и тонарм к цели `target` на `dt` секунд.
+    ///
+    /// При движении на пластинку сначала открывается защёлка, затем после
+    /// [`VINYL_FIXATOR_OPEN_DELAY`] начинает двигаться тонарм. На обратном
+    /// пути тонарм доходит до штатного места, и только после этого защёлка
+    /// закрывается. Возвращает `true`, если что-то изменилось.
+    pub(crate) fn advance_arm(&mut self, target: f32, dt: f32) -> bool {
+        let dt = dt.max(0.0);
+        let mut moved = false;
+        if target > 0.0 && !self.fixator_open {
+            self.fixator_open = true;
+            self.fixator_delay = VINYL_FIXATOR_OPEN_DELAY;
+            moved = true;
+        }
+        let mut arm_dt = dt;
+        if target > 0.0 && self.fixator_delay > 0.0 {
+            let wait = self.fixator_delay.min(arm_dt);
+            self.fixator_delay -= wait;
+            arm_dt -= wait;
+        }
+        if arm_dt > 0.0 {
+            let diff = target - self.arm_angle;
+            if diff.abs() > 0.002 {
+                self.arm_angle += diff * (1.0 - (-arm_dt * 5.0).exp());
+                moved = true;
+            } else if self.arm_angle != target {
+                self.arm_angle = target;
+                moved = true;
+            }
+        }
+        if target == 0.0 && self.arm_angle == 0.0 && self.fixator_open {
+            self.fixator_open = false;
+            self.fixator_delay = 0.0;
+            moved = true;
+        }
+        moved
     }
 }
 

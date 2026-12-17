@@ -10,6 +10,7 @@ import layout from "../src/generated/vinyl-layout.json";
 import { TAU } from "../src/nota";
 import {
   VINYL_DISK_SPEED,
+  VINYL_FIXATOR_OPEN_DELAY,
   VINYL_HOLD_DELAY_MS,
   VINYL_PREV_RESTART_SECS,
   VINYL_SEEK_HOLD_REPEAT_MS,
@@ -150,6 +151,43 @@ describe("механика VinylMechanics", () => {
     expect(mech.tonearmOnRecord()).toBe(true);
   });
 
+  it("защёлка открывается до хода тонарма и закрывается после возврата", () => {
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.cue();
+    // Инициация движения: сначала открывается защёлка, рука ещё на месте.
+    mech.advance(0.05, "stopped");
+    expect(mech.fixatorOpen).toBe(true);
+    expect(mech.armAngle).toBe(0);
+    // Пауза после открытия: тонарм всё ещё не движется.
+    mech.advance(VINYL_FIXATOR_OPEN_DELAY - 0.05, "stopped");
+    expect(mech.armAngle).toBe(0);
+    // После паузы тонарм трогается, защёлка остаётся открытой.
+    mech.advance(0.1, "stopped");
+    expect(mech.armAngle).toBeGreaterThan(0);
+    expect(mech.fixatorOpen).toBe(true);
+    for (let i = 0; i < 240 && !mech.tonearmOnRecord(); i += 1) {
+      mech.advance(1 / 60, "stopped");
+    }
+    expect(mech.tonearmOnRecord()).toBe(true);
+    expect(mech.fixatorOpen).toBe(true);
+
+    // Обратный путь: сначала рука идёт домой, защёлка ещё открыта.
+    mech.cancelCue();
+    mech.advance(1 / 60, "stopped");
+    expect(mech.armAngle).toBeGreaterThan(0);
+    expect(mech.fixatorOpen).toBe(true);
+    // Защёлка закрывается только после возврата на штатное место.
+    for (let i = 0; i < 600 && mech.armAngle > 0; i += 1) {
+      mech.advance(1 / 60, "stopped");
+      if (mech.armAngle > 0) {
+        expect(mech.fixatorOpen).toBe(true);
+      }
+    }
+    expect(mech.armAngle).toBe(0);
+    expect(mech.fixatorOpen).toBe(false);
+  });
+
   it("запрошенный запуск снимается отменой", () => {
     const mech = new VinylMechanics();
     expect(mech.cue()).toBe(true);
@@ -174,9 +212,11 @@ describe("механика VinylMechanics", () => {
     mech.powerOn = true;
     mech.snap("playing");
     expect(mech.armAngle).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+    expect(mech.fixatorOpen).toBe(true);
     expect(mech.spin).toBeCloseTo(VINYL_DISK_SPEED, 10);
     mech.snap("stopped");
     expect(mech.armAngle).toBe(0);
+    expect(mech.fixatorOpen).toBe(false);
   });
 
   it("пауза: диск продолжает крутиться (опорный маховик)", () => {
