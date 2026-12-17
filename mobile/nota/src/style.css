@@ -127,6 +127,15 @@ html.deck-zoomed body {
   gap: 10px;
 }
 
+/* Увеличенное окно выходит за сцену и перекрывает точки, но `#stage-track`
+   создаёт свой контекст наложения (`will-change`), поэтому точки, лежащие
+   после сцены в DOM, иначе рисовались бы поверх окна. Пока идёт зум, прячем
+   их совсем — свайп окон в этом режиме всё равно выключен. */
+#app.deck-zoomed #window-dots {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .window-dot {
   width: 8px;
   height: 8px;

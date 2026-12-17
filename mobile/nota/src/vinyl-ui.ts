@@ -4,9 +4,10 @@
 //! повороты — CSS transform (120 Гц на ProMotion), состояния кнопок — заранее
 //! созданные слои с переключением видимости. Порядок слоёв повторяет
 //! `paint/sprites.rs` из Windows-версии: опорный диск, лампа регулятора
-//! скорости под пластинкой, пластинка с бликом и этикеткой, шпиндель, база
-//! тонарма, защёлка, сам тонарм, пластина под тонармом, ручка строуба с
-//! бликом, бегунок громкости и кнопки с лампочками подсветки.
+//! скорости поверх опорного диска, пластинка с бликом и этикеткой, шпиндель,
+//! база тонарма, открытая защёлка под тонармом, сам тонарм, пластина под
+//! тонармом, закрытая защёлка поверх тонарма, ручка строуба с бликом,
+//! бегунок громкости и кнопки с лампочками подсветки.
 
 import layoutJson from "./generated/vinyl-layout.json";
 import {
@@ -194,17 +195,18 @@ export function buildVinyl(
   const background = canvasSprite("vinyl_background");
   root.append(background);
 
-  // Регулятор скорости (OFF/33/45): лампа погашена и подсвечена. Рисуется
-  // под пластинкой — её край перекрывает часть свечения, как в PSD.
-  const speedOff = canvasSprite("speed_control_light_off");
-  const speedOn = canvasSprite("speed_control_light_on");
-  speedOn.style.display = "none";
-  root.append(speedOff, speedOn);
-
   // Опорный диск виден и без пластинки: это вертушка проигрывателя. Крутится
   // вместе с пластинкой (та же ось шпинделя).
   const platter = canvasSprite("vinyl_platter", pivots.disk);
   root.append(platter);
+
+  // Регулятор скорости (OFF/33/45): лампа погашена и подсвечена. Рисуется
+  // поверх опорного диска, но под пластинкой: край пластинки перекрывает
+  // часть свечения, как в PSD.
+  const speedOff = canvasSprite("speed_control_light_off");
+  const speedOn = canvasSprite("speed_control_light_on");
+  speedOn.style.display = "none";
+  root.append(speedOff, speedOn);
 
   // Пластинка лежит на опорном диске и крутится вокруг шпинделя; без диска
   // в ленте её нет вовсе. Блик НЕ вращается (отражение света).
@@ -234,8 +236,9 @@ export function buildVinyl(
   const spindle = canvasSprite("vinyl_spindle");
   root.append(spindle);
 
-  // База тонарма, защёлка ПОД тонармом (при движении рука проходит поверх
-  // открытой защёлки), сам тонарм и пластина с шайбой.
+  // База тонарма, открытая защёлка ПОД тонармом (при движении рука проходит
+  // поверх неё), сам тонарм, пластина под ним и закрытая защёлка ПОВЕРХ
+  // тонарма (накрывает руку у стойки, когда та на месте).
   const mechanism = canvasSprite("vinyl_mechanism");
   // Защёлка тонарма: открыта, пока тонарм ушёл с штатного места, защёлкнута
   // — в покое и на обесточенном приборе.
@@ -244,7 +247,13 @@ export function buildVinyl(
   fixatorOpen.style.display = "none";
   const tonarm = canvasSprite("vinyl_tonarm", pivots.tonarm);
   const underTonarm = canvasSprite("vinyl_under_tonarm");
-  root.append(mechanism, fixatorClosed, fixatorOpen, tonarm, underTonarm);
+  root.append(
+    mechanism,
+    fixatorOpen,
+    tonarm,
+    underTonarm,
+    fixatorClosed,
+  );
 
   // Ручка строуба (pitch): крутится вокруг своего центра; блик поверх и не
   // вращается.

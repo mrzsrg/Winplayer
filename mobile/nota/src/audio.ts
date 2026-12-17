@@ -13,6 +13,16 @@
 //! При `document.hidden` звук переезжает на `background` (позиция и скорость
 //! переносятся), при возврате — обратно на `element`. `createMediaElementSource`
 //! необратим, поэтому элемент приходится дублировать, а не отключать.
+//!
+//! Ограничение WebKit на iPhone: до Safari 27 смена `playbackRate` у
+//! медиаэлемента, подключённого к `AudioContext` через
+//! `createMediaElementSource`, искажает или глушит звук (WebKit #240405).
+//! Поэтому на iOS `this.element` в графе всегда остаётся на скорости 1, а
+//! не-1 темп (строуб «винила», скорость 9, живая перемотка) играет
+//! декодированный через `decodeAudioData` трек в `AudioBufferSourceNode`,
+//! подключённый к тому же фильтру СШП и тракту VU. Пока буфер декодируется
+//! или трек слишком длинный для памяти, элемент продолжает звучать на 1×,
+//! так что регулировка строуба не обрывает звук.
 
 import { describeError, diagLog } from "./diag";
 
@@ -48,6 +58,28 @@ const METER_BLOCK_SAMPLES = 1024;
 /** Сколько копий `rewind.mp3` склеиваем в WAV-луп. */
 const REWIND_LOOP_COPIES = 8;
 
+/** Пределы буфера для смены темпа на iOS: длинный трек в PCM-памяти
+ * (10 минут стерео ≈ 100 МБ) на телефоне лучше не декодировать — такой
+ * трек продолжит играть на 1× обычным элементом без обрыва звука. */
+const BUFFER_MAX_SECONDS = 10 * 60;
+const BUFFER_MAX_BYTES = 64 * 1024 * 1024;
+
+/** iPhone/iPad (включая iPadOS в режиме настольного UA). */
+function isIosWebKit(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const ua = navigator.userAgent ?? "";
+  if (/iP(hone|ad|od)/.test(ua)) {
+    return true;
+  }
+  return (
+    /Macintosh/.test(ua) &&
+    ((navigator as Navigator & { maxTouchPoints?: number }).maxTouchPoints ??
+      0) > 1
+  );
+}
+
 export class AudioEngine {
   /** Передний план: элемент, подключённый к Web Audio (СШП и VU). */
   readonly element: HTMLAudioElement;
@@ -78,6 +110,21 @@ export class AudioEngine {
   /** Общая громкость: одна на оба плеера (бегунок на «виниле»). */
   private masterVolume = 1;
   private currentUrl: string | null = null;
+  /** iOS-обход WebKit: графовый элемент не меняет playbackRate. */
+  private readonly iosPitchSafe = isIosWebKit();
+  private decodedUrl: string | null = null;
+  private decodedBuffer: AudioBuffer | null = null;
+  private decodeInFlight: string | null = null;
+  private decodeFailed: string | null = null;
+  private decodeToken = 0;
+  /** Передний план сейчас играет буфером (а не медиаэлементом). */
+  private bufferRoute = false;
+  private bufferSource: AudioBufferSourceNode | null = null;
+  private bufferPlaying = false;
+  /** Позиция буфера на якоре `bufferStartedAt` (секунды трека). */
+  private bufferOffset = 0;
+  private bufferStartedAt = 0;
+  private bufferRate = 1;
   /** Фоновый тракт включён: страница скрыта, звук должен идти через него. */
   private backgroundActive = false;
   /** Какой трек уже загружен в фоновый элемент. */
@@ -190,7 +237,8 @@ export class AudioEngine {
         const position = this.foregroundPending;
         this.foregroundPending = null;
         this.setPosition(audio, position);
-        this.startAudio(audio);
+        this.bufferOffset = position;
+        this.startForeground(position);
       }
       if (audio === this.activeElement) {
         this.onLoadedMetadata?.();
@@ -210,6 +258,12 @@ export class AudioEngine {
       if (!Ctor) {
         diagLog("warn", "звук: Web Audio недоступен — без СШП и метра");
         return;
+      }
+      // Пока граф ещё не подключён, элемент мог получить скорость не 1
+      // (например, 9,53 см/с до первого жеста). Возвращаем 1 до создания
+      // MediaElementSource, чтобы WebKit не унаследовал сломанный темп.
+      if (this.iosPitchSafe && this.element.playbackRate !== 1) {
+        this.element.playbackRate = 1;
       }
       try {
         const context = new Ctor({ latencyHint: "interactive" });
@@ -249,6 +303,14 @@ export class AudioEngine {
         ];
         this.applyGains();
         this.applyNoise();
+        this.applyRate();
+        if (
+          this.iosPitchSafe &&
+          this.currentUrl !== null &&
+          !this.backgroundActive
+        ) {
+          this.ensureDecoded(this.currentUrl);
+        }
         // Готовим бесшовный луп перемотки заранее: decodeAudioData работает
         // и без запущенного контекста, а к первому нажатию FF/REW WAV уже будет.
         void this.buildSeamlessRewind();
@@ -267,11 +329,21 @@ export class AudioEngine {
   }
 
   get playing(): boolean {
+    if (!this.backgroundActive && this.bufferRoute) {
+      return this.bufferPlaying;
+    }
     const audio = this.activeElement;
     return !audio.paused && !audio.ended;
   }
 
   get duration(): number {
+    if (
+      !this.backgroundActive &&
+      this.bufferRoute &&
+      this.decodedBuffer !== null
+    ) {
+      return this.decodedBuffer.duration;
+    }
     const audio = this.activeElement;
     const value = audio.duration;
     if (Number.isFinite(value) && value > 0) {
@@ -285,6 +357,9 @@ export class AudioEngine {
   }
 
   get playbackRate(): number {
+    if (this.iosPitchSafe && this.context && !this.backgroundActive) {
+      return this.targetRate();
+    }
     return this.activeElement.playbackRate || (this.vinylMode ? this.pitch : this.rate);
   }
 
@@ -303,6 +378,9 @@ export class AudioEngine {
     ) {
       return this.fallbackTime;
     }
+    if (!this.backgroundActive && this.bufferRoute) {
+      return this.bufferPositionNow();
+    }
     return this.activeElement.currentTime || 0;
   }
 
@@ -313,12 +391,27 @@ export class AudioEngine {
       this.backgroundPending.position = position;
       return;
     }
-    const audio = this.activeElement;
     // Фоновый элемент ещё не получил src — позиция применится при запуске.
-    if (audio === this.background && this.backgroundUrl !== this.currentUrl) {
+    if (
+      this.backgroundActive &&
+      this.backgroundUrl !== this.currentUrl
+    ) {
       return;
     }
-    this.setPosition(audio, position);
+    if (this.backgroundActive) {
+      this.setPosition(this.background, position);
+      return;
+    }
+    if (this.foregroundPending !== null) {
+      this.foregroundPending = position;
+      this.setPosition(this.element, position);
+      return;
+    }
+    if (this.bufferRoute && this.canUseDecodedBuffer()) {
+      this.seekBuffer(position);
+      return;
+    }
+    this.setPosition(this.element, position);
   }
 
   /** Загружает трек во оба элемента; `url` — blob-ссылка из библиотеки.
@@ -331,6 +424,7 @@ export class AudioEngine {
       // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
       if (this.currentUrl !== null) {
         this.currentUrl = null;
+        this.resetBufferState();
         for (const audio of [this.element, this.background]) {
           audio.removeAttribute("src");
           audio.load();
@@ -344,6 +438,7 @@ export class AudioEngine {
     let started = false;
     if (this.currentUrl !== url) {
       this.currentUrl = url;
+      this.resetBufferState();
       // Оба элемента грузят один и тот же трек. Фоновому хватает метаданных:
       // так при сворачивании позиция восстанавливается seek-ом сразу, ещё до
       // того, как iOS подвесит JavaScript вкладки, а не «дождётся событий».
@@ -368,6 +463,16 @@ export class AudioEngine {
       this.meterTime = 0;
     }
     this.applyRate();
+    if (
+      this.iosPitchSafe &&
+      this.context &&
+      this.currentUrl !== null &&
+      !this.backgroundActive
+    ) {
+      // Прогреваем декодирование сразу: к первому движению строуба буфер уже
+      // готов и звук переключается на новую скорость без паузы.
+      this.ensureDecoded(this.currentUrl);
+    }
     if (autoplay && !started) {
       this.play();
     }
@@ -390,7 +495,15 @@ export class AudioEngine {
       }
       return;
     }
-    this.startAudio(this.element);
+    if (this.iosPitchSafe && this.context && this.currentUrl !== null) {
+      this.ensureDecoded(this.currentUrl);
+    }
+    // Повторный play() на уже играющем буфере — no-op, как у элемента:
+    // иначе seek()+play() в конце живой перемотки перезапускал бы источник.
+    if (this.bufferRoute && this.bufferPlaying) {
+      return;
+    }
+    this.startForeground();
   }
 
   /** Поднимает Web Audio-граф после того, как iOS подвесила его при
@@ -413,8 +526,13 @@ export class AudioEngine {
     // Опираемся на намерение, а не на `paused`: iOS вправе сама остановить
     // элемент при уходе в фон, но музыка должна продолжиться.
     const playing = this.wantedPlay && !this.element.ended;
-    const time = this.element.currentTime;
+    const time = this.currentTime;
     this.fallbackTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+    if (this.bufferRoute) {
+      this.haltBufferSource();
+      this.bufferRoute = false;
+      this.bufferOffset = this.fallbackTime;
+    }
     this.backgroundActive = true;
     this.foregroundPending = null;
     this.usePlaybackSession();
@@ -423,8 +541,8 @@ export class AudioEngine {
     // `play()` без жеста пользователя.
     if (playing) {
       this.startBackground(this.fallbackTime, true);
-      this.element.pause();
     }
+    this.element.pause();
     diagLog("info", "звук: фон — медиаэлемент без графа", {
       position: Math.round(this.fallbackTime * 10) / 10,
       playing,
@@ -456,6 +574,8 @@ export class AudioEngine {
     this.backgroundActive = false;
     this.backgroundPending = null;
     this.fallbackTime = position;
+    this.bufferRoute = false;
+    this.bufferOffset = position;
     if (this.currentUrl !== null) {
       if (this.element.getAttribute("src") !== this.currentUrl) {
         this.element.src = this.currentUrl;
@@ -463,9 +583,14 @@ export class AudioEngine {
       }
       this.applyRate();
       if (playing) {
-        if (this.element.readyState >= 1) {
-          this.setPosition(this.element, position);
-          this.startAudio(this.element);
+        const canBuffer =
+          this.iosPitchSafe &&
+          this.targetRate() !== 1 &&
+          this.canUseDecodedBuffer();
+        if (canBuffer) {
+          this.playBufferAt(position);
+        } else if (this.element.readyState >= 1) {
+          this.startForeground(position);
         } else {
           // Позицию применим и запустим по loadedmetadata — seek до
           // метаданных на iOS ставится в очередь и рвёт запуск.
@@ -485,6 +610,10 @@ export class AudioEngine {
   pause(): void {
     this.wantedPlay = false;
     this.background.pause();
+    if (this.bufferRoute) {
+      this.stopBufferPlayback();
+      this.setPosition(this.element, this.bufferOffset);
+    }
     this.element.pause();
     // Отложенный запуск фона не должен «выстрелить» после паузы.
     if (this.backgroundPending) {
@@ -746,16 +875,341 @@ export class AudioEngine {
     }
   }
 
-  private applyRate(): void {
-    const rate = (this.vinylMode ? this.pitch : this.rate) * this.seekBoost;
-    for (const audio of [this.element, this.background]) {
-      // Лишняя запись того же значения (на каждом pointermove строуба)
-      // заставляет WebKit на iOS перестраивать аудиотракт и «роняет» звук.
-      if (Math.abs(audio.playbackRate - rate) > 0.0001) {
-        audio.playbackRate = rate;
-      }
-      this.applyPitchMode(audio);
+  private targetRate(): number {
+    return (this.vinylMode ? this.pitch : this.rate) * this.seekBoost;
+  }
+
+  private setMediaRate(audio: HTMLAudioElement, rate: number): void {
+    // Лишняя запись того же значения (на каждом pointermove строуба)
+    // заставляет WebKit на iOS перестраивать аудиотракт и «роняет» звук.
+    if (Math.abs(audio.playbackRate - rate) > 0.0001) {
+      audio.playbackRate = rate;
     }
+  }
+
+  /** Графовый элемент на iOS всегда остаётся на 1×: иначе WebKit рвёт звук. */
+  private guardElementRate(): void {
+    if (Math.abs(this.element.playbackRate - 1) > 0.0001) {
+      this.element.playbackRate = 1;
+    }
+  }
+
+  private applyRate(): void {
+    const rate = this.targetRate();
+    this.setMediaRate(this.background, rate);
+    this.applyPitchMode(this.background);
+    if (this.iosPitchSafe && this.context) {
+      this.guardElementRate();
+      this.applyPitchMode(this.element);
+      if (this.backgroundActive) {
+        return;
+      }
+      if (this.bufferRoute && this.canUseDecodedBuffer()) {
+        this.updateBufferRate(rate);
+        return;
+      }
+      if (rate !== 1) {
+        if (this.canUseDecodedBuffer()) {
+          if (!this.element.paused && !this.element.ended) {
+            this.playBufferAt(this.element.currentTime || 0);
+          }
+        } else {
+          this.ensureDecoded(this.currentUrl);
+        }
+      }
+      return;
+    }
+    this.setMediaRate(this.element, rate);
+    this.applyPitchMode(this.element);
+  }
+
+  /**
+   * Запускает передний план с текущей (или заданной) позиции. На iOS при
+   * готовом буфере и темпе не 1 выбирает AudioBufferSourceNode; если буфера
+   * ещё нет — играет элемент на 1×, а буфер подхватит после декодирования.
+   */
+  private startForeground(position?: number): void {
+    if (position !== undefined) {
+      this.setPosition(this.element, position);
+      this.bufferOffset = position;
+    }
+    if (this.iosPitchSafe && this.context) {
+      this.guardElementRate();
+      if (this.bufferRoute && this.canUseDecodedBuffer()) {
+        const pos =
+          position !== undefined ? position : this.bufferPositionNow();
+        this.playBufferAt(pos);
+        return;
+      }
+      if (this.targetRate() !== 1 && this.canUseDecodedBuffer()) {
+        const pos =
+          position !== undefined ? position : this.element.currentTime || 0;
+        this.playBufferAt(pos);
+        return;
+      }
+    }
+    this.startAudio(this.element);
+  }
+
+  private canUseDecodedBuffer(): boolean {
+    return (
+      this.iosPitchSafe &&
+      this.context !== null &&
+      this.filter !== null &&
+      !this.backgroundActive &&
+      this.currentUrl !== null &&
+      this.decodedUrl === this.currentUrl &&
+      this.decodedBuffer !== null
+    );
+  }
+
+  private ensureDecoded(url: string | null): void {
+    if (!this.iosPitchSafe || !this.context || url === null) {
+      return;
+    }
+    if (
+      this.decodedUrl === url ||
+      this.decodeInFlight === url ||
+      this.decodeFailed === url
+    ) {
+      return;
+    }
+    const context = this.context;
+    const token = ++this.decodeToken;
+    this.decodeInFlight = url;
+    void this.decodeTrack(url, context, token);
+  }
+
+  private async decodeTrack(
+    url: string,
+    context: AudioContext,
+    token: number,
+  ): Promise<void> {
+    try {
+      const response = await fetch(url);
+      if (response.ok === false) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = await response.arrayBuffer();
+      if (token !== this.decodeToken || this.currentUrl !== url) {
+        return;
+      }
+      if (data.byteLength > BUFFER_MAX_BYTES) {
+        this.decodeInFlight = null;
+        this.decodeFailed = url;
+        diagLog("info", "звук: трек длинный — темп без буфера", { url });
+        return;
+      }
+      const buffer = await context.decodeAudioData(data);
+      if (token !== this.decodeToken || this.currentUrl !== url) {
+        return;
+      }
+      if (
+        !Number.isFinite(buffer.duration) ||
+        buffer.duration <= 0 ||
+        buffer.duration > BUFFER_MAX_SECONDS
+      ) {
+        this.decodeInFlight = null;
+        this.decodeFailed = url;
+        diagLog("info", "звук: трек длинный — темп без буфера", {
+          url,
+          duration: Math.round(buffer.duration * 10) / 10,
+        });
+        return;
+      }
+      this.decodeInFlight = null;
+      this.decodedUrl = url;
+      this.decodedBuffer = buffer;
+      // Элемент мог уже играть на 1×, пока декодировался буфер: переводим звук
+      // на нужную скорость с той же позиции без паузы.
+      this.applyRate();
+    } catch (error) {
+      if (token !== this.decodeToken) {
+        return;
+      }
+      this.decodeInFlight = null;
+      this.decodeFailed = url;
+      diagLog("warn", "звук: не удалось декодировать трек для темпа", {
+        url,
+        ...describeError(error),
+      });
+    }
+  }
+
+  private resetBufferState(): void {
+    this.haltBufferSource();
+    this.bufferRoute = false;
+    this.bufferOffset = 0;
+    this.bufferRate = 1;
+    this.decodeToken += 1;
+    this.decodedUrl = null;
+    this.decodedBuffer = null;
+    this.decodeInFlight = null;
+    this.decodeFailed = null;
+  }
+
+  private haltBufferSource(): void {
+    const source = this.bufferSource;
+    if (!source) {
+      return;
+    }
+    this.bufferSource = null;
+    this.bufferPlaying = false;
+    source.onended = null;
+    try {
+      source.stop();
+    } catch {
+      // Источник уже остановлен.
+    }
+    try {
+      source.disconnect();
+    } catch {
+      // Не был подключён.
+    }
+  }
+
+  private stopBufferPlayback(): void {
+    if (this.bufferPlaying) {
+      this.syncBufferPosition();
+    }
+    this.haltBufferSource();
+  }
+
+  /** Запуск/перезапуск буфера с позиции `bufferOffset` на текущем темпе. */
+  private startBufferSource(): boolean {
+    const context = this.context;
+    const buffer = this.decodedBuffer;
+    const filter = this.filter;
+    if (
+      !context ||
+      !buffer ||
+      !filter ||
+      this.backgroundActive ||
+      !this.canUseDecodedBuffer()
+    ) {
+      return false;
+    }
+    this.haltBufferSource();
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    const rate = this.targetRate();
+    source.playbackRate.value = rate;
+    source.connect(filter);
+    source.onended = () => this.onBufferSourceEnded(source);
+    this.bufferSource = source;
+    this.bufferPlaying = true;
+    this.bufferRate = rate;
+    this.bufferStartedAt = context.currentTime;
+    const offset = Math.min(
+      Math.max(0, this.bufferOffset),
+      Math.max(0, buffer.duration - 0.001),
+    );
+    source.start(0, offset);
+    return true;
+  }
+
+  /** Переводит передний план с элемента (или паузы) на буфер с позиции. */
+  private playBufferAt(position: number): boolean {
+    const buffer = this.decodedBuffer;
+    if (!buffer || !this.canUseDecodedBuffer()) {
+      return false;
+    }
+    let start = Number.isFinite(position) ? Math.max(0, position) : 0;
+    if (start >= buffer.duration - 0.001) {
+      start = 0;
+    }
+    this.haltBufferSource();
+    this.bufferRoute = true;
+    this.bufferOffset = start;
+    this.element.pause();
+    this.setPosition(this.element, start);
+    return this.startBufferSource();
+  }
+
+  private seekBuffer(position: number): void {
+    const buffer = this.decodedBuffer;
+    if (!buffer) {
+      this.setPosition(this.element, position);
+      return;
+    }
+    const clamped = Math.min(Math.max(0, position), buffer.duration);
+    const wasPlaying = this.bufferPlaying;
+    if (wasPlaying) {
+      this.haltBufferSource();
+    }
+    this.bufferOffset = clamped;
+    this.setPosition(this.element, clamped);
+    if (!wasPlaying) {
+      return;
+    }
+    if (clamped >= buffer.duration - 0.001) {
+      this.bufferOffset = buffer.duration;
+      this.wantedPlay = false;
+      this.onTimeUpdate?.();
+      this.onEnded?.();
+      return;
+    }
+    this.startBufferSource();
+  }
+
+  private syncBufferPosition(): void {
+    if (!this.bufferPlaying || !this.context) {
+      return;
+    }
+    const max = this.decodedBuffer?.duration ?? Number.POSITIVE_INFINITY;
+    const now = this.context.currentTime;
+    const elapsed = Math.max(0, now - this.bufferStartedAt);
+    this.bufferOffset = Math.min(
+      max,
+      Math.max(0, this.bufferOffset + elapsed * this.bufferRate),
+    );
+    this.bufferStartedAt = now;
+  }
+
+  private bufferPositionNow(): number {
+    if (!this.bufferPlaying || !this.context) {
+      return this.bufferOffset;
+    }
+    const max = this.decodedBuffer?.duration ?? Number.POSITIVE_INFINITY;
+    const elapsed = Math.max(0, this.context.currentTime - this.bufferStartedAt);
+    return Math.min(
+      max,
+      Math.max(0, this.bufferOffset + elapsed * this.bufferRate),
+    );
+  }
+
+  private updateBufferRate(rate: number): void {
+    if (this.bufferPlaying) {
+      // Сначала фиксируем позицию на старой скорости, потом меняем темп.
+      this.syncBufferPosition();
+    }
+    this.bufferRate = rate;
+    if (this.bufferSource) {
+      this.bufferSource.playbackRate.value = rate;
+    }
+  }
+
+  private onBufferSourceEnded(source: AudioBufferSourceNode): void {
+    if (source !== this.bufferSource) {
+      return;
+    }
+    this.bufferSource = null;
+    if (!this.bufferPlaying) {
+      return;
+    }
+    this.bufferPlaying = false;
+    try {
+      source.disconnect();
+    } catch {
+      // Уже отключён.
+    }
+    this.bufferOffset = this.decodedBuffer?.duration ?? this.bufferPositionNow();
+    this.wantedPlay = false;
+    if (this.backgroundActive) {
+      return;
+    }
+    this.onTimeUpdate?.();
+    this.onEnded?.();
   }
 
   private applyMasterVolume(): void {

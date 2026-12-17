@@ -709,8 +709,9 @@ impl Renderer {
                         VINYL_SPINDLE,
                     );
                     // Базовые детали тонарма: база, защёлка и сам тонарм.
-                    // Защёлка лежит ПОД тонармом, чтобы при движении рука
-                    // проходила поверх открытой защёлки, как в PSD.
+                    // Открытая защёлка лежит ПОД тонармом, чтобы при движении
+                    // рука проходила поверх неё, как в PSD. Закрытая — поверх
+                    // тонарма: она накрывает руку у стойки, когда та на месте.
                     push_sprite_alpha(
                         &mut draws,
                         &mut vertices,
@@ -719,20 +720,17 @@ impl Renderer {
                         "vinyl_mechanism".to_owned(),
                         VINYL_MECHANISM,
                     );
-                    let (fixator, fixator_rect) = if vinyl.arm_angle > VINYL_TONEARM_ON_ANGLE * 0.5
-                    {
-                        ("vinyl_fixator_open", VINYL_FIXATOR_OPEN)
-                    } else {
-                        ("vinyl_fixator_closed", VINYL_FIXATOR_CLOSED)
-                    };
-                    push_sprite_alpha(
-                        &mut draws,
-                        &mut vertices,
-                        &self.sprites,
-                        self.design_size,
-                        fixator.to_owned(),
-                        fixator_rect,
-                    );
+                    let fixator_open = vinyl.arm_angle > VINYL_TONEARM_ON_ANGLE * 0.5;
+                    if fixator_open {
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_fixator_open".to_owned(),
+                            VINYL_FIXATOR_OPEN,
+                        );
+                    }
                     push_sprite_alpha_rotated(
                         &mut draws,
                         &mut vertices,
@@ -751,6 +749,16 @@ impl Renderer {
                         "vinyl_under_tonarm".to_owned(),
                         VINYL_UNDER_TONARM,
                     );
+                    if !fixator_open {
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_fixator_closed".to_owned(),
+                            VINYL_FIXATOR_CLOSED,
+                        );
+                    }
                     // Бегунок громкости едет по шкале VOLUME от текущего
                     // уровня: уровень общий с аудиодвижком.
                     push_sprite_alpha(
