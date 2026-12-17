@@ -709,9 +709,9 @@ impl Renderer {
                         VINYL_SPINDLE,
                     );
                     // Базовые детали тонарма: база, защёлка и сам тонарм.
-                    // Защёлка всегда лежит ПОД тонармом: открытая — пока рука
-                    // идёт к пластинке, закрытая — после возврата на место.
-                    // Тонарм при этом выше любой защёлки.
+                    // Пока защёлка закрыта, она лежит ПОВЕРХ тонарма и
+                    // накрывает его у стойки. Как только защёлка открывается,
+                    // она уходит ПОД тонарм, и рука рисуется поверх неё.
                     push_sprite_alpha(
                         &mut draws,
                         &mut vertices,
@@ -720,19 +720,16 @@ impl Renderer {
                         "vinyl_mechanism".to_owned(),
                         VINYL_MECHANISM,
                     );
-                    let fixator = if vinyl.fixator_open {
-                        ("vinyl_fixator_open", VINYL_FIXATOR_OPEN)
-                    } else {
-                        ("vinyl_fixator_closed", VINYL_FIXATOR_CLOSED)
-                    };
-                    push_sprite_alpha(
-                        &mut draws,
-                        &mut vertices,
-                        &self.sprites,
-                        self.design_size,
-                        fixator.0.to_owned(),
-                        fixator.1,
-                    );
+                    if vinyl.fixator_open {
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_fixator_open".to_owned(),
+                            VINYL_FIXATOR_OPEN,
+                        );
+                    }
                     push_sprite_alpha_rotated(
                         &mut draws,
                         &mut vertices,
@@ -751,6 +748,16 @@ impl Renderer {
                         "vinyl_under_tonarm".to_owned(),
                         VINYL_UNDER_TONARM,
                     );
+                    if !vinyl.fixator_open {
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_fixator_closed".to_owned(),
+                            VINYL_FIXATOR_CLOSED,
+                        );
+                    }
                     // Бегунок громкости едет по шкале VOLUME от текущего
                     // уровня: уровень общий с аудиодвижком.
                     push_sprite_alpha(
