@@ -4,6 +4,10 @@
 //! `advance_vinyl` из `crates/wp-ui/src/renderer/vinyl.rs`: те же числа, те
 //! же границы. Если Rust-версия и веб-«винил» разойдутся, эти тесты поймают
 //! расхождение до установки на телефон.
+//!
+//! Исключение — flutter мотора: он намеренно есть только в веб-«виниле»
+//! (в Windows метки «бегут в разнобой» за счёт дрожащего `dt` таймера),
+//! поэтому его проверки здесь, а не в Rust-тестах.
 
 import { describe, expect, it } from "vitest";
 import layout from "../src/generated/vinyl-layout.json";
@@ -204,6 +208,55 @@ describe("механика VinylMechanics", () => {
       mech.advance(1 / 60, "stopped");
       expect(mech.angle).toBeGreaterThanOrEqual(0);
       expect(mech.angle).toBeLessThan(TAU);
+    }
+  });
+
+  it("flutter мотора: шаги угла плавают, но пластинка всё равно крутится вперёд", () => {
+    // Модуляция живёт только в шаге угла: сам `spin` не меняется, и под
+    // мотором скорость шага «плавает» на доли процента — метки как под
+    // стробоскопом медленно плывут вперёд-назад.
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    const dt = 1 / 60;
+    let previous = mech.angle;
+    let minDelta = Infinity;
+    let maxDelta = -Infinity;
+    for (let i = 0; i < 600; i += 1) {
+      mech.advance(dt, "playing");
+      const delta = (mech.angle - previous + TAU) % TAU;
+      previous = mech.angle;
+      // Глубина модуляции мала: шаг угла всегда положителен, назад диск
+      // не идёт и не встаёт.
+      expect(delta).toBeGreaterThan(0);
+      minDelta = Math.min(minDelta, delta);
+      maxDelta = Math.max(maxDelta, delta);
+    }
+    // Суммарная глубина < 1 %: разброс шагов заметен, но небольшой.
+    expect(maxDelta / minDelta).toBeGreaterThan(1.005);
+    expect(maxDelta / minDelta).toBeLessThan(1.02);
+    // Механическая скорость не тронута: мотор всё ещё крутит ровно 33⅓.
+    expect(mech.spin).toBeCloseTo(VINYL_DISK_SPEED, 6);
+  });
+
+  it("на выбеге flutter нет: диск замедляется ровным затуханием", () => {
+    // Мотор не работает — модуляции быть не должно: шаги угла строго
+    // убывают (экспоненциальное затухание), без «плавания».
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    mech.powerOn = false;
+    const dt = 1 / 60;
+    let previous = mech.angle;
+    let firstDelta = 0;
+    for (let i = 0; i < 120; i += 1) {
+      mech.advance(dt, "stopped");
+      const delta = (mech.angle - previous + TAU) % TAU;
+      previous = mech.angle;
+      if (i === 0) {
+        firstDelta = delta;
+      }
+      expect(delta).toBeLessThanOrEqual(firstDelta + 1e-12);
     }
   });
 
