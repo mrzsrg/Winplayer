@@ -231,6 +231,39 @@ export function buildVinyl(
     root.append(element);
   }
 
+  // Подбор названия: на айфоне площадка занимает всего ~45 px, поэтому
+  // длинный заголовок уменьшается и переносится на две строки — текст
+  // «напечатан» на этикетке и не обрезается (как и в Windows-версии,
+  // только там шрифт просто ужимается в одну строку).
+  const measureCtx = document.createElement("canvas").getContext("2d");
+  function titleWidth(text: string, px: number): number {
+    if (!measureCtx || text.length === 0) {
+      return 0;
+    }
+    const cs = getComputedStyle(titleText);
+    measureCtx.font = `${cs.fontWeight} ${px}px ${cs.fontFamily}`;
+    // letter-spacing 0.04em (CSS) в measureText не входит — добавляем вручную.
+    return measureCtx.measureText(text).width + 0.04 * px * text.length;
+  }
+  function fitTitle(): void {
+    const text = titleText.textContent ?? "";
+    const scale = window_.clientWidth / W;
+    const base = Math.max(7, rects.titleText[3] * 0.62 * scale);
+    const availW = (rects.titleText[2] / W) * window_.clientWidth;
+    const availH = (rects.titleText[3] / H) * window_.clientHeight;
+    const full = titleWidth(text, base);
+    let px = base;
+    if (full > availW && availW > 0) {
+      // Две строки: по ширине места вдвое больше, по высоте — ровно две
+      // межстрок (line-height 1.08). Шрифт ужимается до меньшего из
+      // двух пределов (как в Windows — пропорционально ширине).
+      const byWidth = (base * 2 * availW) / full;
+      const byHeight = availH / 2.16;
+      px = Math.max(4.5, Math.min(byWidth, byHeight));
+    }
+    titleText.style.fontSize = `${px.toFixed(1)}px`;
+  }
+
   // Шпиндель держит пластинку, поэтому лежит поверх диска.
   const spindle = canvasSprite("vinyl_spindle");
   root.append(spindle);
@@ -357,6 +390,7 @@ export function buildVinyl(
     buttons,
     setTitle(text: string): void {
       titleText.textContent = text;
+      fitTitle();
     },
     update(state: VinylState): void {
       Object.assign(lampState, state);
@@ -392,11 +426,9 @@ export function buildVinyl(
       );
     },
     resize(): void {
-      // Надпись на этикетке масштабируется с окном: площадка занимает
-      // ~15 % ширины полотна, текст держим в её широкой части.
-      const scale = window_.clientWidth / W;
-      const size = Math.max(7, rects.titleText[3] * 0.62 * scale);
-      titleText.style.fontSize = `${size.toFixed(1)}px`;
+      // Надпись на этикетке масштабируется с окном и подгоняется под
+      // площадку: целиком, в одну или две строки.
+      fitTitle();
     },
   };
 

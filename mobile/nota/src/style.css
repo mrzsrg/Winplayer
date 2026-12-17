@@ -231,7 +231,9 @@ html.deck-zoomed body {
   color: #e6e9f2;
   text-align: center;
   letter-spacing: 0.04em;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: 1.08;
   overflow: hidden;
   pointer-events: none;
   user-select: none;
