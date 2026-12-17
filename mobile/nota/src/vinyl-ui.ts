@@ -215,8 +215,9 @@ export function buildVinyl(
   const strobeCenter: [number, number] = pivots.disk;
   const strobeRadius = vinylLayout.sprites.vinyl_platter.w / 2;
   const strobeGroups = VINYL_STROBE_RING_DOTS.map((dots, index) => {
-    // Радиусы — на ободе, между краем пластинки и её светлой кромкой.
-    const radius = strobeRadius * (0.935 + 0.025 * index);
+    // Радиусы — на ободе, между краем пластинки и её светлой кромкой; шаг
+    // между рядами хватает, чтобы точки не смешивались в полосy.
+    const radius = strobeRadius * (0.93 + 0.027 * index);
     const group = document.createElementNS(SVG_NS, "g");
     const circle = document.createElementNS(SVG_NS, "circle");
     const pitch = (TAU * radius) / dots;
@@ -225,9 +226,13 @@ export function buildVinyl(
     circle.setAttribute("r", `${radius}`);
     circle.setAttribute("fill", "none");
     circle.setAttribute("stroke", "#d9e1ee");
-    circle.setAttribute("stroke-width", "6");
+    circle.setAttribute("stroke-width", "8");
     circle.setAttribute("stroke-linecap", "round");
-    circle.setAttribute("stroke-dasharray", `${(pitch * 0.35).toFixed(2)} ${(pitch * 0.65).toFixed(2)}`);
+    // Точка — нулевой штрих с круглым обрезом: её диаметр равен ширине
+    // обводки. «Кирпичом» с полными cap'ами густые ряды сливались в
+    // размывчатую окружность — особенно на остановленном диске, где
+    // картинку видно без движения.
+    circle.setAttribute("stroke-dasharray", `0 ${pitch.toFixed(2)}`);
     group.append(circle);
     strobeSvg.append(group);
     return group;
