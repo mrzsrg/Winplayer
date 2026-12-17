@@ -205,6 +205,17 @@ html.deck-zoomed body {
   touch-action: pan-y;
 }
 
+/* Стробические ряды точек на ободе опорного диска: поверх диска, под
+   тонармом; не ловят жесты. */
+.vinyl-strobe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.75;
+}
+
 .vinyl-inner {
   position: absolute;
   inset: 0;

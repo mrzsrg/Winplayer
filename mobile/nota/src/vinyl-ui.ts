@@ -10,8 +10,10 @@
 //! бегунок громкости и кнопки с лампочками подсветки.
 
 import layoutJson from "./generated/vinyl-layout.json";
+import { TAU } from "./nota";
 import {
   VINYL_HOLD_DELAY_MS,
+  VINYL_STROBE_RING_DOTS,
   vinylButtonLit,
   vinylPitchAngle,
   vinylPitchDragLevel,
@@ -60,6 +62,8 @@ export const vinylLayout = layoutJson as unknown as VinylLayout;
 
 const W = vinylLayout.design[0];
 const H = vinylLayout.design[1];
+
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 /** Увеличение хода пальца для ручки строуба: полный ход — 400 design-единиц,
  * на экране это около 60 px, поэтому движение растягивается (как у регуляторов
@@ -198,6 +202,37 @@ export function buildVinyl(
   // вместе с пластинкой (та же ось шпинделя).
   const platter = canvasSprite("vinyl_platter", pivots.disk);
   root.append(platter);
+
+  // Стробические ряды точек на ободе опорного диска (снаружи от края
+  // пластинки) — как у настоящей стробоскопической шайбы. Каждый ряд рисуется
+  // под своим «кажущимся» углом виртуальной 50-герцовой лампы
+  // (`VinylMechanics.strobeAngles`), поэтому соседние ряды бегут с разными
+  // скоростями, а кто-то — и в другую сторону. SVG с viewBox в design-единицах
+  // масштабируется вместе с окном (включая щипок-зум деки).
+  const strobeSvg = document.createElementNS(SVG_NS, "svg");
+  strobeSvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  strobeSvg.setAttribute("class", "vinyl-strobe");
+  const strobeCenter: [number, number] = pivots.disk;
+  const strobeRadius = vinylLayout.sprites.vinyl_platter.w / 2;
+  const strobeGroups = VINYL_STROBE_RING_DOTS.map((dots, index) => {
+    // Радиусы — на ободе, между краем пластинки и её светлой кромкой.
+    const radius = strobeRadius * (0.935 + 0.025 * index);
+    const group = document.createElementNS(SVG_NS, "g");
+    const circle = document.createElementNS(SVG_NS, "circle");
+    const pitch = (TAU * radius) / dots;
+    circle.setAttribute("cx", `${strobeCenter[0]}`);
+    circle.setAttribute("cy", `${strobeCenter[1]}`);
+    circle.setAttribute("r", `${radius}`);
+    circle.setAttribute("fill", "none");
+    circle.setAttribute("stroke", "#d9e1ee");
+    circle.setAttribute("stroke-width", "6");
+    circle.setAttribute("stroke-linecap", "round");
+    circle.setAttribute("stroke-dasharray", `${(pitch * 0.35).toFixed(2)} ${(pitch * 0.65).toFixed(2)}`);
+    group.append(circle);
+    strobeSvg.append(group);
+    return group;
+  });
+  root.append(strobeSvg);
 
   // Регулятор скорости (OFF/33/45): лампа погашена и подсвечена. Рисуется
   // поверх опорного диска, но под пластинкой: край пластинки перекрывает
@@ -371,6 +406,16 @@ export function buildVinyl(
     paint(mechanics: VinylMechanics): void {
       const angle = `rotate(${mechanics.angle}rad)`;
       platter.style.transform = angle;
+      // Стробические ряды видны, пока проигрыватель под питанием, и крутятся
+      // с «кажущимися» скоростями под виртуальной лампой.
+      strobeSvg.style.display = mechanics.powerOn ? "" : "none";
+      for (let i = 0; i < strobeGroups.length; i += 1) {
+        const deg = (mechanics.strobeAngles[i] * 180) / Math.PI;
+        strobeGroups[i].setAttribute(
+          "transform",
+          `rotate(${deg.toFixed(3)} ${strobeCenter[0]} ${strobeCenter[1]})`,
+        );
+      }
       disk.style.transform = angle;
       titlePlate.style.transform = angle;
       titleText.style.transform = angle;

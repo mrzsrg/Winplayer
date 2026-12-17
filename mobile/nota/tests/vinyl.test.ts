@@ -5,9 +5,10 @@
 //! же границы. Если Rust-версия и веб-«винил» разойдутся, эти тесты поймают
 //! расхождение до установки на телефон.
 //!
-//! Исключение — flutter мотора: он намеренно есть только в веб-«виниле»
-//! (в Windows метки «бегут в разнобой» за счёт дрожащего `dt` таймера),
-//! поэтому его проверки здесь, а не в Rust-тестах.
+//! Исключения — flutter мотора и стробические ряды точек: они намеренно есть
+//! только в веб-«виниле» (в Windows метки «бегут в разнобой» за счёт дрожащего
+//! `dt` таймера, а кадры «рядов в разные стороны» — за счёт стробоскопического
+//! съёма в видео), поэтому их проверки здесь, а не в Rust-тестах.
 
 import { describe, expect, it } from "vitest";
 import layout from "../src/generated/vinyl-layout.json";
@@ -24,6 +25,8 @@ import {
   VINYL_SPIN_DOWN_RATE,
   VINYL_SPIN_EPS,
   VINYL_SPIN_UP_RATE,
+  VINYL_STROBE_FLASH_RATE,
+  VINYL_STROBE_RING_DOTS,
   VINYL_TONEARM_ON_ANGLE,
   VINYL_VOLUME_THUMB,
   VinylMechanics,
@@ -258,6 +261,43 @@ describe("механика VinylMechanics", () => {
       }
       expect(delta).toBeLessThanOrEqual(firstDelta + 1e-12);
     }
+  });
+
+  it("стробические ряды: соседние ряды бегут в разные стороны и с разными скоростями", () => {
+    // Под виртуальной 50-герцовой лампой каждый ряд привязан к частоте
+    // вспышек: ряд из 60 точек бежит назад, 120 точек — вперёд с четвертной
+    // скоростью, а 90 точек замирает и «дышит» на flutter мотора — как на
+    // настоящей стробоскопической шайбе.
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    const duration = 600 / 60;
+    for (let i = 0; i < 600; i += 1) {
+      mech.advance(1 / 60, "playing");
+    }
+    const lock = TAU * VINYL_STROBE_FLASH_RATE;
+    const apparent = (dots: number) =>
+      VINYL_DISK_SPEED -
+      (lock * Math.round((VINYL_DISK_SPEED * dots) / lock)) / dots;
+    const [outer, middle, inner] = mech.strobeAngles;
+    // Соседние ряды бегут в разные стороны.
+    expect(outer).toBeLessThan(0);
+    expect(inner).toBeGreaterThan(0);
+    // И один медленнее, другой быстрее: средний ряд почти замирает.
+    expect(Math.abs(inner)).toBeLessThan(Math.abs(outer));
+    expect(Math.abs(middle)).toBeLessThan(0.5);
+    // Скорости — из стробоскопической формулы (flutter лишь чуть качает
+    // застывший ряд и колышет накопленный угол двух бегущих на проценты).
+    expect(outer).toBeCloseTo(apparent(VINYL_STROBE_RING_DOTS[0]) * duration, 0);
+    expect(inner).toBeCloseTo(apparent(VINYL_STROBE_RING_DOTS[2]) * duration, 0);
+  });
+
+  it("строб: когда пластинка стоит, ряды не бегут", () => {
+    const mech = new VinylMechanics();
+    for (let i = 0; i < 120; i += 1) {
+      mech.advance(1 / 60, "stopped");
+    }
+    expect(mech.strobeAngles).toEqual([0, 0, 0]);
   });
 
   it("snap: вход в окно ставит тонарм и диск на место", () => {
