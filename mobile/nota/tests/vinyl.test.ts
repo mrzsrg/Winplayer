@@ -239,6 +239,51 @@ describe("механика VinylMechanics", () => {
     expect(mech.spin).toBeCloseTo(VINYL_DISK_SPEED, 6);
   });
 
+  it("flutter воспроизводим с тем же сидом и расходится с другим", () => {
+    const a = new VinylMechanics();
+    const b = new VinylMechanics();
+    const c = new VinylMechanics(0xc0ffee);
+    a.powerOn = true;
+    b.powerOn = true;
+    c.powerOn = true;
+    a.snap("playing");
+    b.snap("playing");
+    c.snap("playing");
+    const dt = 1 / 60;
+    for (let i = 0; i < 900; i += 1) {
+      a.advance(dt, "playing");
+      b.advance(dt, "playing");
+      c.advance(dt, "playing");
+    }
+    // Один сид — одна траектория покадрово: тесты и два экземпляра
+    // механики воспроизводимы.
+    expect(a.angle).toBe(b.angle);
+    // Другой сид — метки бегут иначе: движение живёт от генератора, а не
+    // от периодического маятника.
+    expect(a.angle).not.toBe(c.angle);
+    expect(Math.abs(a.angle - c.angle)).toBeGreaterThan(1e-4);
+  });
+
+  it("шаг flutter не выходит за глубину суммарной модуляции", () => {
+    // Суммарная глубина (стохастическая 0,5 % + мерцание сети 0,08 %) не
+    // превышает 0,6 %: шаг всегда в коридоре [0,994, 1,006] от чистого
+    // spin и всегда положителен — монотонность вращения сохраняется.
+    const mech = new VinylMechanics();
+    mech.powerOn = true;
+    mech.snap("playing");
+    const dt = 1 / 60;
+    const nominal = dt * VINYL_DISK_SPEED;
+    let previous = mech.angle;
+    for (let i = 0; i < 7200; i += 1) {
+      mech.advance(dt, "playing");
+      const delta = (mech.angle - previous + TAU) % TAU;
+      previous = mech.angle;
+      expect(delta).toBeGreaterThan(0);
+      expect(delta / nominal).toBeGreaterThanOrEqual(1 - 0.006);
+      expect(delta / nominal).toBeLessThanOrEqual(1 + 0.006);
+    }
+  });
+
   it("на выбеге flutter нет: диск замедляется ровным затуханием", () => {
     // Мотор не работает — модуляции быть не должно: шаги угла строго
     // убывают (экспоненциальное затухание), без «плавания».
