@@ -80,6 +80,43 @@ impl Renderer {
                 self.draw_list_footer();
             }
             WindowKind::Nota => {}
+            WindowKind::Vinyl => {
+                // Название трека на площадке `track_title`: светлый текст по
+                // центру тёмно-синей этикетки, с уменьшением под длинный заголовок.
+                let title = self
+                    .vinyl
+                    .as_ref()
+                    .filter(|vinyl| vinyl.has_tracks && !vinyl.title.is_empty())
+                    .map(|vinyl| vinyl.title.clone());
+                if let Some(text) = title
+                    && let Some(font) = self.font.as_ref()
+                {
+                    // Тот же прямоугольник, что и у поворота текстового квада:
+                    // надпись написана на пластинке и крутится с ней.
+                    let rect = vinyl_title_rect();
+                    let target_px = (rect[3] * 0.72 * sy).max(6.0);
+                    let text_width = measure_text(font, &text, target_px);
+                    let max_px = (rect[2] * sx).max(1.0);
+                    let px = if text_width > max_px && text_width > 0.0 {
+                        (target_px * max_px / text_width).max(5.0)
+                    } else {
+                        target_px
+                    };
+                    draw_scaled(
+                        &mut self.text_layer.pixels,
+                        tex_width,
+                        tex_height,
+                        font,
+                        &text,
+                        rect,
+                        px / sy.max(0.001),
+                        TextAlign::Center,
+                        VINYL_TITLE_COLOR,
+                        sx,
+                        sy,
+                    );
+                }
+            }
             WindowKind::Kassette => {
                 let label = self.kassette.as_ref().and_then(|state| {
                     if state.title.is_empty() {

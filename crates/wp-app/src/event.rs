@@ -184,9 +184,11 @@ impl ApplicationHandler<AppEvent> for App {
         let mut redraw = false;
 
         self.process_dropped_files(now);
-        // Катушки «Ноты» рисуются только при непустом плейлисте: состояние
-        // сверяется здесь, чтобы не расходиться с любым способом его правки.
+        // Катушки «Ноты» и пластинка «винила» рисуются только при непустом
+        // плейлисте: состояние сверяется здесь, чтобы не расходиться с любым
+        // способом его правки.
         self.sync_nota_tracks();
+        self.sync_vinyl_tracks();
         self.handle_track_end();
         // Изменение размера применяется с троттлингом: доводим его до
         // последнего положения курсора, пока мышь ещё удерживается.
@@ -234,7 +236,9 @@ impl ApplicationHandler<AppEvent> for App {
         if let Some(power) = power_settled {
             // Анимация питания закончилась: магнитофон узнаёт об этом первым,
             // чтобы подхватить ленту ровно в момент, когда прибор включился.
+            // «Винил» вешает тонарм на защёлку и гасит лампу ON/OFF.
             self.sync_nota_power(power == PowerState::On);
+            self.sync_vinyl_power(power == PowerState::On);
             if power == PowerState::On {
                 self.nota_on_power_up();
             }
@@ -334,6 +338,9 @@ impl ApplicationHandler<AppEvent> for App {
                 let changed = match state.kind {
                     WindowKind::Kassette => state.renderer.advance_kassette(dt, playing),
                     WindowKind::Nota => state.renderer.tick_nota(dt, vu_left, vu_right),
+                    // Пластинка «винила» крутится под музыку и на паузе, а
+                    // тонарм плавно идёт к цели — кадр нужен каждый тик.
+                    WindowKind::Vinyl => state.renderer.advance_vinyl(dt),
                     _ => false,
                 };
                 if changed {
@@ -342,6 +349,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             self.next_spectrum = now + SPECTRUM_INTERVAL;
         }
+        // Удержание NEXT/PREV в мини-режиме «винил» ускоряет диск с
+        // пластинкой до скорости перемотки; состояние актуально после
+        // автоповтора выше и после отпускания кнопки.
+        self.sync_vinyl_seek();
+        // Запуск «винила» из очереди: как только тонарм коснулся пластинки,
+        // начинается звук (и сразу же, если мини-режим уже покинут).
+        self.pump_vinyl_pending_start();
         if now >= self.next_clock {
             let position = self.audio.position_secs();
             let duration = self.audio.duration_secs();
@@ -365,6 +379,11 @@ impl ApplicationHandler<AppEvent> for App {
                 if state.kind == WindowKind::Playlist
                     && state.renderer.set_playlist_position(position)
                 {
+                    clock_changed = true;
+                }
+                // Бегунок «винила» едет по шкале за уровнем из аудиодвижка:
+                // значение могут менять главное окно и клавиатура.
+                if state.kind == WindowKind::Vinyl && state.renderer.set_vinyl_volume(volume) {
                     clock_changed = true;
                 }
             }
@@ -675,6 +694,19 @@ impl ApplicationHandler<AppEvent> for App {
                                 _ => {}
                             }
                         }
+                        // У «винила» есть бегунок громкости: клавиатура шагает
+                        // им так же, как в главном окне.
+                        WindowKind::Vinyl => match key {
+                            Key::Named(NamedKey::ArrowUp) => {
+                                state.renderer.nudge_volume(step);
+                                changed = true;
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                state.renderer.nudge_volume(-step);
+                                changed = true;
+                            }
+                            _ => {}
+                        },
                         // В мини-режиме нет ползунков: только перетаскивание
                         // окна и изменение размера правым нижним углом.
                         WindowKind::Kassette | WindowKind::Nota => {}
@@ -700,6 +732,8 @@ impl ApplicationHandler<AppEvent> for App {
                 } else {
                     let mut redraw = false;
                     let mut knob_drag = false;
+                    let mut vol_drag = false;
+                    let mut pitch_drag = false;
                     if let Some(state) = self.state_mut(window_id) {
                         let size = state.window.inner_size();
                         let dpi = state.window.scale_factor();
@@ -714,14 +748,17 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         redraw = state.renderer.pointer_move(position);
                         knob_drag = state.renderer.nota_knob_dragging();
+                        vol_drag = state.renderer.vinyl_volume_dragging();
+                        pitch_drag = state.renderer.vinyl_pitch_dragging();
                     }
                     if redraw && let Some(state) = self.state_mut(window_id) {
                         state.window.request_redraw();
                     }
-                    if knob_drag {
-                        // Регулятор «Ноты» в руке: уровень уходит в звук на
-                        // каждом движении мыши, иначе громкость канала менялась
-                        // бы только после отпускания кнопки.
+                    if knob_drag || vol_drag || pitch_drag {
+                        // Регулятор «Ноты», бегунок громкости и ручка строуба
+                        // «винила» в руке: значения уходят в звук на каждом
+                        // движении мыши, иначе они менялись бы только после
+                        // отпускания кнопки.
                         self.sync_ui_to_audio(window_id, false);
                     }
                 }
@@ -753,10 +790,21 @@ impl ApplicationHandler<AppEvent> for App {
                             .find(|state| state.window.id() == window_id)
                             .map(|state| state.kind);
                         match kind {
-                            // Правый клик по кассете открывает катушечный
-                            // магнитофон «Нота-202».
+                            // Правый клик по кассете открывает проигрыватель
+                            // виниловых дисков.
                             Some(WindowKind::Kassette) => {
-                                self.open_nota_view(event_loop);
+                                self.open_vinyl_view(event_loop);
+                                return;
+                            }
+                            // Правый клик по опорному диску «винила» открывает
+                            // катушечный магнитофон «Нота-202».
+                            Some(WindowKind::Vinyl) => {
+                                let on_platter = self.state_mut(window_id).is_some_and(|state| {
+                                    state.renderer.vinyl_platter_at(state.cursor)
+                                });
+                                if on_platter {
+                                    self.open_nota_view(event_loop);
+                                }
                                 return;
                             }
                             // Возврат к основному интерфейсу — правый клик по
@@ -846,19 +894,27 @@ impl ApplicationHandler<AppEvent> for App {
                     });
                     if is_down {
                         // Состояние нажатия уже отрисовано в pointer_down.
-                        // «Нота»: щелчок клавиши играем сразу на нажатии, а не
-                        // на отпускании — иначе звук опаздывает за пальцем на
-                        // всё время удержания кнопки. Действие (защёлка, мотор,
-                        // питание) остаётся за отпусканием: `handle_nota_action`
-                        // берёт результат защёлок из `nota_pending_press`.
-                        if self
-                            .state_mut(window_id)
-                            .is_some_and(|state| state.kind == WindowKind::Nota)
-                            && let Some(action) = self
-                                .state_mut(window_id)
-                                .and_then(|state| state.renderer.pressed_action())
-                        {
-                            self.nota_press_down(window_id, action);
+                        // «Нота» и «винил»: щелчок кнопки играем сразу на
+                        // нажатии, а не на отпускании — иначе звук опаздывает
+                        // за пальцем на всё время удержания. Действие остаётся
+                        // за отпусканием.
+                        let pressed = self.state_mut(window_id).and_then(|state| {
+                            match state.kind {
+                                WindowKind::Nota | WindowKind::Vinyl => state
+                                    .renderer
+                                    .pressed_action()
+                                    .map(|action| (state.kind, action)),
+                                _ => None,
+                            }
+                        });
+                        match pressed {
+                            Some((WindowKind::Nota, action)) => {
+                                self.nota_press_down(window_id, action);
+                            }
+                            Some((WindowKind::Vinyl, _)) => {
+                                self.play_vinyl_button_sound();
+                            }
+                            _ => {}
                         }
                     } else if let Some(edge) = in_zone {
                         self.begin_window_resize(window_id, edge);

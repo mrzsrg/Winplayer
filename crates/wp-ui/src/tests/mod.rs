@@ -50,3 +50,4 @@ mod layout;
 mod nota;
 mod sprites;
 mod video;
+mod vinyl;

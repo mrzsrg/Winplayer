@@ -61,7 +61,7 @@ describe("строуб (регулировка темпа)", () => {
 
 describe("громкость", () => {
   it("уровень: верх шкалы — 1, низ — 0", () => {
-    expect(vinylVolumeLevel(1215)).toBeCloseTo(1.0, 10);
+    expect(vinylVolumeLevel(1200)).toBeCloseTo(1.0, 10);
     expect(vinylVolumeLevel(1635)).toBeCloseTo(0.0, 10);
     expect(vinylVolumeLevel(900)).toBeCloseTo(1.0, 10);
     expect(vinylVolumeLevel(2000)).toBeCloseTo(0.0, 10);
@@ -71,7 +71,9 @@ describe("громкость", () => {
     const top = vinylVolumeThumbRect(1);
     const bottom = vinylVolumeThumbRect(0);
     const mid = vinylVolumeThumbRect(0.5);
-    expect(top[1]).toBeCloseTo(1215 - VINYL_VOLUME_THUMB[3] * 0.5, 10);
+    // Верхний край бегунка на максимуме — верх утопленной панели шкалы.
+    expect(top[1]).toBeCloseTo(1200 - VINYL_VOLUME_THUMB[3] * 0.5, 10);
+    expect(top[1]).toBeCloseTo(1145, 10);
     expect(bottom[1]).toBeCloseTo(1635 - VINYL_VOLUME_THUMB[3] * 0.5, 10);
     expect(mid[1]).toBeCloseTo((top[1] + bottom[1]) * 0.5, 10);
     expect(mid[2]).toBe(VINYL_VOLUME_THUMB[2]);
@@ -239,6 +241,10 @@ describe("раскладка vinyl-layout.json", () => {
       );
       expect(existsSync(file), `нет спрайта ${name}`).toBe(true);
     }
+  });
+
+  it("шкала громкости в раскладке совпадает с константами", () => {
+    expect(layout.volumeTrack).toEqual({ top: 1200.0, bottom: 1635.0 });
   });
 });
 

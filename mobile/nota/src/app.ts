@@ -19,6 +19,7 @@ import {
 } from "./vinyl-ui";
 import {
   VINYL_SEEK_HOLD_REPEAT_MS,
+  VINYL_SEEK_SPEED_FACTOR,
   VINYL_SEEK_TIMELINE_SPEED,
   VinylMechanics,
   vinylPrevTarget,
@@ -362,6 +363,10 @@ export class NotaApp {
     // по сцене или точками под ней.
     this.vinylRefs = buildVinyl(must("vinyl"), {
       onAction: (action) => this.onVinylAction(action),
+      onButtonSound: () => {
+        this.engine.unlock();
+        this.engine.playEffect("vinyl_btn");
+      },
       onSeekHold: (action, active) => this.onVinylSeekHold(action, active),
       onPitch: (level, live) => this.onVinylPitch(level, live),
       onVolume: (level, live) => this.onVinylVolume(level, live),
@@ -961,7 +966,15 @@ export class NotaApp {
     this.vinylSeekLive = this.isPlaying();
     this.vinylSeekClock = 0;
     if (!this.vinylSeekLive) {
+      this.engine.setSeekBoost(1);
       this.engine.pause();
+    } else {
+      // Вперёд звук ускоряется вместе с диском (10× × темп строуба);
+      // назад остаётся пошаговый seek — отрицательный playbackRate iOS не
+      // поддерживает, и Windows тоже переставляет позицию назад шагами.
+      this.engine.setSeekBoost(
+        action === "next" ? VINYL_SEEK_SPEED_FACTOR : 1,
+      );
     }
     this.rewind = {
       dir: action === "next" ? 1 : -1,
@@ -1151,6 +1164,9 @@ export class NotaApp {
     const live = this.vinylSeekLive;
     this.vinylSeekLive = false;
     this.vinylSeekClock = 0;
+    // Ускорение живой перемотки снимаем до возможного select(): следующий
+    // трек должен заиграть в обычном темпе.
+    this.engine.setSeekBoost(1);
     if (rewind && !rewind.silent) {
       this.engine.stopRewind();
     }
@@ -1176,8 +1192,13 @@ export class NotaApp {
     if (total <= 0) {
       return;
     }
+    // Темп ленты на живой перемотке «винила» повторяет обороты диска:
+    // диск крутится 10× × темп строуба, и лента/звук едут с той же скоростью.
+    const speed = rewind.silent
+      ? rewind.speed * this.vinylMech.pitchFactor()
+      : rewind.speed;
     rewind.position = clamp(
-      rewind.position + rewind.dir * rewind.speed * dt,
+      rewind.position + rewind.dir * speed * dt,
       0,
       total,
     );
@@ -1203,11 +1224,14 @@ export class NotaApp {
       // трек во время перемотки не переоткрывается и не перематывается.
       return;
     }
-    // Удержание NEXT/PREV на «виниле»: как `seek_hold_to` в wp-app, позиция
-    // переставляется шагами по `VINYL_SEEK_HOLD_REPEAT_MS`, а сам звук не
-    // останавливается — слышно, как пластинка «проезжает» вперёд или назад.
-    // Шаг в 100 мс живой ленты и скорость 10× дают ровно `SEEK_HOLD_STEP_SECS`
-    // за срабатывание, как у автоповтора Windows.
+    if (rewind.dir > 0) {
+      // Вперёд звук уже ускорен через playbackRate (см. onVinylSeekHold) и
+      // идёт непрерывно, без частых seek-ов, которые рвут звук на iOS.
+      // Позицию синхронизируем на границе трека и в finishRewind().
+      return;
+    }
+    // Назад: как `seek_hold_to` в Windows — шаг позиции раз в 100 мс,
+    // звук при этом не останавливается и «проезжает» назад.
     this.vinylSeekClock += dt;
     if (this.vinylSeekClock * 1000 < VINYL_SEEK_HOLD_REPEAT_MS) {
       return;

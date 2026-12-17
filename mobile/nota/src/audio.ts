@@ -16,13 +16,19 @@
 
 import { describeError, diagLog } from "./diag";
 
-export type EffectName = "pressed" | "stop" | "on_powered_btn" | "off_powered_btn";
+export type EffectName =
+  | "pressed"
+  | "stop"
+  | "on_powered_btn"
+  | "off_powered_btn"
+  | "vinyl_btn";
 
 const EFFECT_FILES: EffectName[] = [
   "pressed",
   "stop",
   "on_powered_btn",
   "off_powered_btn",
+  "vinyl_btn",
 ];
 
 /** Ослабление СШП на полной глубине, дБ (NOISE_MAX_DB в wp-audio). */
@@ -51,6 +57,10 @@ export class AudioEngine {
   private readonly effects = new Map<EffectName, HTMLAudioElement[]>();
   private context: AudioContext | null = null;
   private filter: BiquadFilterNode | null = null;
+  /** Общая громкость графа: `volume` самого медиаэлемента WebKit на iOS
+   * игнорирует (особенно после `createMediaElementSource`), поэтому уровень
+   * бегунка применяется отдельным GainNode перед выходом. */
+  private masterGain: GainNode | null = null;
   private gains: [GainNode, GainNode] | null = null;
   private analysers: [AnalyserNode, AnalyserNode] | null = null;
   private buffers: [Float32Array<ArrayBuffer>, Float32Array<ArrayBuffer>] | null =
@@ -62,6 +72,9 @@ export class AudioEngine {
   private vinylMode = false;
   /** Множитель темпа от ручки строуба (1.0 — норма, ±8 %). */
   private pitch = 1;
+  /** Ускорение живой перемотки «винила»: 10× на удержании NEXT, 1 — обычный
+   * темп. Умножается на базовый темп (`pitch` в винил-режиме). */
+  private seekBoost = 1;
   /** Общая громкость: одна на оба плеера (бегунок на «виниле»). */
   private masterVolume = 1;
   private currentUrl: string | null = null;
@@ -96,6 +109,8 @@ export class AudioEngine {
     // «metadata» — чтобы метаданные пришли до запуска: позиция восстанавливается
     // seek-ом, а не слышимым прыжком с начала трека.
     this.background = this.createElement("metadata");
+    this.applyPitchMode(this.element);
+    this.applyPitchMode(this.background);
     this.rewind = new Audio("./sfx/rewind.mp3");
     this.rewind.loop = true;
     this.rewind.volume = 0.85;
@@ -207,6 +222,8 @@ export class AudioEngine {
         const merger = context.createChannelMerger(2);
         const left = context.createGain();
         const right = context.createGain();
+        const master = context.createGain();
+        master.gain.value = this.masterVolume;
         const analyserLeft = context.createAnalyser();
         const analyserRight = context.createAnalyser();
         analyserLeft.fftSize = 2048;
@@ -219,9 +236,11 @@ export class AudioEngine {
         right.connect(analyserRight);
         analyserLeft.connect(merger, 0, 0);
         analyserRight.connect(merger, 0, 1);
-        merger.connect(context.destination);
+        merger.connect(master);
+        master.connect(context.destination);
         this.context = context;
         this.filter = filter;
+        this.masterGain = master;
         this.gains = [left, right];
         this.analysers = [analyserLeft, analyserRight];
         this.buffers = [
@@ -493,15 +512,37 @@ export class AudioEngine {
 
   /** Множитель темпа от строуба «винила» (1.0 — норма). */
   setPitch(pitch: number): void {
-    this.pitch = Math.min(1.5, Math.max(0.5, pitch));
+    const value = Math.min(1.5, Math.max(0.5, pitch));
+    if (Math.abs(value - this.pitch) < 0.0001) {
+      return;
+    }
+    this.pitch = value;
+    this.applyRate();
+  }
+
+  /** Ускорение живой перемотки «винила»: 10× на удержании NEXT (звук едет
+   * вместе с диском). Для перемотки назад остаётся 1 — там позиция идёт
+   * шагами seek, как в Windows. */
+  setSeekBoost(factor: number): void {
+    const value = Number.isFinite(factor) ? Math.max(1, factor) : 1;
+    if (Math.abs(value - this.seekBoost) < 0.0001) {
+      return;
+    }
+    this.seekBoost = value;
     this.applyRate();
   }
 
   /** Общая громкость: бегунок «винила» управляет и «нотой» — звук один. */
   setVolume(volume: number): void {
-    this.masterVolume = Math.min(1, Math.max(0, volume));
-    this.element.volume = this.masterVolume;
-    this.background.volume = this.masterVolume;
+    const value = Number.isFinite(volume)
+      ? Math.min(1, Math.max(0, volume))
+      : 0;
+    this.masterVolume = value;
+    // На iOS свойство volume у медиаэлемента только для чтения; реальный
+    // уровень в графе задаёт masterGain (см. unlock/applyMasterVolume).
+    this.element.volume = value;
+    this.background.volume = value;
+    this.applyMasterVolume();
   }
 
   setChannelLevels(levels: [number, number]): void {
@@ -706,11 +747,26 @@ export class AudioEngine {
   }
 
   private applyRate(): void {
-    const rate = this.vinylMode ? this.pitch : this.rate;
+    const rate = (this.vinylMode ? this.pitch : this.rate) * this.seekBoost;
     for (const audio of [this.element, this.background]) {
-      audio.playbackRate = rate;
+      // Лишняя запись того же значения (на каждом pointermove строуба)
+      // заставляет WebKit на iOS перестраивать аудиотракт и «роняет» звук.
+      if (Math.abs(audio.playbackRate - rate) > 0.0001) {
+        audio.playbackRate = rate;
+      }
       this.applyPitchMode(audio);
     }
+  }
+
+  private applyMasterVolume(): void {
+    if (!this.masterGain || !this.context) {
+      return;
+    }
+    this.masterGain.gain.setTargetAtTime(
+      this.masterVolume,
+      this.context.currentTime,
+      0.01,
+    );
   }
 
   /** В установленной PWA iOS держит звук в фоне только при типе сессии
@@ -747,14 +803,19 @@ export class AudioEngine {
 
   private applyPitchMode(audio: HTMLAudioElement = this.element): void {
     // Без этого Safari сохраняет тон и «9,53 см/с» звучит как обычная запись.
+    // Свойство выставляем один раз при создании элемента: повторная запись
+    // на каждом движении ручки строуба на iOS вызывает обрыв звука.
     const element = audio as HTMLAudioElement & {
       preservesPitch?: boolean;
       webkitPreservesPitch?: boolean;
     };
-    if ("preservesPitch" in element) {
+    if ("preservesPitch" in element && element.preservesPitch !== false) {
       element.preservesPitch = false;
     }
-    if ("webkitPreservesPitch" in element) {
+    if (
+      "webkitPreservesPitch" in element &&
+      element.webkitPreservesPitch !== false
+    ) {
       element.webkitPreservesPitch = false;
     }
   }

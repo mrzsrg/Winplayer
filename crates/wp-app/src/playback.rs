@@ -53,7 +53,7 @@ impl App {
         self.video_seq = 0;
         self.video.set_clock(0.0);
         self.last_logged_path = None; // Сбрасываем, чтобы залогировать при смене трека.
-        if autoplay {
+        if autoplay && !self.cue_vinyl_start() {
             self.audio.play();
             log::info!("Playback started for {}", entry.display_title());
         }
@@ -77,6 +77,11 @@ impl App {
             return;
         }
         if self.audio.has_track() && self.audio.current_path().as_deref() == Some(path.as_path()) {
+            // В мини-режиме «винил» звук ждёт, пока тонарм коснётся
+            // пластинки: запуск ставится в очередь, игла едет на диск.
+            if self.cue_vinyl_start() {
+                return;
+            }
             self.audio.play();
             self.set_playback_ui();
         } else {
@@ -108,6 +113,12 @@ impl App {
         if !self.is_power_on() {
             return;
         }
+        // Поставленный в очередь запуск отменяется нажатием: тонарм уезжает
+        // на штатное место, а звук не начинается.
+        if self.vinyl_pending_start {
+            self.cancel_vinyl_pending_start();
+            return;
+        }
         match self.audio.state() {
             AudioPlaybackState::Playing => self.audio.pause(),
             AudioPlaybackState::Paused | AudioPlaybackState::Stopped => self.play_current(),
@@ -116,6 +127,8 @@ impl App {
     }
 
     pub(crate) fn stop_playback(&mut self) {
+        // Очередь запуска отменяется: тонарм уезжает домой, диск выбегает.
+        self.cancel_vinyl_pending_start();
         self.audio.stop();
         self.video.stop();
         let duration = self.audio.duration_secs();
@@ -935,6 +948,14 @@ impl App {
             }
         }
         self.sync_kassette_title(&title);
+        // Этикетка «винила» — только реальное название: без загруженного
+        // трека `display_title()` вернул бы заглушку «unknown».
+        let vinyl_title = if self.audio.has_track() {
+            title.as_str()
+        } else {
+            ""
+        };
+        self.sync_vinyl_title(vinyl_title);
     }
 
     /// Полностью очищает отображение текущего трека (бегущая строка, формат,
@@ -954,6 +975,7 @@ impl App {
             smtc.clear();
         }
         self.sync_kassette_title("");
+        self.sync_vinyl_title("");
     }
 
     /// Обновляет название трека на этикетке кассеты. Если трек сменился,

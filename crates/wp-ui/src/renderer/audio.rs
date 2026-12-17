@@ -123,6 +123,16 @@ impl Renderer {
             self.display.vu_left = 0.0;
             self.display.vu_right = 0.0;
         }
+        if state == PlaybackState::Playing
+            && self.vinyl.as_ref().is_some_and(|vinyl| vinyl.tonearm_cue)
+        {
+            // Транспорт подтвердил воспроизведение: запрошенный запуск
+            // «винила» отслужил — тонарм держится на пластинке уже по
+            // самому состоянию проигрывания.
+            if let Some(vinyl) = self.vinyl.as_mut() {
+                vinyl.tonearm_cue = false;
+            }
+        }
         self.rebuild_sprites();
         true
     }

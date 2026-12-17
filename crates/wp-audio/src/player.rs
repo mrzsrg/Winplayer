@@ -212,12 +212,18 @@ impl AudioPlayer {
         &self,
         source: Box<dyn Source<Item = f32> + Send>,
         speed: f32,
-    ) -> Box<dyn Source<Item = f32> + Send> {
+    ) -> (
+        Box<dyn Source<Item = f32> + Send>,
+        Option<Arc<convert::LiveSpeed>>,
+    ) {
         // Темп ленты: замедление делает sinc-ресемплер ещё до DSP, поэтому
         // VU и спектр видят то, что реально слышно. При 1.0x обёртки нет и
-        // поток остаётся bit-perfect. DSP работает на нативной частоте файла.
-        let source = convert::with_speed(source, speed);
-        Box::new(tone::DspSource::new(
+        // поток остаётся bit-perfect. Если темп задан, источник получает
+        // живой регулятор: ручка строуба «винила» меняет коэффициент на лету,
+        // не переоткрывая трек (см. [`convert::LiveSpeed`]).
+        let (source, live) =
+            convert::with_speed_live(source, speed, Arc::clone(&self.state.speed_bits));
+        let source = Box::new(tone::DspSource::new(
             source,
             self.state.tone.clone(),
             self.state.spectrum.clone(),
@@ -227,7 +233,12 @@ impl AudioPlayer {
             self.state.right_level_bits.clone(),
             self.state.meter_l.clone(),
             self.state.meter_r.clone(),
-        ))
+        ));
+        // Регулятор возвращается вызывающему: слот `live_speed` должен
+        // обновиться только вместе с установкой новой цепочки, иначе
+        // `detach_current_output` (полное открытие) или неудачная подмена
+        // оставят в слоте регулятор от уже выброшенного источника.
+        (source, live)
     }
 
     fn install_source(
@@ -236,7 +247,7 @@ impl AudioPlayer {
         source: Box<dyn Source<Item = f32> + Send>,
         duration_override: Option<f64>,
     ) -> Result<TrackInfo> {
-        let source = self.build_source_chain(source, self.speed());
+        let (source, live) = self.build_source_chain(source, self.speed());
         let native_rate = source.sample_rate().max(1);
         let native_channels = source.channels().max(1) as u32;
 
@@ -319,6 +330,9 @@ impl AudioPlayer {
         };
 
         *self.state.sink.lock_ok() = Some(sink);
+        // Новая цепочка установлена: только теперь живой регулятор темпа
+        // относится к текущему звуку (см. `build_source_chain`).
+        *self.state.live_speed.lock_ok() = live;
 
         // Причина shared-вывода: только автоопределение программы записи
         // даёт право вернуться на exclusive, когда она закроется.
@@ -520,6 +534,9 @@ impl AudioPlayer {
                 sink.stop();
             }
         });
+        // Цепочка источника остановлена: живой регулятор темпа больше не
+        // относится к текущему звуку.
+        *self.state.live_speed.lock_ok() = None;
         self.state.playing.store(false, Ordering::Relaxed);
         self.state.paused.store(true, Ordering::Relaxed);
         self.state.loaded.store(false, Ordering::Relaxed);
@@ -805,6 +822,25 @@ impl AudioPlayer {
         // Позицию фиксируем по старому темпу — уже после смены она считалась
         // бы с новым коэффициентом и прыгнула бы вперёд/назад.
         let position = self.compute_position();
+        // Живой путь: текущая цепочка уже содержит ресемплер, который умеет
+        // менять коэффициент на лету. Для ручки строуба «винила» (±8 %) это
+        // даёт плавный сдвиг высоты тона без переоткрытия и пауз. В нейтраль
+        // (1.0×) возвращаемся полным переоткрытием: так снова включается
+        // bit-perfect путь без ресемплера.
+        if (speed - 1.0).abs() > 1e-6
+            && let Some(live) = self.state.live_speed.lock_ok().clone()
+            && live.try_set(speed)
+        {
+            *self.state.position_secs.lock_ok() = position;
+            if self.state.playing.load(Ordering::Relaxed)
+                && !self.state.paused.load(Ordering::Relaxed)
+            {
+                *self.state.play_start.lock_ok() = Some(Instant::now());
+                *self.state.position_at_play_start.lock_ok() = position;
+            }
+            info!("Playback speed: {previous:.2}x -> {speed:.2}x, live");
+            return;
+        }
         self.state
             .speed_bits
             .store(speed.to_bits(), Ordering::Relaxed);
@@ -880,16 +916,20 @@ impl AudioPlayer {
         if seek_pos > 0.0 && raw.try_seek(Duration::from_secs_f64(seek_pos)).is_err() {
             return false;
         }
-        let chained = self.build_source_chain(raw, speed);
+        let (chained, live) = self.build_source_chain(raw, speed);
 
         // Передаём цепочку sink. Если поток за это время умер или режим вывода
         // сменился, `replace_source` вернёт `false`, и вызывающий откатится на
-        // полное переоткрытие.
-        let sink = self.state.sink.lock_ok();
-        match sink.as_ref() {
+        // полное переоткрытие. Живой регулятор обновляем только при успешной
+        // подмене: иначе слот указывал бы на выброшенную цепочку.
+        let replaced = match self.state.sink.lock_ok().as_ref() {
             Some(PlayerSink::Exclusive(exclusive)) => exclusive.replace_source(chained),
             _ => false,
+        };
+        if replaced {
+            *self.state.live_speed.lock_ok() = live;
         }
+        replaced
     }
 
     /// Лениво открывает shared-поток rodio и возвращает его дескриптор.
@@ -951,6 +991,8 @@ impl AudioPlayer {
                 sink.stop();
             }
         });
+        // Старая цепочка источника отцеплена: живой темп относится к ней.
+        *self.state.live_speed.lock_ok() = None;
     }
 
     /// Пересматривает режим вывода при появлении/закрытии программы записи.
@@ -1098,5 +1140,38 @@ impl Default for AudioPlayer {
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сборка цепочки не должна сама публиковать живой регулятор темпа:
+    /// слот обновляется только вместе с установкой новой цепочки. Иначе
+    /// `install_source` (полное переоткрытие) обнулял бы его в
+    /// `detach_current_output`, и ручка строуба «винила» переоткрывала бы
+    /// трек на каждом шаге перетаскивания, а не меняла коэффициент на лету.
+    #[test]
+    fn building_the_chain_keeps_the_live_speed_slot_untouched() {
+        let player = AudioPlayer::new();
+        let (source, live) = player.build_source_chain(Box::new(SilenceSource::new(1.0)), 0.92);
+        assert!(
+            live.is_some(),
+            "0.92x must build a resampler with a live knob"
+        );
+        assert!(source.sample_rate() > 0);
+        assert!(
+            player.state.live_speed.lock_ok().is_none(),
+            "live speed must be published only after the chain is installed"
+        );
+    }
+
+    /// Нейтраль (1.0×) остаётся bit-perfect: обёртки и живого регулятора нет.
+    #[test]
+    fn unity_speed_keeps_the_bit_perfect_chain() {
+        let player = AudioPlayer::new();
+        let (_, live) = player.build_source_chain(Box::new(SilenceSource::new(1.0)), 1.0);
+        assert!(live.is_none(), "1.0x must not resample");
     }
 }

@@ -19,7 +19,18 @@ class FakeAudio extends EventTarget {
   readyState = 0;
   error: MediaError | null = null;
   currentSrc = "";
+  preservesPitchWrites = 0;
+  private _preservesPitch = true;
   private readonly attributes = new Map<string, string>();
+
+  get preservesPitch(): boolean {
+    return this._preservesPitch;
+  }
+
+  set preservesPitch(value: boolean) {
+    this._preservesPitch = value;
+    this.preservesPitchWrites += 1;
+  }
 
   constructor(url?: string) {
     super();
@@ -77,6 +88,83 @@ function foreground(engine: AudioEngine): FakeAudio {
 
 function background(engine: AudioEngine): FakeAudio {
   return engine.background as unknown as FakeAudio;
+}
+
+class FakeParam {
+  value = 1;
+  targets: number[] = [];
+
+  setTargetAtTime(value: number): void {
+    this.value = value;
+    this.targets.push(value);
+  }
+}
+
+class FakeGainNode {
+  gain = new FakeParam();
+  connect(): void {}
+}
+
+class FakeBiquadFilterNode {
+  type = "";
+  frequency = new FakeParam();
+  gain = new FakeParam();
+  connect(): void {}
+}
+
+class FakeNode {
+  connect(): void {}
+}
+
+class FakeAnalyserNode {
+  fftSize = 0;
+  connect(): void {}
+  getFloatTimeDomainData(): void {}
+}
+
+class FakeAudioContext {
+  static last: FakeAudioContext | null = null;
+  currentTime = 0;
+  destination = new FakeNode();
+  gains: FakeGainNode[] = [];
+
+  constructor(_options?: unknown) {
+    FakeAudioContext.last = this;
+  }
+
+  createMediaElementSource(): FakeNode {
+    return new FakeNode();
+  }
+
+  createBiquadFilter(): FakeBiquadFilterNode {
+    return new FakeBiquadFilterNode();
+  }
+
+  createChannelSplitter(): FakeNode {
+    return new FakeNode();
+  }
+
+  createChannelMerger(): FakeNode {
+    return new FakeNode();
+  }
+
+  createGain(): FakeGainNode {
+    const gain = new FakeGainNode();
+    this.gains.push(gain);
+    return gain;
+  }
+
+  createAnalyser(): FakeAnalyserNode {
+    return new FakeAnalyserNode();
+  }
+
+  resume(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  decodeAudioData(): Promise<AudioBuffer> {
+    return Promise.reject(new Error("no decoder in test"));
+  }
 }
 
 beforeEach(() => {
@@ -201,6 +289,73 @@ describe("фоновый тракт «Ноты»", () => {
     expect(foreground(engine).getAttribute("src")).toBeNull();
     expect(background(engine).getAttribute("src")).toBeNull();
     expect(engine.playing).toBe(false);
+  });
+});
+
+describe("громкость, темп и перемотка «винила»", () => {
+  it("общая громкость применяется к GainNode графа (iOS игнорирует volume элемента)", () => {
+    vi.stubGlobal("window", {
+      setTimeout: () => 0,
+      AudioContext: FakeAudioContext,
+    });
+    // Бесшовный луп перемотки декодируется в фоне — в тесте не даём ему
+    // завершиться, чтобы не шуметь предупреждением об офлайне.
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => undefined));
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last;
+    expect(context).not.toBeNull();
+    // left, right, master.
+    const master = context!.gains[2];
+    expect(master.gain.value).toBe(1);
+
+    engine.setVolume(0.35);
+
+    expect(engine.volume).toBe(0.35);
+    expect(master.gain.targets.at(-1)).toBeCloseTo(0.35, 10);
+    engine.setVolume(2);
+    expect(engine.volume).toBe(1);
+    expect(master.gain.targets.at(-1)).toBeCloseTo(1, 10);
+  });
+
+  it("ускорение перемотки умножает темп строуба и снимается", () => {
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    engine.setVinylMode(true);
+    engine.setPitch(1.08);
+    engine.setSeekBoost(10);
+    expect(foreground(engine).playbackRate).toBeCloseTo(10.8, 10);
+    expect(background(engine).playbackRate).toBeCloseTo(10.8, 10);
+
+    engine.setSeekBoost(1);
+    expect(foreground(engine).playbackRate).toBeCloseTo(1.08, 10);
+    expect(background(engine).playbackRate).toBeCloseTo(1.08, 10);
+  });
+
+  it("строуб не переписывает preservesPitch на каждом движении", () => {
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+    expect(fg.preservesPitch).toBe(false);
+    expect(fg.preservesPitchWrites).toBe(1);
+    let writes = 0;
+    Object.defineProperty(fg, "preservesPitch", {
+      get: () => false,
+      set: () => {
+        writes += 1;
+      },
+    });
+    engine.setVinylMode(true);
+    for (let step = 0; step <= 100; step += 1) {
+      engine.setPitch(0.92 + (0.16 * step) / 100);
+    }
+    expect(writes).toBe(0);
+    expect(fg.playbackRate).toBeGreaterThan(1);
+  });
+
+  it("звук нажатия кнопки «винила» есть в пуле эффектов", () => {
+    const engine = new AudioEngine();
+    expect(() => engine.playEffect("vinyl_btn")).not.toThrow();
   });
 });
 

@@ -5,12 +5,14 @@ use super::*;
 impl App {
     /// Переключает минималистичный режим: все окна скрываются, показывается
     /// кассета. Повторный вызов (кнопка KASSETTE) возвращает всё как было;
-    /// правый клик по кассете открывает «Ноту-202», а правый клик по её
-    /// логотипу возвращает главное окно.
+    /// правый клик по кассете открывает «винил», правый клик по его диску —
+    /// «Ноту-202», а правый клик по её логотипу возвращает главное окно.
     pub(crate) fn toggle_kassette_mode(&mut self, event_loop: &ActiveEventLoop) {
         let active = self.states.iter().any(|state| {
-            matches!(state.kind, WindowKind::Kassette | WindowKind::Nota)
-                && state.window.is_visible() == Some(true)
+            matches!(
+                state.kind,
+                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl
+            ) && state.window.is_visible() == Some(true)
         });
         if active {
             self.exit_kassette_mode();
@@ -209,7 +211,10 @@ impl App {
         // мини-режима: снимаем её зацикленный эффект.
         self.cancel_nota_rewind(false);
         for state in &mut self.states {
-            if matches!(state.kind, WindowKind::Kassette | WindowKind::Nota) {
+            if matches!(
+                state.kind,
+                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl
+            ) {
                 state.window.set_visible(false);
             }
         }

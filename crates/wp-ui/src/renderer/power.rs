@@ -73,10 +73,28 @@ impl Renderer {
             .nota
             .as_ref()
             .is_none_or(|nota| !nota_mechanism_moving(nota));
+        // Механика «винила» — такой же источник кадров: пластинка крутится
+        // под музыку и на паузе, тонарм плавно идёт к цели, диск выбегает по
+        // инерции после остановки — окно нужно будить 33 раза в секунду,
+        // иначе вращение выглядит дёрганым.
+        let vinyl_still = match self.vinyl.as_ref() {
+            Some(vinyl) => {
+                // Удержание NEXT/PREV крутит диск на скорости перемотки —
+                // это такой же источник кадров, как мотор.
+                let motor =
+                    vinyl.motor_running(self.playback) || (vinyl.seek_dir != 0 && vinyl.power_on);
+                let target = vinyl.arm_target(self.playback);
+                !motor
+                    && vinyl.spin.abs() <= VINYL_SPIN_EPS
+                    && (vinyl.arm_angle - target).abs() <= 0.002
+            }
+            None => true,
+        };
         self.display.spectrum.iter().all(|value| *value == 0.0)
             && still(self.display.vu_left)
             && still(self.display.vu_right)
             && mechanism_still
+            && vinyl_still
     }
 
     /// Нажатие кнопки питания: выключенный прибор включается, включённый —

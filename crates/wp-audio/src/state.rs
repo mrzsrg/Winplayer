@@ -75,6 +75,10 @@ pub struct AudioState {
     pub right_level_bits: Arc<AtomicU32>,
     /// Темп протяжки: 1.0 — обычная скорость, 0.5 — лента 9,53 см/с.
     pub speed_bits: Arc<AtomicU32>,
+    /// Живой регулятор темпа текущей цепочки источника (см.
+    /// [`convert::LiveSpeed`]): ручка строуба «винила» меняет коэффициент
+    /// ресемплера без переоткрытия трека. `None` — обёртки нет.
+    pub(crate) live_speed: Mutex<Option<Arc<convert::LiveSpeed>>>,
     pub meter_l: Arc<AtomicU32>,
     pub meter_r: Arc<AtomicU32>,
 
@@ -469,6 +473,7 @@ impl AudioState {
             left_level_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             right_level_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             speed_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            live_speed: Mutex::new(None),
             meter_l: Arc::new(AtomicU32::new(0)),
             meter_r: Arc::new(AtomicU32::new(0)),
 

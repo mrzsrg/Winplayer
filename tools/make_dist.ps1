@@ -15,7 +15,9 @@
 #     assets\sprites\library\...
 #     assets\sprites\kassettes\...
 #     assets\sprites\nota_203\...
+#     assets\sprites\vinyl_record_player\...
 #     assets\sprites\audio_nota_203\...      (mp3-эффекты клавиш «Ноты»)
+#     assets\sprites\audio_vinyl\...         (mp3-эффект кнопок «винила»)
 #
 # Этого достаточно: корень ресурсов ищется рядом с exe (см. `asset_root` в
 # `crates/wp-app/src/main.rs`), а CRT вшита в бинарник статически
@@ -87,7 +89,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README-dist.txt') -Destination 
 # (в списке каталогов ниже их папок нет, поэтому они и не копируются).
 $spriteDirs = @(
     'main_window', 'playlist', 'library', 'kassettes', 'nota_203',
-    'video_control', 'audio_nota_203'
+    'vinyl_record_player', 'video_control', 'audio_nota_203', 'audio_vinyl'
 )
 foreach ($dir in $spriteDirs) {
     $src = Join-Path $root "assets\sprites\$dir"

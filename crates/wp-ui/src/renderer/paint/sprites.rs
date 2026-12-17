@@ -605,6 +605,164 @@ impl Renderer {
                     }
                 }
             }
+            WindowKind::Vinyl => {
+                if let Some(vinyl) = self.vinyl.as_ref() {
+                    // Опорный диск виден и без пластинки: это вертушка
+                    // проигрывателя, её ничего не закрывает. Диск вращается
+                    // вместе с пластинкой (тот же угол и ось шпинделя).
+                    push_sprite_alpha_rotated(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_platter".to_owned(),
+                        VINYL_PLATTER,
+                        vinyl_disk_pivot(),
+                        vinyl.angle,
+                    );
+                    // Регулятор скорости (OFF/33/45) стоит на панели рядом с
+                    // опорным диском. Пока прибор обесточен, лампа погашена;
+                    // при включении загорается синим. Рисуется ДО пластинки:
+                    // край диска перекрывает часть свечения, как в PSD.
+                    let speed_control = if vinyl.power_on {
+                        "speed_control_light_on"
+                    } else {
+                        "speed_control_light_off"
+                    };
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        speed_control.to_owned(),
+                        VINYL_SPEED_CONTROL,
+                    );
+                    // Ручка строуба (pitch): крутится вокруг своего центра,
+                    // поэтому напечатанная на ней шкала OFF…ON поворачивается.
+                    push_sprite_alpha_rotated(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_strobe_knob".to_owned(),
+                        VINYL_STROBE_KNOB,
+                        vinyl_strobe_knob_pivot(),
+                        vinyl.pitch_angle(),
+                    );
+                    // Блик — отражение света на металле: он НЕ вращается вместе
+                    // с ручкой и всегда лежит в исходном прямоугольнике.
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_strobe_knob_glint".to_owned(),
+                        VINYL_STROBE_KNOB_GLINT,
+                    );
+                    // Пластинка лежит на опорном диске и крутится вокруг
+                    // шпинделя; без диска в плейлисте её нет вовсе.
+                    if vinyl.has_tracks {
+                        let disk_pivot = vinyl_disk_pivot();
+                        push_sprite_alpha_rotated(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_disk".to_owned(),
+                            VINYL_DISK,
+                            disk_pivot,
+                            vinyl.angle,
+                        );
+                        // Блик на пластинке — отражение света: он НЕ вращается
+                        // вместе с диском и всегда лежит в исходном
+                        // прямоугольнике (слой `блик_disk`). Без пластинки блик
+                        // не рисуется, чтобы не висеть над пустым опорным диском.
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_disk_glint".to_owned(),
+                            VINYL_DISK_GLINT,
+                        );
+                        // Площадка названия — часть этикетки: надпись написана
+                        // на пластинке, поэтому площадка и текст поверх неё
+                        // крутятся вместе с диском вокруг шпинделя.
+                        push_sprite_alpha_rotated(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_track_title".to_owned(),
+                            VINYL_TRACK_TITLE,
+                            disk_pivot,
+                            vinyl.angle,
+                        );
+                    }
+                    // Шпиндель держит пластинку, поэтому лежит поверх диска.
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_spindle".to_owned(),
+                        VINYL_SPINDLE,
+                    );
+                    // Базовые детали тонарма: база, защёлка и сам тонарм.
+                    // Защёлка лежит ПОД тонармом, чтобы при движении рука
+                    // проходила поверх открытой защёлки, как в PSD.
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_mechanism".to_owned(),
+                        VINYL_MECHANISM,
+                    );
+                    let (fixator, fixator_rect) = if vinyl.arm_angle > VINYL_TONEARM_ON_ANGLE * 0.5
+                    {
+                        ("vinyl_fixator_open", VINYL_FIXATOR_OPEN)
+                    } else {
+                        ("vinyl_fixator_closed", VINYL_FIXATOR_CLOSED)
+                    };
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        fixator.to_owned(),
+                        fixator_rect,
+                    );
+                    push_sprite_alpha_rotated(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_tonarm".to_owned(),
+                        VINYL_TONARM,
+                        VINYL_TONEARM_PIVOT,
+                        vinyl.arm_angle,
+                    );
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_under_tonarm".to_owned(),
+                        VINYL_UNDER_TONARM,
+                    );
+                    // Бегунок громкости едет по шкале VOLUME от текущего
+                    // уровня: уровень общий с аудиодвижком.
+                    push_sprite_alpha(
+                        &mut draws,
+                        &mut vertices,
+                        &self.sprites,
+                        self.design_size,
+                        "vinyl_volume_thumb".to_owned(),
+                        vinyl_volume_thumb_rect(self.display.volume),
+                    );
+                }
+            }
             WindowKind::Kassette => {
                 if let Some(state) = self.kassette.as_ref()
                     && let Some(spec) = state.current_spec()
@@ -665,7 +823,10 @@ impl Renderer {
         // В плейлисте часть кнопок исторически описана зоной шире полотна PNG
         // (`pl_btn_close`: 46×46 в зоне 50×47), поэтому там спрайт подгоняется
         // по пропорциям и центрируется внутри зоны — как и раньше.
-        let by_alpha = matches!(self.kind, WindowKind::Main | WindowKind::Nota);
+        let by_alpha = matches!(
+            self.kind,
+            WindowKind::Main | WindowKind::Nota | WindowKind::Vinyl
+        );
         for index in 0..self.buttons.len() {
             let button = self.buttons[index];
             let rect = self.layout_rect(button.rect);

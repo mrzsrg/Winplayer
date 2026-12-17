@@ -20,6 +20,7 @@ mod shape;
 mod text;
 mod texture;
 mod video;
+mod vinyl;
 
 pub use graphics::state::PlaylistRow;
 pub(crate) use graphics::*;
@@ -31,6 +32,7 @@ pub(crate) use shape::*;
 pub(crate) use text::*;
 pub(crate) use texture::*;
 pub use video::{VideoControlHit, VideoSurface};
+pub(crate) use vinyl::*;
 
 /// Общий GPU-контекст: один Instance, один Adapter, один Device и одна Queue
 /// на все окна приложения. Создаётся один раз при старте, чтобы не дублировать

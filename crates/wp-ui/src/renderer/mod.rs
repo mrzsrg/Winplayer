@@ -13,6 +13,7 @@ mod pointer;
 mod power;
 mod text;
 mod video;
+mod vinyl;
 mod window;
 
 /// Пояснение в видеополе, когда кадр показать нельзя.
@@ -148,6 +149,12 @@ pub struct Renderer {
     nota: Option<NotaState>,
     /// Регулятор «Ноты», который сейчас тянут левой клавишей.
     nota_grab: Option<NotaKnobGrab>,
+    /// Состояние окна «винил» (вращение пластинки, тонарм, питание).
+    vinyl: Option<VinylState>,
+    /// Бегунок громкости «винила», который сейчас тянут левой клавишей.
+    vinyl_volume_drag: bool,
+    /// Ручка строуба «винила», которую сейчас тянут левой клавишей.
+    vinyl_pitch_grab: Option<VinylPitchGrab>,
     /// Состояние питания главного окна и таймер текущего перехода.
     power: PowerState,
     power_t: f32,

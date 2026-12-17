@@ -256,6 +256,29 @@ impl Renderer {
 
     pub fn pointer_down(&mut self, position: PhysicalPosition<f64>) -> bool {
         let point = self.design_point(position);
+        // Бегунок громкости «винила» — не кнопка: захват начинается сразу,
+        // уровень привязан к Y курсора абсолютно (см. `vinyl_volume_to`).
+        if self.vinyl_volume_at(point) {
+            self.vinyl_volume_drag = true;
+            self.vinyl_volume_to(point[1]);
+            self.rebuild_sprites();
+            return true;
+        }
+        // Ручка строуба «винила» — тоже не кнопка: захват начинается сразу,
+        // а положение считается от Y в момент нажатия (см.
+        // `vinyl_pitch_drag_level`). Блик на ручке не вращается.
+        if self.vinyl_pitch_at(point) {
+            let start_level = self
+                .vinyl
+                .as_ref()
+                .map(|vinyl| vinyl.pitch_level)
+                .unwrap_or(VINYL_PITCH_NEUTRAL);
+            self.vinyl_pitch_grab = Some(VinylPitchGrab {
+                start_y: point[1],
+                start_level,
+            });
+            return true;
+        }
         // Регуляторы «Ноты» — не кнопки: захват начинается сразу, а положение
         // считается от Y в момент нажатия (см. `nota_knob_drag_level`).
         if let Some(index) = self.nota_knob_at(point) {
@@ -337,6 +360,20 @@ impl Renderer {
 
     pub fn pointer_move(&mut self, position: PhysicalPosition<f64>) -> bool {
         let point = self.design_point(position);
+        // Бегунок «винила» в руке: уровень едет за курсором напрямую.
+        if self.vinyl_volume_drag {
+            self.vinyl_volume_to(point[1]);
+            self.rebuild_sprites();
+            return true;
+        }
+        // Ручка строуба в руке: положение считается от точки захвата, поэтому
+        // мышь можно вести и выше, и ниже окна — ручка дойдёт до края.
+        if let Some(grab) = self.vinyl_pitch_grab {
+            let level = vinyl_pitch_drag_level(grab.start_level, grab.start_y - point[1]);
+            self.vinyl_pitch_to(level);
+            self.rebuild_sprites();
+            return true;
+        }
         // Регулятор в руке: уровень считается от точки захвата, поэтому мышь
         // можно вести и выше, и ниже окна — ручка дойдёт до края и упрётся.
         if let Some(grab) = self.nota_grab {
@@ -373,6 +410,19 @@ impl Renderer {
     }
 
     pub fn pointer_up(&mut self) -> Option<ButtonAction> {
+        // Отпущенный бегунок «винила» — не кнопка: действия у него нет, а
+        // уровень приложение забирает из аудиодвижка (см. `vinyl_volume_dragging`).
+        if self.vinyl_volume_drag {
+            self.vinyl_volume_drag = false;
+            self.rebuild_sprites();
+            return None;
+        }
+        // Отпущенная ручка строуба — не кнопка: действия у неё нет, а темп
+        // приложение забирает из `vinyl_pitch` (см. `vinyl_pitch_dragging`).
+        if self.vinyl_pitch_grab.take().is_some() {
+            self.rebuild_sprites();
+            return None;
+        }
         // Отпущенный регулятор «Ноты» — не кнопка: действия у него нет, а
         // уровень приложение забирает из `nota_play_levels`.
         if self.nota_grab.take().is_some() {
@@ -414,13 +464,16 @@ impl Renderer {
         let pressed = self.pressed_button.take().is_some();
         let hovered = self.hovered_button.take().is_some();
         let grabbed = self.nota_grab.take().is_some();
+        let vol = self.vinyl_volume_drag;
+        self.vinyl_volume_drag = false;
+        let pitch = self.vinyl_pitch_grab.take().is_some();
         let dragged = self.drag.take();
         if let Some(DragTarget::PlaylistRow { from }) = dragged {
             self.playlist_selected = vec![from];
             self.playlist_drop = None;
             self.rebuild_text();
         }
-        if pressed || hovered || grabbed || dragged.is_some() {
+        if pressed || hovered || grabbed || vol || pitch || dragged.is_some() {
             self.rebuild_sprites();
         }
     }

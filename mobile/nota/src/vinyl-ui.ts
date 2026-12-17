@@ -5,8 +5,8 @@
 //! созданные слои с переключением видимости. Порядок слоёв повторяет
 //! `paint/sprites.rs` из Windows-версии: опорный диск, лампа регулятора
 //! скорости под пластинкой, пластинка с бликом и этикеткой, шпиндель, база
-//! тонарма, сам тонарм, защёлка, ручка строуба с bliком, бегунок громкости и
-//! кнопки с лампочками подсветки.
+//! тонарма, защёлка, сам тонарм, пластина под тонармом, ручка строуба с
+//! бликом, бегунок громкости и кнопки с лампочками подсветки.
 
 import layoutJson from "./generated/vinyl-layout.json";
 import {
@@ -96,6 +96,9 @@ export interface VinylRefs {
 
 export interface VinylCallbacks {
   onAction: (action: VinylAction) => void;
+  /** Щелчок кнопки панели «винила» при нажатии (`vinyl_btn.mp3`, как в
+   * Windows-версии). */
+  onButtonSound: () => void;
   /** Удержание NEXT/PREV: перемотка ленты, пока кнопка нажата (`active`
    * включается после `VINYL_HOLD_DELAY_MS` и снимается на отпускании). */
   onSeekHold: (action: "prev" | "next", active: boolean) => void;
@@ -231,18 +234,17 @@ export function buildVinyl(
   const spindle = canvasSprite("vinyl_spindle");
   root.append(spindle);
 
-  // База тонарма, сам тонарм (поворот вокруг оси шайбы) и пластина с шайбой.
+  // База тонарма, защёлка ПОД тонармом (при движении рука проходит поверх
+  // открытой защёлки), сам тонарм и пластина с шайбой.
   const mechanism = canvasSprite("vinyl_mechanism");
-  const tonarm = canvasSprite("vinyl_tonarm", pivots.tonarm);
-  const underTonarm = canvasSprite("vinyl_under_tonarm");
-  root.append(mechanism, tonarm, underTonarm);
-
   // Защёлка тонарма: открыта, пока тонарм ушёл с штатного места, защёлкнута
   // — в покое и на обесточенном приборе.
   const fixatorClosed = canvasSprite("vinyl_fixator_closed", undefined);
   const fixatorOpen = canvasSprite("vinyl_fixator_open");
   fixatorOpen.style.display = "none";
-  root.append(fixatorClosed, fixatorOpen);
+  const tonarm = canvasSprite("vinyl_tonarm", pivots.tonarm);
+  const underTonarm = canvasSprite("vinyl_under_tonarm");
+  root.append(mechanism, fixatorClosed, fixatorOpen, tonarm, underTonarm);
 
   // Ручка строуба (pitch): крутится вокруг своего центра; блик поверх и не
   // вращается.
@@ -455,6 +457,8 @@ function attachVinylButton(
     ref.element.setPointerCapture(event.pointerId);
     ref.element.classList.add("held");
     setButtonLayer(ref, ref.spec.pressed);
+    // Щелчок кнопки — сразу на нажатии, как в Windows (pointerdown).
+    callbacks.onButtonSound();
     // Лампа нажатой кнопки горит сразу, не дожидаясь обновления состояния.
     refreshLamps();
     const seek = seekAction();

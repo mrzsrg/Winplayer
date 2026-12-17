@@ -25,9 +25,13 @@ pub enum WindowKind {
     Playlist,
     Kassette,
     /// Катушечный магнитофон «Нота-203 стерео» — второй вид мини-режима.
-    /// Открывается правым кликом по кассете, возврат — правым кликом по
-    /// логотипу «НОТА».
+    /// Открывается правым кликом по пластинке «винила», возврат — правым
+    /// кликом по логотипу «НОТА».
     Nota,
+    /// Проигрыватель виниловых дисков — третий вид мини-режима: цепочка
+    /// «кассета → винил → нота». Открывается правым кликом по кассете,
+    /// переход дальше — правым кликом по опорному диску.
+    Vinyl,
     /// Библиотека папок с аудиофайлами. Использует раскладку и спрайты
     /// плейлиста, но со своим фоном и списком каталогов.
     Library,
@@ -49,6 +53,8 @@ impl WindowKind {
             Self::Kassette => [376.0, 252.0],
             // Полотно PSD «Нота-203» 2564×2705 / 5.
             Self::Nota => [512.8, 541.0],
+            // Полотно PSD «винила» 2498×1940 / DESIGN_SCALE.
+            Self::Vinyl => [624.5, 485.0],
         }
     }
 
@@ -58,6 +64,7 @@ impl WindowKind {
             Self::Playlist => "WINPLAYER PLAYLIST",
             Self::Kassette => "WINPLAYER CASSETTE",
             Self::Nota => "WINPLAYER NOTA-203",
+            Self::Vinyl => "WINPLAYER VINYL",
             Self::Library => "WINPLAYER LIBRARY",
         }
     }
@@ -74,6 +81,8 @@ impl WindowKind {
             Self::Kassette => "",
             // Корпус «Ноты» запечён в PNG, динамические узлы — спрайты.
             Self::Nota => "assets/sprites/nota_203/nota_background.png",
+            // Панель «винила» — слой `vinyl_background` PSD, динамические узлы — спрайты.
+            Self::Vinyl => "assets/sprites/vinyl_record_player/vinyl_background.png",
         }
     }
 
@@ -86,6 +95,8 @@ impl WindowKind {
             Self::Kassette => [1504.0, 1008.0],
             // Непрозрачная часть полотна nota.psd после обрезки полей.
             Self::Nota => [2564.0, 2705.0],
+            // Полотно PSD vinyl_record_player.psd целиком.
+            Self::Vinyl => [2498.0, 1940.0],
         }
     }
 }

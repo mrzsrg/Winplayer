@@ -11,12 +11,14 @@
 //! Ресемплер живёт в потоке-продюсере (`DspSource`), а не в audio callback,
 //! поэтому его стоимость не влияет на задержку вывода.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use rodio::Source;
 use rodio::source::SeekError;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
+use rubato::{Adjustable, Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
 
 /// Кадров на один вызов ресемплера. 512 при 44,1 кГц — это ~12 мс:
 /// накладные расходы на вызов ещё незаметны, а хвост тишины в конце
@@ -31,6 +33,48 @@ const SINC_LEN: usize = 256;
 /// у «Ноты» скорости всего две (9,53 и 19,05 см/с, то есть 0.5x и 1.0x).
 pub(crate) const MIN_SPEED: f32 = 0.25;
 pub(crate) const MAX_SPEED: f32 = 4.0;
+
+/// Насколько коэффициент ресемплера может отличаться от исходного.
+///
+/// Запас нужен для живой ручки строуба «винила»: темп меняется в пределах
+/// ±8 %, но коэффициент `output / (input × speed)` меняется на ~17 % между
+/// крайними положениями. `Async::set_resample_ratio_relative` допускает
+/// изменения только в этих пределах; буферы выхода считаются по тому же
+/// коэффициенту, поэтому запас закладывается при создании.
+const MAX_RATIO_RELATIVE: f64 = 1.3;
+
+/// Живой регулятор темпа для уже построенного ресемплера.
+///
+/// Пока ручка строуба «винила» в руке, `AudioPlayer::set_speed` не
+/// переоткрывает трек: он пишет новый темп в общий атомик, а ресемплер
+/// подхватывает его на следующем блоке (`ResamplingSource::apply_live_speed`).
+/// Это даёт плавное изменение высоты тона без пауз и щелчков.
+pub(crate) struct LiveSpeed {
+    /// Текущий темп, который читает ресемплер.
+    pub(crate) speed_bits: Arc<AtomicU32>,
+    /// Темп, под который построен исходный коэффициент ресемплера.
+    pub(crate) initial_speed: f32,
+}
+
+impl LiveSpeed {
+    /// Пытается перевести ресемплер на темп `speed`.
+    ///
+    /// Возвращает `false`, если новый коэффициент вышел за допустимые
+    /// пределы (например, переключение ленты 0.5× ↔ 1.0×): тогда вызывающий
+    /// откатывается на полное переоткрытие источника с сохранением позиции.
+    pub(crate) fn try_set(&self, speed: f32) -> bool {
+        if !speed.is_finite() {
+            return false;
+        }
+        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        let relative = self.initial_speed as f64 / speed as f64;
+        if !(1.0 / MAX_RATIO_RELATIVE..=MAX_RATIO_RELATIVE).contains(&relative) {
+            return false;
+        }
+        self.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
+        true
+    }
+}
 
 /// Создаёт sinc-ресемплер и считает размеры буферов.
 ///
@@ -53,7 +97,7 @@ fn make_resampler(
     };
     let resampler = match Async::<f32>::new_sinc(
         ratio,
-        1.1,
+        MAX_RATIO_RELATIVE,
         &params,
         CHUNK_FRAMES,
         channels,
@@ -96,6 +140,11 @@ pub(crate) struct ResamplingSource<S> {
     /// Источник закончился: осталось только дочитать хвост.
     flushed: bool,
     done: bool,
+    /// Живой регулятор темпа: общий атомик и исходная скорость. `None` —
+    /// коэффициент ресемплера фиксирован (обычный трек или лента «Ноты»).
+    live: Option<Arc<LiveSpeed>>,
+    /// Темп, который сейчас задан ресемплеру.
+    applied_speed: f32,
 }
 
 impl<S> ResamplingSource<S>
@@ -105,6 +154,16 @@ where
     /// Создаёт обёртку. При ошибке возвращает источник обратно, чтобы
     /// вызывающая сторона могла играть через штатный путь rodio.
     fn new(inner: S, output_rate: u32, speed: f32) -> Result<Self, S> {
+        Self::new_with_live(inner, output_rate, speed, None)
+    }
+
+    /// Создаёт обёртку с живым регулятором темпа (см. [`LiveSpeed`]).
+    fn new_with_live(
+        inner: S,
+        output_rate: u32,
+        speed: f32,
+        live: Option<Arc<LiveSpeed>>,
+    ) -> Result<Self, S> {
         let channels = inner.channels().max(1) as usize;
         let input_rate = inner.sample_rate().max(1);
         let speed = if speed.is_finite() {
@@ -144,7 +203,36 @@ where
             flush_chunks,
             flushed: false,
             done: false,
+            live,
+            applied_speed: speed,
         })
+    }
+
+    /// Подхватывает новый темп из общего атомика, не переоткрывая источник.
+    ///
+    /// Сравнение с `applied_speed` убирает лишние вызовы: ручка строуба
+    /// пишет темп на каждое движение мыши, а блок ресемплера — один раз в
+    /// ~12 мс. `ramp = true` сглаживает переход между блоками.
+    fn apply_live_speed(&mut self) {
+        let Some(live) = self.live.clone() else {
+            return;
+        };
+        let speed = f32::from_bits(live.speed_bits.load(Ordering::Relaxed));
+        if !speed.is_finite() {
+            return;
+        }
+        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        if (speed - self.applied_speed).abs() <= 1e-4 {
+            return;
+        }
+        let relative = live.initial_speed as f64 / speed as f64;
+        if self
+            .resampler
+            .set_resample_ratio_relative(relative, true)
+            .is_ok()
+        {
+            self.applied_speed = speed;
+        }
     }
 
     /// Читает и пересчитывает один блок. `false` — данных больше нет.
@@ -152,6 +240,7 @@ where
         if self.done {
             return false;
         }
+        self.apply_live_speed();
         let ch = self.channels;
 
         let indexing = if self.flush_left > 0 {
@@ -273,6 +362,10 @@ where
         self.inner.try_seek(pos)?;
         // Фильтр не должен тянуть историю через точку перемотки.
         self.resampler.reset();
+        self.applied_speed = self
+            .live
+            .as_ref()
+            .map_or(self.applied_speed, |live| live.initial_speed);
         self.out_samples = 0;
         self.out_pos = 0;
         self.flush_left = 0;
@@ -298,26 +391,36 @@ pub(crate) fn adapt(
     }
 }
 
-/// Обёртывает источник лентопротяжкой с темпом `speed`.
+/// Обёртывает источник ресемплером с живым регулятором темпа.
 ///
-/// Частота на выходе остаётся нативной: exclusive-поток открывается на
-/// частоте файла, а темп задаётся плотностью сэмплов. При `speed == 1.0`
-/// обёртки нет совсем, поэтому bit-perfect путь не меняется. При замедлении
-/// вдвое sinc-фильтр выдаёт вдвое больше сэмплов на тот же вход, то есть звук
-/// идёт ниже и медленнее — как лента на 9,53 см/с.
-pub(crate) fn with_speed(
+/// Возвращает источник и, если ресемплер построен, общий регулятор для
+/// [`AudioPlayer::set_speed`](crate::AudioPlayer::set_speed): дальнейшие
+/// изменения темпа пишутся в атомик и подхватываются без переоткрытия.
+/// При `speed == 1.0` обёртки нет (bit-perfect путь), поэтому живой
+/// регулятор появится только после первой смены темпа.
+pub(crate) fn with_speed_live(
     source: Box<dyn Source<Item = f32> + Send>,
     speed: f32,
-) -> Box<dyn Source<Item = f32> + Send> {
+    speed_bits: Arc<AtomicU32>,
+) -> (Box<dyn Source<Item = f32> + Send>, Option<Arc<LiveSpeed>>) {
     if (speed - 1.0).abs() < 1e-6 {
-        return source;
+        return (source, None);
     }
+    let speed = if speed.is_finite() {
+        speed.clamp(MIN_SPEED, MAX_SPEED)
+    } else {
+        return (source, None);
+    };
     let rate = source.sample_rate().max(1);
-    match ResamplingSource::new(source, rate, speed) {
-        Ok(resampled) => Box::new(resampled),
+    let live = Arc::new(LiveSpeed {
+        speed_bits,
+        initial_speed: speed,
+    });
+    match ResamplingSource::new_with_live(source, rate, speed, Some(Arc::clone(&live))) {
+        Ok(resampled) => (Box::new(resampled), Some(live)),
         Err(source) => {
             log::warn!("Playback speed {speed:.2}x unavailable; playing at 1.0x");
-            source
+            (source, None)
         }
     }
 }
@@ -543,5 +646,57 @@ mod tests {
             ResamplingSource::new(source, 44_100, 1.0).is_err(),
             "speed 1.0 at the native rate must not resample"
         );
+    }
+
+    /// Живой регулятор меняет коэффициент уже построенного ресемплера:
+    /// тот же вход при 1.08× даёт заметно меньше выходных сэмплов, чем при
+    /// 0.92×, без пересборки источника. Это путь ручки строуба «винила».
+    #[test]
+    fn live_speed_updates_ratio_without_rebuilding() {
+        let slow_bits = Arc::new(AtomicU32::new(0.92f32.to_bits()));
+        let (slow, live) = with_speed_live(
+            Box::new(Sine::new(1_000.0, 44_100, 1, 44_100)),
+            0.92,
+            slow_bits,
+        );
+        assert!(live.is_some(), "0.92x must build a resampler");
+        let slow_len = slow.collect::<Vec<f32>>().len();
+
+        let fast_bits = Arc::new(AtomicU32::new(0.92f32.to_bits()));
+        let (fast, live) = with_speed_live(
+            Box::new(Sine::new(1_000.0, 44_100, 1, 44_100)),
+            0.92,
+            fast_bits,
+        );
+        let live = live.expect("0.92x must build a resampler");
+        assert!(live.try_set(1.08), "±8 % must stay inside the ratio bounds");
+        let fast_len = fast.collect::<Vec<f32>>().len();
+
+        assert!(
+            fast_len < slow_len,
+            "live speed-up did not shorten the output: {fast_len} >= {slow_len}"
+        );
+        let ratio = slow_len as f64 / fast_len as f64;
+        assert!(
+            (ratio - 1.08 / 0.92).abs() < 0.05,
+            "live ratio {ratio:.3} != 1.08/0.92"
+        );
+    }
+
+    /// Большая смена темпа (лента 0.5× ↔ 1.0×) не влезает в допустимый
+    /// коэффициент живого ресемплера: `try_set` её отклоняет, и плеер
+    /// переоткрывает источник, как раньше.
+    #[test]
+    fn live_speed_rejects_out_of_bounds_changes() {
+        let bits = Arc::new(AtomicU32::new(0.5f32.to_bits()));
+        let live = LiveSpeed {
+            speed_bits: Arc::clone(&bits),
+            initial_speed: 0.5,
+        };
+        assert!(!live.try_set(1.0), "0.5x -> 1.0x must be rebuilt");
+        assert_eq!(f32::from_bits(bits.load(Ordering::Relaxed)), 0.5);
+        // Небольшая подстройка вокруг исходной скорости допустима.
+        assert!(live.try_set(0.52));
+        assert_eq!(f32::from_bits(bits.load(Ordering::Relaxed)), 0.52);
     }
 }

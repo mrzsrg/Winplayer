@@ -37,6 +37,7 @@ mod session;
 mod single_instance;
 mod smtc;
 mod video;
+mod vinyl;
 mod win32;
 mod window;
 
@@ -132,6 +133,8 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Звуки «Ноты» лежат рядом со спрайтами, в отдельной папке.
 const NOTA_AUDIO_DIR: &str = "assets/sprites/audio_nota_203";
+/// Звук нажатия кнопок панели «винила».
+const VINYL_AUDIO_DIR: &str = "assets/sprites/audio_vinyl";
 /// Скорость быстрой перемотки «Ноты» относительно реального времени:
 /// за секунду удержания Prev/Next плёнка проходит 16 секунд записи.
 const NOTA_REWIND_SPEED: f64 = 16.0;
@@ -337,6 +340,10 @@ struct App {
     /// Тишина для текущего видео уже запрошена. Защищает от повторной
     /// отправки `OpenSilence` на каждый тик, пока аудиопоток её открывает.
     silence_requested: bool,
+    /// Запуск «винила» поставлен в очередь: тонарм едет на пластинку, а звук
+    /// начнётся только после того, как игла коснётся диска (см.
+    /// `cue_vinyl_start` и `pump_vinyl_pending_start`).
+    vinyl_pending_start: bool,
     /// Последние применённые громкость и баланс — по их изменению включается
     /// временный показ показаний. `None` до первой синхронизации.
     last_volume: Option<f64>,
@@ -595,6 +602,7 @@ impl App {
             video_peek_until: None,
             silent_autoplay: false,
             silence_requested: false,
+            vinyl_pending_start: false,
             last_volume: None,
             last_balance: None,
         }
@@ -669,10 +677,12 @@ impl App {
                 // Питание прибора целиком (стрелки, дисплей, спектр, лампочка
                 // кнопки) — та же сеть, что у клавиши «СЕТЬ» магнитофона.
                 // Нажатие во время анимации разворачивает её обратно.
+                // Кнопка питания есть у главного окна и у «винила»; состояние
+                // сети хранит главное окно — «винил» щёлкает ту же сеть.
                 if let Some(on) = self
                     .states
                     .iter()
-                    .find(|state| state.window.id() == window_id && state.kind == WindowKind::Main)
+                    .find(|state| state.kind == WindowKind::Main)
                     .map(|state| {
                         !matches!(
                             state.renderer.power_state(),
@@ -755,7 +765,7 @@ impl App {
     /// Применяет изменения UI к аудиодвижку (громкость, баланс, seek, тембр).
     fn sync_ui_to_audio(&mut self, window_id: WindowId, force_seek: bool) {
         let can_seek = force_seek || self.last_seek.elapsed() >= SEEK_THROTTLE;
-        let (kind, volume, balance, seek, bass, treble) = {
+        let (kind, volume, balance, seek, bass, treble, pitch) = {
             let Some(state) = self.state_mut(window_id) else {
                 return;
             };
@@ -769,7 +779,10 @@ impl App {
             };
             let bass = state.renderer.bass_db() as f64;
             let treble = state.renderer.treble_db() as f64;
-            (kind, volume, balance, seek, bass, treble)
+            // Темп «винила»: множитель ручки строуба. Для остальных окон он
+            // равен 1.0 (ручки там нет).
+            let pitch = state.renderer.vinyl_pitch();
+            (kind, volume, balance, seek, bass, treble, pitch)
         };
         match kind {
             WindowKind::Main => {
@@ -800,6 +813,15 @@ impl App {
             }
             WindowKind::Playlist | WindowKind::Library => {}
             WindowKind::Kassette => {}
+            WindowKind::Vinyl => {
+                // У «винила» два регулятора: бегунок громкости и ручка
+                // строуба. Баланс и тембр здесь не трогаем, иначе положение
+                // ручек главного окна сбрасывалось бы дефолтами.
+                self.audio.set_volume(volume);
+                // Скорость пластинки и звука — один и тот же множитель:
+                // ±8 % как у Technics SL-1210 MK7.
+                self.audio.set_speed(pitch);
+            }
             WindowKind::Nota => {
                 // Регуляторы «СПРОИЗВЕДЕНИЕ» магнитофона — уровни каналов
                 // поверх общей громкости. В кортеже выше их нет (там ручки

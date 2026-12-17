@@ -44,6 +44,12 @@ pub(crate) fn window_layout(kind: WindowKind) -> (LogicalPosition<f64>, LogicalS
             LogicalPosition::new(10.0, 10.0),
             LogicalSize::new(width as f64, height as f64),
         ),
+        // «Винил» открывается из мини-режима (правый клик по кассете);
+        // точную позицию ставит open_vinyl_view.
+        WindowKind::Vinyl => (
+            LogicalPosition::new(10.0, 10.0),
+            LogicalSize::new(width as f64, height as f64),
+        ),
     }
 }
 
@@ -55,6 +61,7 @@ pub(crate) fn sprite_dir(kind: WindowKind) -> &'static str {
         WindowKind::Playlist | WindowKind::Library => "assets/sprites/playlist",
         WindowKind::Kassette => "assets/sprites/kassettes",
         WindowKind::Nota => "assets/sprites/nota_203",
+        WindowKind::Vinyl => "assets/sprites/vinyl_record_player",
     }
 }
 
