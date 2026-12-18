@@ -602,6 +602,18 @@ impl Renderer {
                             ],
                             nota_knob_angle(nota.knob_level(index)),
                         );
+                        // Блик света лежит поверх диска и НЕ вращается вместе
+                        // с ручкой: отражение на металле зависит от положения
+                        // корпуса, а не от поворота метки (как блик строб-ручки
+                        // у винилового проигрывателя).
+                        push_sprite_alpha(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "nota_reg_glare".to_owned(),
+                            knob.glare,
+                        );
                     }
                 }
             }

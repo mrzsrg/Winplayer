@@ -140,6 +140,44 @@ BUTTON_SPRITES = [
     ),
 ]
 
+# Блик света на диске регулятора: в PSD пять слоёв `блик_регулятора` — по
+# одному на ручку, нарисованы одинаково, поэтому спрайт один
+# (`nota_reg_glare`), а положений пять. Имена у всех бликов одинаковые, поэтому
+# слой для ручки ищем по вхождению в bbox этой ручки.
+GLARE_SPRITE = "nota_reg_glare"
+GLARE_LAYER = "блик_регулятора"
+GLARE_KNOBS = [
+    ("nota_record_one_chanal", "record_one_chanal"),
+    ("nota_record_two_chanal", "record_two_chanal"),
+    ("nota_play_one_chanal", "play_one_chanal"),
+    ("nota_play_two_chanal", "play_two_chanal"),
+    ("nota_noise_reg", "сшп_регулировка"),
+]
+
+
+def find_glare(psd, knob_layer):
+    """Слой `блик_регулятора`, лежащий на ручке `knob_layer`.
+
+    Попадание считается по центру блика: слой лежит поверх своего регулятора
+    и не выходит за его край, поэтому центр всегда внутри bbox ручки.
+    """
+    kx0, ky0, kx1, ky1 = knob_layer.bbox
+    matches = [
+        layer
+        for layer in walk(psd)
+        if layer.name == GLARE_LAYER
+        and not layer.is_group()
+        and kx0 <= (layer.bbox[0] + layer.bbox[2]) / 2 <= kx1
+        and ky0 <= (layer.bbox[1] + layer.bbox[3]) / 2 <= ky1
+    ]
+    if len(matches) != 1:
+        raise KeyError(
+            f"layer {GLARE_LAYER!r} for knob {knob_layer.name!r} "
+            f"matched {len(matches)} layers"
+        )
+    return matches[0]
+
+
 # Стрелки VU поворачиваются вокруг центра нижнего кольца (в координатах
 # полотна спрайта). Значения подобраны по пикселям слоёв.
 NEEDLE_PIVOTS = {
@@ -252,6 +290,26 @@ def print_table(psd, out: Path | None = None, only: set[str] | None = None) -> N
             f"  {png_name}: [{left}.0, {top}.0, {width}.0, {height}.0]"
             f"  # слой {layer_name}{note}"
         )
+    print("  # блики регуляторов: один спрайт nota_reg_glare, пять положений")
+    if selected(GLARE_SPRITE, only):
+        glare_png = (out / f"{GLARE_SPRITE}.png") if out is not None else None
+        for position, (png_name, layer_name) in enumerate(GLARE_KNOBS):
+            left, top, width, height = rect_of(
+                find_glare(psd, find_layer(psd, layer_name))
+            )
+            note = ""
+            if position == 0 and glare_png is not None and glare_png.exists():
+                with Image.open(glare_png) as sprite:
+                    if sprite.size != (width, height):
+                        note = (
+                            f"  ! PNG {sprite.size[0]}x{sprite.size[1]} — "
+                            "спрайт устарел, пересоберите"
+                        )
+            print(
+                f"  {png_name}: [{left}.0, {top}.0, {width}.0, {height}.0]"
+                f"  # блик над {layer_name}{note}"
+            )
+
     print("  # кнопки")
     for png_name, normal_name, pressed_name in BUTTON_SPRITES:
         if not selected(png_name, only):
@@ -313,6 +371,14 @@ def export(psd_path: Path, out: Path, only: set[str] | None = None) -> None:
         if not selected(png_name, only):
             continue
         save_png(layer_image(find_layer(psd, layer_name)), out / f"{png_name}.png")
+
+    # Блик один на все пять ручек: слои в PSD нарисованы одинаково.
+    if selected(GLARE_SPRITE, only):
+        first_knob = find_layer(psd, GLARE_KNOBS[0][1])
+        save_png(
+            layer_image(find_glare(psd, first_knob)),
+            out / f"{GLARE_SPRITE}.png",
+        )
 
     for png_name, normal_name, pressed_name in BUTTON_SPRITES:
         if not selected(png_name, only):

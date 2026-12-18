@@ -165,13 +165,18 @@ def parse_knobs(source: str) -> list[dict]:
     knobs = []
     for block in re.findall(r"NotaKnobSpec \{(.*?)\}", match.group(1), re.S):
         rect = re.search(r"rect: \[([^\]]+)\]", block)
+        glare = re.search(r"glare: \[([^\]]+)\]", block)
         target = re.search(r"target: NotaKnobTarget::(\w+)(?:\((\d+)\))?", block)
         sprite = re.search(r'sprite: "([^"]+)"', block)
-        if not (rect and target and sprite):
+        if not (rect and glare and target and sprite):
             fail(f"не разобран NotaKnobSpec: {block[:80]!r}")
         kind = target.group(1)
         entry = {
             "rect": [float(v) for v in rect.group(1).split(",")],
+            # Блик света на диске: положение слоя блика в design-единицах.
+            # Спрайт у всех ручек один (`nota_reg_glare`), рисуется поверх
+            # ручки и не вращается.
+            "glare": [float(v) for v in glare.group(1).split(",")],
             "sprite": sprite.group(1),
             "target": {"kind": kind[0].lower() + kind[1:]},
         }
@@ -309,6 +314,8 @@ def main() -> None:
     for button in buttons:
         names += [button["normal"], button["hover"], button["pressed"]]
     names += [knob["sprite"] for knob in knobs]
+    # Блик регуляторов: один спрайт на пять положений из `knobs[].glare`.
+    names += ["nota_reg_glare"]
 
     geometry = export_sprites(names, design)
 

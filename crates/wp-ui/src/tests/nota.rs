@@ -38,6 +38,8 @@ fn nota_sprites_match_their_draw_rects() {
     for knob in &NOTA_KNOBS {
         checked.push((knob.sprite, knob.rect));
     }
+    // Блик один на все ручки: его полотно совпадает с первым положением.
+    checked.push(("nota_reg_glare", NOTA_KNOBS[0].glare));
     for (name, rect) in checked {
         let path = dir.join(format!("{name}.png"));
         let image = image::open(&path)
@@ -104,6 +106,24 @@ fn nota_knob_rects_sit_on_the_panel_and_miss_the_buttons() {
                 knob.sprite, button.normal
             );
         }
+    }
+}
+
+#[test]
+fn nota_knob_glare_sits_on_its_knob() {
+    // Блик лежит на диске своей ручки и не выходит за её край: он рисется
+    // поверх ручки без поворота, поэтому смещение от полотна ручки
+    // постоянное и малое.
+    for knob in &NOTA_KNOBS {
+        let (glare, rect) = (knob.glare, knob.rect);
+        assert!(
+            glare[0] >= rect[0]
+                && glare[1] >= rect[1]
+                && glare[0] + glare[2] <= rect[0] + rect[2]
+                && glare[1] + glare[3] <= rect[1] + rect[3],
+            "{}: блик {glare:?} вне ручки {rect:?}",
+            knob.sprite
+        );
     }
 }
 

@@ -853,6 +853,10 @@ pub(crate) const NOTA_VU_SWEEP: f32 = VU_SWEEP_RADIANS;
 pub(crate) struct NotaKnobSpec {
     /// Полотно спрайта (bbox слоя PSD после обрезки полей).
     pub(crate) rect: [f32; 4],
+    /// Блик света на диске: спрайт `nota_reg_glare` ставится в этот
+    /// прямоугольник и НЕ вращается вместе с ручкой — отражение зависит
+    /// только от положения корпуса, а не от поворота метки.
+    pub(crate) glare: [f32; 4],
     /// Что регулирует ручка.
     pub(crate) target: NotaKnobTarget,
     /// Имя спрайта без `.png`.
@@ -873,29 +877,34 @@ pub(crate) enum NotaKnobTarget {
 
 pub(crate) const NOTA_KNOBS: [NotaKnobSpec; 5] = [
     NotaKnobSpec {
-        rect: [579.0, 2126.0, 139.0, 139.0],
+        rect: [573.0, 2133.0, 138.0, 139.0],
+        glare: [575.0, 2141.0, 48.0, 99.0],
         target: NotaKnobTarget::Record(0),
         sprite: "nota_record_one_chanal",
     },
     NotaKnobSpec {
-        rect: [577.0, 2411.0, 139.0, 139.0],
+        rect: [573.0, 2413.0, 138.0, 139.0],
+        glare: [575.0, 2421.0, 48.0, 99.0],
         target: NotaKnobTarget::Record(1),
         sprite: "nota_record_two_chanal",
     },
     NotaKnobSpec {
-        rect: [1875.0, 2126.0, 139.0, 139.0],
+        rect: [1878.0, 2125.0, 138.0, 139.0],
+        glare: [1879.0, 2136.0, 48.0, 99.0],
         target: NotaKnobTarget::Play(0),
         sprite: "nota_play_one_chanal",
     },
     NotaKnobSpec {
-        rect: [1875.0, 2411.0, 139.0, 139.0],
+        rect: [1871.0, 2414.0, 138.0, 139.0],
+        glare: [1873.0, 2424.0, 48.0, 99.0],
         target: NotaKnobTarget::Play(1),
         sprite: "nota_play_two_chanal",
     },
     // Регулятор СШП стоит справа от «СПРОИЗВЕДЕНИЕ» II канала, под клавишей
     // СШП. Полный ход — та же шкала «0…7», что у уровней каналов.
     NotaKnobSpec {
-        rect: [2224.0, 2411.0, 139.0, 139.0],
+        rect: [2221.0, 2414.0, 138.0, 139.0],
+        glare: [2223.0, 2424.0, 48.0, 99.0],
         target: NotaKnobTarget::Noise,
         sprite: "nota_noise_reg",
     },

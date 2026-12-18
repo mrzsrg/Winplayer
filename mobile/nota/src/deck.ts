@@ -26,6 +26,9 @@ interface ButtonSpec {
 
 interface KnobSpec {
   rect: [number, number, number, number];
+  /** Положение слоя блика света на диске (design-единицы): рисуется
+   * поверх ручки и не вращается вместе с ней. */
+  glare: [number, number, number, number];
   sprite: string;
   target: { kind: string; channel?: number };
 }
@@ -179,6 +182,27 @@ function spriteImage(
   return image;
 }
 
+/** Блик света на диске регулятора: спрайт на полотне окна, смещённый от
+ * слоя ручки на прозрачное поле PNG. Поворот к нему не применяется —
+ * отражение зависит только от положения корпуса. */
+function glareSprite(spec: KnobSpec): HTMLImageElement {
+  const geometry = layout.sprites["nota_reg_glare"];
+  if (!geometry) {
+    throw new Error("в раскладке нет спрайта nota_reg_glare");
+  }
+  const image = new Image();
+  image.src = geometry.src;
+  image.alt = "";
+  image.draggable = false;
+  image.decoding = "async";
+  image.className = "sprite";
+  image.style.left = pxX(spec.glare[0] + geometry.x);
+  image.style.top = pxY(spec.glare[1] + geometry.y);
+  image.style.width = pxX(geometry.w);
+  image.style.height = pxY(geometry.h);
+  return image;
+}
+
 function hitArea(
   rect: [number, number, number, number],
 ): HTMLDivElement {
@@ -304,6 +328,9 @@ export function buildDeck(
     Object.assign(image.style, innerPlacement(geometry, spec.rect));
     element.append(image);
     root.append(element);
+    // Блик лежит поверх ручки отдельным слоем в том же потоке: он не
+    // вращается (поворот навешен только на `image` внутри зоны ручки).
+    root.append(glareSprite(spec));
     knobs.push({ spec, element, image });
     attachKnob(element, index, callbacks);
   }

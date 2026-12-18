@@ -707,6 +707,19 @@ describe("сгенерированная раскладка", () => {
     }
   });
 
+  it("блик лежит на своей ручке и не выходит за её край", () => {
+    const glare = layout.sprites["nota_reg_glare"];
+    expect(glare).toBeDefined();
+    for (const knob of layout.knobs) {
+      const [x, y, w, h] = knob.rect;
+      const [gx, gy, gw, gh] = knob.glare;
+      expect(gx, knob.sprite).toBeGreaterThanOrEqual(x);
+      expect(gy, knob.sprite).toBeGreaterThanOrEqual(y);
+      expect(gx + gw, knob.sprite).toBeLessThanOrEqual(x + w);
+      expect(gy + gh, knob.sprite).toBeLessThanOrEqual(y + h);
+    }
+  });
+
   it("логотип и его зона совпадают с полотном", () => {
     const [width, height] = layout.design;
     const [x, y, w, h] = layout.logo;
