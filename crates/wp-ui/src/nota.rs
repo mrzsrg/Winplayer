@@ -106,8 +106,8 @@ pub(crate) struct NotaState {
     pub(crate) play_levels: [f32; 2],
     /// Положение регуляторов «ЗАПИСЬ» каналов I и II (0..1).
     ///
-    /// Записи в плеере нет, поэтому пока двигаются только ручки — звук эти
-    /// уровни не трогают.
+    /// Усиление входного сигнала микрофона до записи и VU-метра: ручки
+    /// действуют в реальном времени, не трогая воспроизведение.
     pub(crate) record_levels: [f32; 2],
     /// Клавиша СШП защёлкнута: шумопонижение включено.
     pub(crate) noise_on: bool,
@@ -227,13 +227,18 @@ pub(crate) fn nota_apply(nota: &mut NotaState, action: ButtonAction) -> NotaPres
         if nota.power_on {
             press.on_powered = true;
         } else {
+            // Обесточенный магнитофон не может продолжать запись: защёлка
+            // REC снимается вместе с питанием.
+            nota.recording = false;
             press.off_powered = true;
         }
     } else {
         match action {
             ButtonAction::NotaRecord => {
-                // Повторное нажатие уже защёлкнутой клавиши ничего не делает.
-                if !nota.recording {
+                // Запись возможна только под питанием и только с свободной
+                // защёлки: повторное нажатие или нажатие на обесточенном
+                // приборе ничего не меняет и не щёлкает.
+                if nota.power_on && !nota.recording {
                     nota.recording = true;
                     press.pressed = true;
                 }

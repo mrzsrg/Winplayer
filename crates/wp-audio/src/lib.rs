@@ -34,6 +34,7 @@ pub mod latency;
 mod mf_source;
 mod player;
 mod playlist;
+mod recorder;
 mod silence;
 mod state;
 mod symphonia_source;
@@ -58,6 +59,7 @@ use wp_core::LockExt;
 pub use driver::{AudioCmd, AudioDriver};
 pub use player::AudioPlayer;
 pub use playlist::{AudioPlaylist, PlaylistEntry, RepeatMode};
+pub use recorder::RecordingResult;
 pub(crate) use state::PlayerSink;
 pub use state::{AudioReader, AudioState};
 

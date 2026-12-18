@@ -45,8 +45,8 @@ use session::{Session, load_session};
 use smtc::Smtc;
 
 pub(crate) use layout::{
-    SNAP_DISTANCE, asset_root, pin_window_origin, resize_zone, snap_candidates, sprite_dir,
-    video_controls_dir, window_layout,
+    SNAP_DISTANCE, asset_root, pin_window_origin, recordings_dir, resize_zone, show_message,
+    snap_candidates, sprite_dir, video_controls_dir, window_layout,
 };
 pub(crate) use library::{
     LibraryFolder, expand_media_paths, is_media_path, load_library_cache, music_folder,
@@ -344,6 +344,14 @@ struct App {
     /// начнётся только после того, как игла коснётся диска (см.
     /// `cue_vinyl_start` и `pump_vinyl_pending_start`).
     vinyl_pending_start: bool,
+    /// Кнопка «ЗАПИСЬ» нажата и команда запуска записи уже отправлена, но
+    /// аудиопоток мог её ещё не обработать. Нужно, чтобы Stop/выключение
+    /// питания не потерялись из-за гонки с запуском.
+    record_requested: bool,
+    /// Сколько запусков записи ещё не прислали свой `RecordingResult`:
+    /// отложенный результат прошлой записи не должен снимать защёлку REC
+    /// у уже начатой следующей.
+    record_outstanding: usize,
     /// Последние применённые громкость и баланс — по их изменению включается
     /// временный показ показаний. `None` до первой синхронизации.
     last_volume: Option<f64>,
@@ -603,6 +611,8 @@ impl App {
             silent_autoplay: false,
             silence_requested: false,
             vinyl_pending_start: false,
+            record_requested: false,
+            record_outstanding: 0,
             last_volume: None,
             last_balance: None,
         }
@@ -631,7 +641,11 @@ impl App {
     /// Пока идёт воспроизведение или стрелки затухают, окно будится 33 раза в
     /// секунду; в тишине (пауза, стоп, погашенный прибор) — нет.
     fn spectrum_active(&self) -> bool {
-        if self.audio.state() == AudioPlaybackState::Playing || self.nota_rewind.is_some() {
+        if self.audio.state() == AudioPlaybackState::Playing
+            || self.nota_rewind.is_some()
+            || self.audio.is_recording()
+            || self.record_requested
+        {
             return true;
         }
         self.states
@@ -826,19 +840,23 @@ impl App {
                 // Регуляторы «СПРОИЗВЕДЕНИЕ» магнитофона — уровни каналов
                 // поверх общей громкости. В кортеже выше их нет (там ручки
                 // главного окна), поэтому забираем отдельно.
-                let (levels, noise) = self
+                let (levels, record_levels, noise) = self
                     .states
                     .iter()
                     .find(|state| state.window.id() == window_id)
                     .map(|state| {
                         (
                             state.renderer.nota_play_levels(),
+                            state.renderer.nota_record_levels(),
                             state.renderer.nota_noise(),
                         )
                     })
-                    .unwrap_or(([1.0, 1.0], (false, 0.0)));
+                    .unwrap_or(([1.0, 1.0], [1.0, 1.0], (false, 0.0)));
                 self.audio
                     .set_channel_levels(levels[0] as f64, levels[1] as f64);
+                // Регуляторы «ЗАПИСЬ» меняют усиление микрофона на лету.
+                self.audio
+                    .set_record_levels(record_levels[0] as f64, record_levels[1] as f64);
                 // Клавиша СШП и регулятор глубины — в тот же DSP-тракт:
                 // уровень ручки меняется прямо во время перетаскивания.
                 self.audio.set_noise_reduction(noise.0, f64::from(noise.1));

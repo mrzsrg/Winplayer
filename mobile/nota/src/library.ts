@@ -14,6 +14,8 @@ export interface TrackRecord {
   blob: Blob;
   duration: number;
   addedAt: number;
+  /** Запись с микрофона: для неё в ленте есть кнопка «Сохранить в Файлы». */
+  recorded?: boolean;
 }
 
 const DB_NAME = "nota203";
@@ -208,7 +210,7 @@ async function importOne(
   }
 }
 
-async function putTrack(track: TrackRecord): Promise<void> {
+export async function putTrack(track: TrackRecord): Promise<void> {
   const db = await openDatabase();
   const transaction = db.transaction(STORE, "readwrite");
   transaction.objectStore(STORE).put(track);
@@ -328,13 +330,14 @@ export async function requestPersistentStorage(): Promise<boolean> {
   }
 }
 
-interface BackupTrack {
+export interface BackupTrack {
   id: string;
   name: string;
   duration: number;
   addedAt: number;
   file: string;
   type: string;
+  recorded?: boolean;
 }
 
 interface BackupManifest {
@@ -354,7 +357,7 @@ const EXTENSION_BY_MIME: Record<string, string> = {
   "audio/x-caf": ".caf",
 };
 
-function extensionForMime(type: string): string {
+export function extensionForMime(type: string): string {
   return EXTENSION_BY_MIME[type.split(";")[0].trim().toLowerCase()] ?? ".bin";
 }
 
@@ -384,6 +387,7 @@ export async function exportLibrary(): Promise<Blob> {
       addedAt: track.addedAt,
       file,
       type: track.blob.type || mimeFor(track.name),
+      ...(track.recorded ? { recorded: true } : {}),
     });
   }
   entries["manifest.json"] = new TextEncoder().encode(
@@ -476,6 +480,7 @@ export async function importLibrary(
       addedAt: Number.isFinite(item.addedAt)
         ? item.addedAt
         : Date.now() + added.length,
+      ...(item.recorded === true ? { recorded: true } : {}),
     });
   }
 

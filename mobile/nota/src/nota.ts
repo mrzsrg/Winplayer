@@ -210,10 +210,16 @@ export function notaApply(state: NotaState, action: NotaAction): NotaPress {
     if (state.powerOn) {
       press.onPowered = true;
     } else {
+      // Обесточенный магнитофон не может продолжать запись: защёлка REC
+      // снимается вместе с питанием.
+      state.recording = false;
       press.offPowered = true;
     }
   } else if (action === "record") {
-    if (!state.recording) {
+    // Запись возможна только под питанием и только со свободной защёлки:
+    // повторное нажатие или нажатие на обесточенном приборе ничего не меняет
+    // и не щёлкает.
+    if (state.powerOn && !state.recording) {
       state.recording = true;
       press.pressed = true;
     }

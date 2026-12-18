@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AudioEngine } from "../src/audio";
+import { AudioEngine, RecordCancelledError } from "../src/audio";
 import { diagClear, diagEntries } from "../src/diag";
 
 /**
@@ -90,6 +90,21 @@ function background(engine: AudioEngine): FakeAudio {
   return engine.background as unknown as FakeAudio;
 }
 
+class FakeNode {
+  connections: { destination: FakeNode; output: number; input: number }[] = [];
+  channelCount = 2;
+  channelCountMode: ChannelCountMode = "max";
+  channelInterpretation: ChannelInterpretation = "speakers";
+
+  connect(destination: FakeNode, output = 0, input = 0): void {
+    this.connections.push({ destination, output, input });
+  }
+
+  disconnect(): void {
+    this.connections = [];
+  }
+}
+
 class FakeParam {
   value = 1;
   targets: number[] = [];
@@ -100,20 +115,14 @@ class FakeParam {
   }
 }
 
-class FakeGainNode {
+class FakeGainNode extends FakeNode {
   gain = new FakeParam();
-  connect(): void {}
 }
 
-class FakeBiquadFilterNode {
+class FakeBiquadFilterNode extends FakeNode {
   type = "";
   frequency = new FakeParam();
   gain = new FakeParam();
-  connect(): void {}
-}
-
-class FakeNode {
-  connect(): void {}
 }
 
 class FakeBufferSourceNode extends FakeNode {
@@ -132,17 +141,83 @@ class FakeBufferSourceNode extends FakeNode {
   }
 }
 
-class FakeAnalyserNode {
+class FakeAnalyserNode extends FakeNode {
   fftSize = 0;
-  connect(): void {}
-  getFloatTimeDomainData(): void {}
+  dataValue = 0;
+
+  getFloatTimeDomainData(buffer: Float32Array): void {
+    buffer.fill(this.dataValue);
+  }
+}
+
+class FakeStreamDestinationNode extends FakeNode {
+  stream = { id: "record-destination" } as unknown as MediaStream;
+}
+
+class FakeAudioWorkletNode extends FakeNode {
+  static last: FakeAudioWorkletNode | null = null;
+  port: {
+    onmessage: ((event: MessageEvent) => void) | null;
+  } = { onmessage: null };
+
+  constructor(_context: unknown, readonly name: string) {
+    super();
+    FakeAudioWorkletNode.last = this;
+  }
+}
+
+class FakeMediaRecorder {
+  static supported: string[] = ["audio/mp4"];
+  static last: FakeMediaRecorder | null = null;
+
+  static isTypeSupported(mime: string): boolean {
+    return FakeMediaRecorder.supported.includes(mime);
+  }
+
+  state: RecordingState = "inactive";
+  mimeType: string;
+  audioBitsPerSecond: number;
+  ondataavailable: ((event: BlobEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onstop: (() => void) | null = null;
+
+  constructor(
+    readonly stream: unknown,
+    options: MediaRecorderOptions = {},
+  ) {
+    this.mimeType = options.mimeType ?? "";
+    this.audioBitsPerSecond = options.audioBitsPerSecond ?? 0;
+    FakeMediaRecorder.last = this;
+  }
+
+  start(): void {
+    this.state = "recording";
+  }
+
+  stop(): void {
+    if (this.state === "inactive") {
+      return;
+    }
+    this.state = "inactive";
+    const chunk = new Blob(
+      [new Uint8Array([0x66, 0x74, 0x79, 0x70, 1, 2, 3, 4])],
+      { type: "audio/mp4" },
+    );
+    this.ondataavailable?.({ data: chunk } as BlobEvent);
+    this.onstop?.();
+  }
 }
 
 class FakeAudioContext {
   static last: FakeAudioContext | null = null;
   currentTime = 0;
+  sampleRate = 44100;
   destination = new FakeNode();
+  audioWorklet = {
+    addModule: async (_url: string): Promise<void> => undefined,
+  };
   gains: FakeGainNode[] = [];
+  analysers: FakeAnalyserNode[] = [];
   bufferSources: FakeBufferSourceNode[] = [];
   decodeHandler: ((data: ArrayBuffer) => Promise<AudioBuffer>) | null = null;
 
@@ -152,6 +227,14 @@ class FakeAudioContext {
 
   createMediaElementSource(): FakeNode {
     return new FakeNode();
+  }
+
+  createMediaStreamSource(_stream: MediaStream): FakeNode {
+    return new FakeNode();
+  }
+
+  createMediaStreamDestination(): FakeStreamDestinationNode {
+    return new FakeStreamDestinationNode();
   }
 
   createBiquadFilter(): FakeBiquadFilterNode {
@@ -173,7 +256,9 @@ class FakeAudioContext {
   }
 
   createAnalyser(): FakeAnalyserNode {
-    return new FakeAnalyserNode();
+    const analyser = new FakeAnalyserNode();
+    this.analysers.push(analyser);
+    return analyser;
   }
 
   createBufferSource(): FakeBufferSourceNode {
@@ -558,6 +643,173 @@ describe("iOS: темп через AudioBufferSourceNode без playbackRate э�
     expect(foreground(engine).playbackRate).toBe(1);
     expect(engine.playing).toBe(true);
     expect(engine.playbackRate).toBeCloseTo(1.04, 10);
+  });
+});
+
+function makeStream(): {
+  stream: MediaStream;
+  stop: ReturnType<typeof vi.fn>;
+} {
+  const stop = vi.fn();
+  const track = {
+    stop,
+    getSettings: () => ({ channelCount: 1 }),
+  };
+  const stream = {
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  } as unknown as MediaStream;
+  return { stream, stop };
+}
+
+function setupRecording(
+  getUserMedia?: (constraints?: MediaStreamConstraints) => Promise<MediaStream>,
+  mimes: string[] = ["audio/mp4"],
+): {
+  engine: AudioEngine;
+  context: FakeAudioContext;
+  audioSession: { type: string };
+} {
+  FakeMediaRecorder.supported = mimes;
+  FakeMediaRecorder.last = null;
+  FakeAudioWorkletNode.last = null;
+  FakeAudioContext.last = null;
+  const audioSession = { type: "playback" };
+  vi.stubGlobal("navigator", {
+    userAgent: "Mozilla/5.0",
+    maxTouchPoints: 0,
+    mediaDevices: {
+      getUserMedia: vi.fn(getUserMedia ?? (async () => makeStream().stream)),
+    },
+    audioSession,
+  });
+  vi.stubGlobal("window", {
+    setTimeout: () => 0,
+    AudioContext: FakeAudioContext,
+  });
+  // Бесшовный луп перемотки декодируется в фоне — не даём ему завершиться,
+  // чтобы тест записи не шумел предупреждением об офлайне.
+  vi.stubGlobal("fetch", () => new Promise<Response>(() => undefined));
+  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+  vi.stubGlobal("AudioWorkletNode", FakeAudioWorkletNode);
+  const engine = new AudioEngine();
+  engine.unlock();
+  return { engine, context: FakeAudioContext.last!, audioSession };
+}
+
+describe("запись с микрофона", () => {
+  it("пишет M4A, применяет регуляторы «ЗАПИСЬ» и отдаёт файл в ленту", async () => {
+    const { stream, stop } = makeStream();
+    const { engine, context, audioSession } = setupRecording(async () => stream);
+    engine.setRecordLevels([0.25, 0.75]);
+    const baseGains = context.gains.length;
+
+    await engine.startRecording();
+
+    expect(engine.recording).toBe(true);
+    expect(audioSession.type).toBe("play-and-record");
+    const recorder = FakeMediaRecorder.last!;
+    expect(recorder.mimeType).toBe("audio/mp4");
+    expect(recorder.audioBitsPerSecond).toBe(128_000);
+    expect(recorder.state).toBe("recording");
+
+    // Первый GainNode записи — подъём моно до стерео, дальше ручки каналов.
+    const input = context.gains[baseGains];
+    const left = context.gains[baseGains + 1];
+    const right = context.gains[baseGains + 2];
+    expect(input.channelCount).toBe(2);
+    expect(input.channelCountMode).toBe("explicit");
+    expect(input.channelInterpretation).toBe("speakers");
+    expect(left.gain.value).toBeCloseTo(0.25, 10);
+    expect(right.gain.value).toBeCloseTo(0.75, 10);
+    // Моно-поток приходит в upmix, затем splitter раздаёт оба канала.
+    const splitter = input.connections[0]?.destination;
+    expect(splitter).toBeDefined();
+    expect(splitter!.connections.map((entry) => entry.output)).toEqual([0, 1]);
+    expect(splitter!.connections[0].destination).toBe(left);
+    expect(splitter!.connections[1].destination).toBe(right);
+
+    engine.setRecordLevels([0.5, 0.4]);
+    expect(left.gain.value).toBeCloseTo(0.5, 10);
+    expect(right.gain.value).toBeCloseTo(0.4, 10);
+
+    // Анализаторы записи идут после двух анализаторов воспроизведения.
+    context.analysers[2].dataValue = 0.5;
+    context.analysers[3].dataValue = 0.25;
+    const [vuLeft, vuRight] = engine.recordVu();
+    expect(vuLeft).toBeGreaterThan(0.1);
+    expect(vuRight).toBeGreaterThan(0);
+    expect(vuLeft).toBeGreaterThan(vuRight);
+
+    const result = await engine.stopRecording();
+    expect(result).not.toBeNull();
+    expect(result!.mime).toBe("audio/mp4");
+    expect(result!.blob.size).toBeGreaterThan(0);
+    expect(engine.recording).toBe(false);
+    expect(stop).toHaveBeenCalled();
+    expect(audioSession.type).toBe("playback");
+  });
+
+  it("Stop во время ожидания микрофона отменяет запуск и отпускает дорожку", async () => {
+    let resolveStream!: (value: MediaStream) => void;
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveStream = resolve;
+        }),
+    );
+    const { engine, audioSession } = setupRecording(getUserMedia);
+
+    const starting = engine.startRecording();
+    await flushMicrotasks();
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(engine.recording).toBe(true);
+
+    const stopped = await engine.stopRecording();
+    expect(stopped).toBeNull();
+    expect(engine.recording).toBe(false);
+
+    const { stream, stop } = makeStream();
+    resolveStream(stream);
+    await expect(starting).rejects.toBeInstanceOf(RecordCancelledError);
+    expect(stop).toHaveBeenCalled();
+    expect(audioSession.type).toBe("playback");
+  });
+
+  it("без M4A пишет WAV через AudioWorklet", async () => {
+    const { stream } = makeStream();
+    const { engine } = setupRecording(async () => stream, []);
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    let created = 0;
+    URL.createObjectURL = () => {
+      created += 1;
+      return "blob:nota-worklet";
+    };
+    URL.revokeObjectURL = () => undefined;
+    try {
+      await engine.startRecording();
+      expect(engine.recording).toBe(true);
+      expect(FakeMediaRecorder.last).toBeNull();
+      expect(created).toBe(1);
+      const worklet = FakeAudioWorkletNode.last!;
+      expect(worklet.name).toBe("nota-capture");
+      worklet.port.onmessage?.({
+        data: new Float32Array([0.5, -0.5, 0.25, -0.25]),
+      } as MessageEvent);
+      const result = await engine.stopRecording();
+      expect(result).not.toBeNull();
+      expect(result!.mime).toBe("audio/wav");
+      expect(result!.blob.type).toBe("audio/wav");
+      expect(result!.duration).toBeCloseTo(2 / 44_100, 6);
+      const bytes = new Uint8Array(await result!.blob.arrayBuffer());
+      expect(new TextDecoder().decode(bytes.slice(0, 4))).toBe("RIFF");
+      expect(new TextDecoder().decode(bytes.slice(8, 12))).toBe("WAVE");
+      expect(bytes.length).toBe(44 + 8);
+    } finally {
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+    }
   });
 });
 

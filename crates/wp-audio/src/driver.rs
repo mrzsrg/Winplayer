@@ -44,6 +44,10 @@ pub enum AudioCmd {
     SetTone(f32, f32),
     /// Сбросить тембр в нейтраль (0 дБ).
     ToneResetFlat,
+    /// Начать запись с микрофона в папку `dir`.
+    StartRecording { dir: PathBuf },
+    /// Остановить запись и сохранить файл.
+    StopRecording,
     /// Завершить аудиопоток (graceful shutdown).
     Shutdown,
 }
@@ -290,6 +294,43 @@ impl AudioDriver {
     pub fn noise_reduction(&self) -> (bool, f32) {
         self.reader.noise_reduction()
     }
+
+    /// Начать запись с микрофона в папку `dir` (асинхронно).
+    pub fn start_recording(&self, dir: &Path) {
+        self.send(AudioCmd::StartRecording {
+            dir: dir.to_path_buf(),
+        });
+    }
+
+    /// Остановить запись (файл сохранится асинхронно).
+    pub fn stop_recording(&self) {
+        self.send(AudioCmd::StopRecording);
+    }
+
+    /// Идёт ли сейчас запись с микрофона.
+    pub fn is_recording(&self) -> bool {
+        self.reader.is_recording()
+    }
+
+    /// Установить уровни каналов записи (0.0..=1.0): левый и правый.
+    pub fn set_record_levels(&self, left: f64, right: f64) {
+        self.reader.set_record_levels(left, right);
+    }
+
+    /// Текущие уровни каналов записи (левый, правый).
+    pub fn record_levels(&self) -> (f64, f64) {
+        self.reader.record_levels()
+    }
+
+    /// VU записи по каналам (левый, правый), 0.0..1.0.
+    pub fn record_vu_channels(&self) -> (f32, f32) {
+        self.reader.record_vu_channels()
+    }
+
+    /// Забрать итог завершённой записи (один раз).
+    pub fn take_recording_result(&self) -> Option<RecordingResult> {
+        self.reader.take_recording_result()
+    }
 }
 
 /// Обрабатывает одну команду в аудиопотоке.
@@ -347,6 +388,8 @@ fn handle_cmd(player: &mut AudioPlayer, cmd: AudioCmd) {
         AudioCmd::SetTreble(db) => player.set_treble(db),
         AudioCmd::SetTone(bass, treble) => player.state.tone_params.set_all(bass, treble),
         AudioCmd::ToneResetFlat => player.tone_reset_flat(),
+        AudioCmd::StartRecording { dir } => player.start_recording(&dir),
+        AudioCmd::StopRecording => player.stop_recording(),
         AudioCmd::Shutdown => {}
     }
 }
@@ -376,6 +419,7 @@ fn audio_thread(mut player: AudioPlayer, cmd_rx: mpsc::Receiver<AudioCmd>) {
                 // Запуск/закрытие OBS посреди трека: exclusive-вывод
                 // переключается на shared и обратно (см. метод).
                 player.sync_output_mode();
+                player.poll_recording();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

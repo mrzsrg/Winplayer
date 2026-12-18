@@ -204,6 +204,7 @@ fn nota_transport_is_latched_and_switches_with_stop_sound() {
 #[test]
 fn nota_record_is_independent_and_stop_releases_it() {
     let mut nota = NotaState::new();
+    nota.power_on = true;
     let record = nota_apply(&mut nota, ButtonAction::NotaRecord);
     assert!(record.status.record && record.pressed);
 
@@ -219,10 +220,16 @@ fn nota_record_is_independent_and_stop_releases_it() {
     // Запись — тоже занятый механизм: Stop при защёлкнутой только записи
     // щёлкает stop.mp3, а не тихим звуком свободного клавиш.
     let mut record_only = NotaState::new();
+    record_only.power_on = true;
     nota_apply(&mut record_only, ButtonAction::NotaRecord);
     let release = nota_apply(&mut record_only, ButtonAction::NotaStop);
     assert!(!record_only.recording);
     assert!(release.stop && !release.on_powered && release.changed);
+
+    // Обесточенный магнитофон запись не запускает и молчит.
+    let mut off = NotaState::new();
+    let denied = nota_apply(&mut off, ButtonAction::NotaRecord);
+    assert!(!off.recording && !denied.changed && !denied.pressed);
 }
 
 #[test]
@@ -329,14 +336,27 @@ fn nota_power_off_keeps_mechanics_clicking() {
     assert!(!speed.status.speed_19);
 
     let record = nota_apply(&mut nota, ButtonAction::NotaRecord);
-    assert!(record.pressed && record.changed);
-    assert!(record.status.record);
+    assert!(!record.pressed && !record.changed);
+    assert!(!record.status.record);
 
-    // Включение питания ничего не сбрасывает: защёлки остаются как есть.
+    // Включение питания ничего не сбрасывает: защёлки остаются как есть,
+    // а запись снова доступна.
     let on = nota_apply(&mut nota, ButtonAction::NotaPower);
     assert!(on.on_powered && !on.off_powered && on.changed && on.status.power_on);
     assert_eq!(on.status.transport, NotaTransport::Next);
-    assert!(on.status.record && on.status.paused && !on.status.speed_19);
+    assert!(!on.status.record && on.status.paused && !on.status.speed_19);
+}
+
+#[test]
+fn nota_power_off_releases_record_latch() {
+    let mut nota = NotaState::new();
+    nota.power_on = true;
+    let record = nota_apply(&mut nota, ButtonAction::NotaRecord);
+    assert!(record.status.record);
+
+    let off = nota_apply(&mut nota, ButtonAction::NotaPower);
+    assert!(off.off_powered && off.changed && !off.status.record);
+    assert!(!nota.recording);
 }
 
 #[test]

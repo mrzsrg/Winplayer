@@ -1,5 +1,7 @@
 //! Геометрия окон: раскладка, sprite-каталоги, привязка и зоны ресайза.
 
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
@@ -217,4 +219,73 @@ pub(crate) fn asset_root() -> PathBuf {
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Показывает пользователю сообщение в отдельном потоке, не блокируя UI.
+pub(crate) fn show_message(title: &str, message: &str) {
+    let title = title.to_owned();
+    let message = message.to_owned();
+    std::thread::spawn(move || {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    });
+}
+
+/// Проверяет, что каталог можно создать и в него действительно можно писать.
+fn ensure_writable_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".winplayer-write-test-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(mut file) => {
+            let _ = file.write_all(b"ok");
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Папка для записей с микрофона.
+///
+/// Основной путь — `<папка winplayer.exe>\Recordings`. Если прав на запись
+/// рядом с программой нет, используется `%LOCALAPPDATA%\Winplayer\Recordings`,
+/// а пользователь получает сообщение о смене папки.
+pub(crate) fn recordings_dir() -> PathBuf {
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        let candidate = exe_dir.join("Recordings");
+        if ensure_writable_dir(&candidate) {
+            log::info!("Recordings directory: {}", candidate.display());
+            return candidate;
+        }
+    }
+
+    let fallback = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Winplayer")
+        .join("Recordings");
+    let _ = ensure_writable_dir(&fallback);
+    let message = format!(
+        "Нет прав на запись в папку рядом с winplayer.exe. Записи будут сохраняться в {}",
+        fallback.display()
+    );
+    log::warn!("{message}");
+    eprintln!("WINPLAYER: {message}");
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| show_message("WINPLAYER — запись", &message));
+    fallback
 }

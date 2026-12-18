@@ -3,7 +3,11 @@
 //! Поведение повторяет мини-режим winplayer: защёлки транспорта, перемотка
 //! на 16×, пауза, скорости 19/9, СШП и регуляторы каналов.
 
-import { AudioEngine } from "./audio";
+import {
+  AudioEngine,
+  RecordCancelledError,
+  type RecordingResult,
+} from "./audio";
 import {
   buildDeck,
   deckImageSources,
@@ -46,9 +50,11 @@ import {
   addFiles,
   clearTracks,
   exportLibrary,
+  extensionForMime,
   importLibrary,
   inspectAudioBlob,
   listTracks,
+  putTrack,
   removeTrack,
   rereadTrack,
   storageUsage,
@@ -149,6 +155,9 @@ export class NotaApp {
   /** Щипок окна «винил»: отдельный от деки «Ноты». */
   private vinylPinch: PinchZoom | null = null;
   private pendingBackup: { blob: Blob; name: string } | null = null;
+  /** Запись запускается или сохраняется: защищает от повторных нажатий REC. */
+  private recordStarting = false;
+  private recordStopping = false;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -203,6 +212,13 @@ export class NotaApp {
       });
       console.warn("audio", error);
       void this.explainAudioError(error, track);
+    };
+    this.engine.onRecordError = (error) => {
+      diagLog("error", "запись: сбой микрофона", describeError(error));
+      // Защёлку снимаем, а сессию закрываем обычным путём: он освободит
+      // микрофон и покажет причину сбоя.
+      this.clearRecordingLatch();
+      this.stopNotaRecording();
     };
   }
 
@@ -393,6 +409,7 @@ export class NotaApp {
       this.carousel.show(1, "dots"),
     );
     this.restoreSettings();
+    this.engine.setRecordLevels(this.state.recordLevels);
     this.bindUi();
     this.bindButtons();
     this.bindMediaSession();
@@ -711,6 +728,9 @@ export class NotaApp {
       knob.image.style.transform = `rotate(${notaKnobAngle(value)}rad)`;
     }
     const target = KNOB_TARGETS[index];
+    if (target?.kind === "record") {
+      this.engine.setRecordLevels(this.state.recordLevels);
+    }
     if (target?.kind === "play") {
       this.engine.setChannelLevels(this.state.playLevels);
     }
@@ -719,6 +739,163 @@ export class NotaApp {
     }
     if (!live) {
       this.saveSettings();
+    }
+  }
+
+  // ── Запись с микрофона ──────────────────────────────────────────────────
+
+  /** Защёлка REC: лента замолкает, микрофон пишется в отдельном графе. */
+  private startNotaRecording(): void {
+    if (this.recordStarting) {
+      return;
+    }
+    if (this.recordStopping) {
+      // Предыдущая запись ещё дописывается — новая защёлка не висит впустую.
+      this.clearRecordingLatch();
+      this.showToast(
+        "Предыдущая запись ещё сохраняется — нажмите REC чуть позже",
+      );
+      return;
+    }
+    if (this.engine.recording) {
+      // Запись уже идёт: повторное нажатие защёлкнутой клавиши её не меняет.
+      return;
+    }
+    this.recordStarting = true;
+    this.cancelVinylPendingStart();
+    this.finishRewind();
+    this.engine.pause();
+    this.engine.setRecordLevels(this.state.recordLevels);
+    diagLog("info", "запись: запуск микрофона");
+    void this.engine
+      .startRecording()
+      .then(() => {
+        // Пока ждали разрешение на микрофон, запись могли снять Stop или
+        // выключение питания: такой запуск сразу закрываем.
+        if (!this.state.recording || !this.state.powerOn) {
+          this.stopNotaRecording();
+          return;
+        }
+        this.updatePlate();
+        this.kick();
+      })
+      .catch((error: unknown) => {
+        if (error instanceof RecordCancelledError) {
+          return;
+        }
+        diagLog("error", "запись: не удалось начать", describeError(error));
+        this.clearRecordingLatch();
+        this.showToast(`Не удалось записать: ${recordingErrorMessage(error)}`);
+      })
+      .finally(() => {
+        this.recordStarting = false;
+      });
+  }
+
+  /** Останавливает запись и складывает готовый файл в ленту. */
+  private stopNotaRecording(): void {
+    if (this.recordStopping) {
+      return;
+    }
+    if (!this.recordStarting && !this.engine.recording) {
+      return;
+    }
+    this.recordStopping = true;
+    diagLog("info", "запись: остановка");
+    void this.engine
+      .stopRecording()
+      .then(
+        (result: RecordingResult | null) => {
+          if (result) {
+            void this.addRecordedTrack(result);
+          }
+        },
+        (error: unknown) => {
+          if (error instanceof RecordCancelledError) {
+            return;
+          }
+          diagLog("error", "запись: сбой", describeError(error));
+          this.clearRecordingLatch();
+          this.showToast(`Запись не удалась: ${recordingErrorMessage(error)}`);
+        },
+      )
+      .finally(() => {
+        this.recordStopping = false;
+      });
+  }
+
+  /** Снимает защёлку REC в интерфейсе (ошибка записи, системный сброс). */
+  private clearRecordingLatch(): void {
+    if (!this.state.recording) {
+      return;
+    }
+    this.state.recording = false;
+    this.refreshButtons();
+    this.updatePlate();
+    this.kick();
+  }
+
+  /** Кладёт готовую запись в IndexedDB и показывает её в ленте. */
+  private async addRecordedTrack(result: RecordingResult): Promise<void> {
+    const track: TrackRecord = {
+      id: crypto.randomUUID(),
+      name: recordingName(),
+      blob: result.blob,
+      duration: result.duration,
+      addedAt: Date.now(),
+      recorded: true,
+    };
+    try {
+      await putTrack(track);
+    } catch (error) {
+      diagLog("error", "запись: не удалось сохранить в ленту", {
+        reason: describeError(error),
+      });
+      this.showToast("Запись готова, но не сохранилась в память приложения");
+      return;
+    }
+    const hadTracks = this.state.hasTracks;
+    try {
+      this.tracks = await listTracks();
+    } catch {
+      this.tracks = [...this.tracks, track];
+    }
+    this.state.hasTracks = this.tracks.length > 0;
+    diagLog("info", "запись: добавлена в ленту", {
+      name: track.name,
+      duration: Math.round(track.duration * 10) / 10,
+      bytes: track.blob.size,
+    });
+    if (!hadTracks && this.tracks.length > 0) {
+      this.select(0, false);
+    }
+    this.renderTracks();
+    this.refreshAll();
+    this.updateStorage();
+    this.showToast(`Запись «${track.name}» добавлена в ленту`);
+  }
+
+  /** Сохраняет запись с микрофона в «Файлы» (кнопка в строке ленты). */
+  private async saveRecordedTrack(track: TrackRecord): Promise<void> {
+    const extension = extensionForMime(track.blob.type || "audio/mp4");
+    const fileName = `${track.name}${extension}`;
+    const file = new File([track.blob], fileName, {
+      type: track.blob.type || "audio/mp4",
+    });
+    try {
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: track.name });
+      } else {
+        this.downloadBackup({ blob: track.blob, name: fileName });
+      }
+      this.showToast("Запись сохранена в «Файлы»");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      console.warn("share recording", error);
+      this.downloadBackup({ blob: track.blob, name: fileName });
+      this.showToast("Запись скачана в «Файлы»");
     }
   }
 
@@ -762,7 +939,11 @@ export class NotaApp {
 
   /** Состояние транспорта для механики «винила». */
   private vinylPlayback(): VinylPlayback {
-    if (!this.state.powerOn || this.state.transport !== "play") {
+    if (
+      !this.state.powerOn ||
+      this.state.transport !== "play" ||
+      this.state.recording
+    ) {
       return "stopped";
     }
     return this.state.paused ? "paused" : "playing";
@@ -868,6 +1049,11 @@ export class NotaApp {
     if (!this.vinylPendingStart) {
       return;
     }
+    if (this.state.recording) {
+      // Запись с микрофона не запускает воспроизведение поверх себя.
+      this.cancelVinylPendingStart();
+      return;
+    }
     const landed =
       force ||
       (this.activeWindow === "vinyl" && this.vinylMech.tonearmOnRecord());
@@ -955,6 +1141,7 @@ export class NotaApp {
     if (
       this.rewind !== null ||
       !this.state.powerOn ||
+      this.state.recording ||
       this.state.transport !== "play" ||
       this.tracks.length === 0
     ) {
@@ -1077,6 +1264,7 @@ export class NotaApp {
       case "power": {
         if (!status.powerOn) {
           this.finishRewind();
+          this.stopNotaRecording();
           this.engine.pause();
         } else if (status.transport === "play" && !status.paused) {
           this.startCurrent();
@@ -1090,12 +1278,23 @@ export class NotaApp {
         break;
       }
       case "pause": {
-        if (status.powerOn && status.transport === "play") {
+        if (this.state.recording || status.record) {
+          // Во время записи воспроизведение не запускается поверх микрофона.
+          this.engine.pause();
+        } else if (status.powerOn && status.transport === "play") {
           if (status.paused) {
             this.engine.pause();
           } else {
             this.startCurrent();
           }
+        }
+        break;
+      }
+      case "record": {
+        if (status.powerOn && status.record) {
+          this.startNotaRecording();
+        } else {
+          this.stopNotaRecording();
         }
         break;
       }
@@ -1123,12 +1322,22 @@ export class NotaApp {
   private applyTransport(status: NotaStatus): void {
     if (!status.powerOn) {
       this.finishRewind();
+      this.stopNotaRecording();
       this.engine.pause();
       return;
+    }
+    if (!status.record) {
+      // Защёлку REC сняли (Stop или другая клавиша): запись пора дописать.
+      this.stopNotaRecording();
     }
     switch (status.transport) {
       case "play": {
         const position = this.finishRewind();
+        if (status.record) {
+          // Во время записи воспроизведение не запускается поверх микрофона.
+          this.engine.pause();
+          break;
+        }
         if (position !== null) {
           this.engine.load(this.urlForCurrent(), false, this.currentName());
           this.engine.seek(position);
@@ -1141,10 +1350,20 @@ export class NotaApp {
         break;
       }
       case "prev": {
+        if (status.record) {
+          this.finishRewind();
+          this.engine.pause();
+          break;
+        }
         this.beginRewind(-1);
         break;
       }
       case "next": {
+        if (status.record) {
+          this.finishRewind();
+          this.engine.pause();
+          break;
+        }
         this.beginRewind(1);
         break;
       }
@@ -1571,6 +1790,10 @@ export class NotaApp {
   }
 
   private startCurrent(): void {
+    if (this.state.recording) {
+      // Во время записи с микрофона воспроизведение не запускается.
+      return;
+    }
     if (!this.state.hasTracks || !this.tracks[this.currentIndex]) {
       return;
     }
@@ -1678,7 +1901,8 @@ export class NotaApp {
     return (
       this.state.powerOn &&
       this.state.transport === "play" &&
-      !this.state.paused
+      !this.state.paused &&
+      !this.state.recording
     );
   }
 
@@ -1716,19 +1940,24 @@ export class NotaApp {
       this.pumpVinylPendingStart();
     }
 
+    const recording = this.state.powerOn && this.state.recording;
     const hearing =
       this.state.powerOn &&
       this.state.transport === "play" &&
       !this.state.paused &&
       this.engine.playing;
-    const [peakLeft, peakRight] = this.engine.vu();
+    // Во время записи стрелки показывают вход микрофона после регуляторов
+    // «ЗАПИСЬ», а не стоящий на паузе плейбек.
+    const [peakLeft, peakRight] = recording
+      ? this.engine.recordVu()
+      : this.engine.vu();
     let settling = false;
     for (const [channel, peak] of [
       [0, peakLeft],
       [1, peakRight],
     ] as const) {
       const previous = this.needle[channel];
-      const target = hearing ? vuLevel(peak) : 0;
+      const target = hearing || recording ? vuLevel(peak) : 0;
       const next = this.state.powerOn ? smoothVuDt(previous, target, dt) : 0;
       this.needle[channel] = next;
       if (Math.abs(next) > 0.0015) {
@@ -1739,6 +1968,7 @@ export class NotaApp {
 
     if (
       this.rewind ||
+      recording ||
       (this.state.transport === "play" && !this.state.paused)
     ) {
       this.updateProgress();
@@ -1747,6 +1977,7 @@ export class NotaApp {
     if (
       reelsMoving ||
       settling ||
+      recording ||
       this.rewind ||
       vinylMoving ||
       this.vinylPendingStart
@@ -1909,6 +2140,9 @@ export class NotaApp {
   }
 
   private plateHint(): string {
+    if (this.state.powerOn && this.state.recording) {
+      return "Идёт запись";
+    }
     if (!this.state.hasTracks) {
       return "НОТА → добавить музыку";
     }
@@ -1928,6 +2162,11 @@ export class NotaApp {
   }
 
   private updateProgress(): void {
+    if (this.state.recording) {
+      this.plateBar.style.width = "0%";
+      this.plateMeta.textContent = this.plateHint();
+      return;
+    }
     const track = this.tracks[this.currentIndex];
     const duration = track?.duration ?? 0;
     if (duration <= 0) {
@@ -2107,13 +2346,28 @@ export class NotaApp {
         const autoplay = this.isPlaying();
         this.select(index, autoplay);
       });
+      const save = track.recorded
+        ? document.createElement("button")
+        : null;
+      if (save) {
+        save.type = "button";
+        save.className = "row-save";
+        save.setAttribute("aria-label", `Сохранить ${track.name} в «Файлы»`);
+        save.title = "Сохранить в «Файлы»";
+        save.textContent = "↓";
+        save.addEventListener("click", () => void this.saveRecordedTrack(track));
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "row-remove";
       remove.setAttribute("aria-label", `Убрать ${track.name}`);
       remove.textContent = "×";
       remove.addEventListener("click", () => void this.deleteTrack(track));
-      row.append(play, remove);
+      if (save) {
+        row.append(play, save, remove);
+      } else {
+        row.append(play, remove);
+      }
       this.trackList.append(row);
     }
   }
@@ -2220,6 +2474,32 @@ function formatTime(seconds: number): string {
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
   return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+/** Имя файла записи — как `Запись_YYYY-MM-DD_HH-MM-SS` в Windows-версии. */
+function recordingName(): string {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return (
+    `Запись_${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}` +
+    `_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
+  );
+}
+
+/** Понятная причина отказа микрофона для тоста. */
+function recordingErrorMessage(error: unknown): string {
+  if (error instanceof DOMException) {
+    if (error.name === "NotAllowedError") {
+      return "нет доступа к микрофону — разрешите его в настройках Safari";
+    }
+    if (error.name === "NotFoundError") {
+      return "микрофон не найден";
+    }
+    if (error.name === "NotReadableError") {
+      return "микрофон занят другим приложением";
+    }
+  }
+  return error instanceof Error ? error.message : "неизвестная ошибка";
 }
 
 

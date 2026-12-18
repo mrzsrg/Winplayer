@@ -55,10 +55,107 @@ impl App {
             | ButtonAction::NotaPrev
             | ButtonAction::NotaPlay
             | ButtonAction::NotaNext => self.nota_apply_transport(press.status),
-            // Запись и маленькие клавиши — только защёлки и щелчки, звук не
-            // трогаем.
+            ButtonAction::NotaRecord => self.nota_apply_record(press.status),
+            // Маленькие клавиши — только защёлки и щелчки, звук не трогаем.
             _ => {}
         }
+    }
+
+    /// Запись с микрофона: стартует по защёлке REC, поставив воспроизведение
+    /// на паузу. Само воспроизведение после остановки записи не возобновляется.
+    pub(crate) fn nota_apply_record(&mut self, status: NotaStatus) {
+        if !status.power_on || !status.record {
+            return;
+        }
+        if self.record_requested {
+            return;
+        }
+        // Лента на время записи молчит и не крутится.
+        self.cancel_nota_rewind(false);
+        self.audio.pause();
+        self.set_playback_ui();
+        let dir = recordings_dir();
+        self.audio.start_recording(&dir);
+        self.record_requested = true;
+        self.record_outstanding += 1;
+        log::info!("Nota: record started ({})", dir.display());
+        self.next_spectrum = Instant::now();
+    }
+
+    /// Просит аудиодвижок остановить запись (файл дописывается в фоне).
+    pub(crate) fn stop_nota_recording(&mut self) {
+        if self.record_requested || self.audio.is_recording() {
+            self.record_requested = false;
+            self.audio.stop_recording();
+            log::info!("Nota: record stop requested");
+        }
+    }
+
+    /// Снимает защёлку REC во всех окнах «Ноты» (ошибка записи, системный стоп).
+    pub(crate) fn clear_nota_record_latch(&mut self) {
+        for state in &mut self.states {
+            if state.kind == WindowKind::Nota && state.renderer.set_nota_recording(false) {
+                state.window.request_redraw();
+            }
+        }
+    }
+
+    /// Забирает результат завершённой записи: успешную запись сразу ставит
+    /// в плейлист, ошибку показывает сообщением и снимает защёлку REC.
+    pub(crate) fn poll_recording_result(&mut self) -> bool {
+        let Some(result) = self.audio.take_recording_result() else {
+            return false;
+        };
+        // Ошибка могла прийти от прошлой записи, когда пользователь уже начал
+        // новую: её защёлку чужой результат снимать не должен.
+        let another_recording = self.record_outstanding > 1;
+        self.record_outstanding = self.record_outstanding.saturating_sub(1);
+        if !another_recording {
+            self.record_requested = false;
+        }
+        if let Some(error) = result.error {
+            log::error!("Nota: recording failed: {error}");
+            if !another_recording {
+                self.clear_nota_record_latch();
+                self.audio.pause();
+                self.set_playback_ui();
+            }
+            show_message("WINPLAYER — запись", &format!("Не удалось записать: {error}"));
+            return true;
+        }
+        let Some(path) = result.path else {
+            let error = "запись не сохранилась".to_owned();
+            log::error!("Nota: recording failed: {error}");
+            if !another_recording {
+                self.clear_nota_record_latch();
+                self.audio.pause();
+                self.set_playback_ui();
+            }
+            show_message("WINPLAYER — запись", &format!("Не удалось записать: {error}"));
+            return true;
+        };
+        log::info!(
+            "Nota: recording saved: {} ({:.2}s)",
+            path.display(),
+            result.duration_secs
+        );
+        let title = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned);
+        self.playlist.append_entries(vec![PlaylistEntry {
+            path,
+            title,
+            artist: None,
+            duration_secs: result.duration_secs.max(0.0),
+        }]);
+        self.sync_playlist_ui();
+        self.sync_nota_tracks();
+        self.set_playback_ui();
+        for state in &self.states {
+            state.window.request_redraw();
+        }
+        true
     }
 
     /// Скорость ленты «Ноты»: 19,05 см/с — обычный темп (1.0x), 9,53 —
@@ -185,6 +282,7 @@ impl App {
             // щелчки не глушим: нажатие «СЕТЬ» само играет `off_powered_btn.mp3`,
             // и оно должно дозвучать.
             self.cancel_nota_rewind(false);
+            // sync_nota_power(false) выше уже остановил запись.
             // Очередь запуска «винила» отменяется: тонарм защёлкивается,
             // а звук при включении снова начнётся по кнопке Play.
             self.cancel_vinyl_pending_start();
@@ -198,6 +296,9 @@ impl App {
 
     /// Приводит питание окна «Ноты» к состоянию прибора.
     pub(crate) fn sync_nota_power(&mut self, on: bool) {
+        if !on {
+            self.stop_nota_recording();
+        }
         for state in &mut self.states {
             if state.kind == WindowKind::Nota && state.renderer.set_nota_power(on) {
                 state.window.request_redraw();
@@ -258,6 +359,9 @@ impl App {
     /// защёлкнут Play. Нажатая пауза уважается: Play с паузой остаётся
     /// молчащим.
     pub(crate) fn nota_on_power_up(&mut self) {
+        if self.audio.is_recording() {
+            return;
+        }
         let Some(state) = self.states.iter().find(|state| {
             state.kind == WindowKind::Nota && state.window.is_visible() == Some(true)
         }) else {
@@ -280,7 +384,7 @@ impl App {
     /// Пауза управляет только защёлкой Play и не отжимает её.
     pub(crate) fn nota_apply_pause(&mut self, status: NotaStatus) {
         if status.power_on && status.transport == NotaTransport::Play {
-            if status.paused {
+            if status.paused || status.record || self.audio.is_recording() {
                 self.audio.pause();
             } else {
                 self.play_current();
@@ -292,32 +396,54 @@ impl App {
     /// Stop/Prev/Play/Next: приводит аудио к новой защёлке транспорта.
     pub(crate) fn nota_apply_transport(&mut self, status: NotaStatus) {
         if !status.power_on {
+            self.stop_nota_recording();
             self.cancel_nota_rewind(true);
             self.audio.pause();
             self.set_playback_ui();
             return;
         }
+        if !status.record {
+            self.stop_nota_recording();
+        }
         match status.transport {
             NotaTransport::Play => {
                 let rewind = self.nota_rewind.take();
                 self.audio.clear_looped_effects();
-                match (rewind, status.paused) {
-                    // Play сразу после перемотки: продолжаем с позиции ленты.
-                    // Открытие, seek и запуск уходят в аудиопоток одной
-                    // упорядоченной последовательностью команд.
-                    (Some(rewind), false) => self.start_nota_playback_at(rewind.position),
-                    // Пауза во время перемотки маловероятна (клавиша работает
-                    // только при защёлкнутом Play), но позицию применяем.
-                    (Some(rewind), true) => {
-                        self.apply_nota_rewind_position(rewind.position);
-                        self.audio.pause();
+                if status.record {
+                    // Во время записи воспроизведение не запускается поверх
+                    // микрофона, даже если защёлкнули Play.
+                    self.audio.pause();
+                } else {
+                    match (rewind, status.paused) {
+                        // Play сразу после перемотки: продолжаем с позиции ленты.
+                        // Открытие, seek и запуск уходят в аудиопоток одной
+                        // упорядоченной последовательностью команд.
+                        (Some(rewind), false) => self.start_nota_playback_at(rewind.position),
+                        // Пауза во время перемотки маловероятна (клавиша работает
+                        // только при защёлкнутом Play), но позицию применяем.
+                        (Some(rewind), true) => {
+                            self.apply_nota_rewind_position(rewind.position);
+                            self.audio.pause();
+                        }
+                        (None, false) => self.play_current(),
+                        (None, true) => self.audio.pause(),
                     }
-                    (None, false) => self.play_current(),
-                    (None, true) => self.audio.pause(),
                 }
             }
-            NotaTransport::Prev => self.begin_nota_rewind(-1),
-            NotaTransport::Next => self.begin_nota_rewind(1),
+            NotaTransport::Prev => {
+                if status.record {
+                    self.audio.pause();
+                } else {
+                    self.begin_nota_rewind(-1);
+                }
+            }
+            NotaTransport::Next => {
+                if status.record {
+                    self.audio.pause();
+                } else {
+                    self.begin_nota_rewind(1);
+                }
+            }
             NotaTransport::None => {
                 self.cancel_nota_rewind(false);
                 self.audio.pause();

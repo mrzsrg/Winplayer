@@ -1,5 +1,7 @@
 //! Общее состояние аудиоплеера, доступное UI, и его читатель.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 /// Читатель общего состояния для UI-потока.
@@ -81,6 +83,17 @@ pub struct AudioState {
     pub(crate) live_speed: Mutex<Option<Arc<convert::LiveSpeed>>>,
     pub meter_l: Arc<AtomicU32>,
     pub meter_r: Arc<AtomicU32>,
+
+    /// Идёт ли сейчас запись с микрофона.
+    pub(crate) recording: AtomicBool,
+    /// Уровни каналов I/II по регуляторам «ЗАПИСЬ» (0..1).
+    pub(crate) record_left_bits: Arc<AtomicU32>,
+    pub(crate) record_right_bits: Arc<AtomicU32>,
+    /// VU-метры записи: RMS входного сигнала после регуляторов записи.
+    pub(crate) record_meter_l: Arc<AtomicU32>,
+    pub(crate) record_meter_r: Arc<AtomicU32>,
+    /// Итоги завершённых записей; UI забирает их по одному.
+    recording_results: Mutex<VecDeque<RecordingResult>>,
 
     pub current_path: Mutex<Option<PathBuf>>,
     pub current_info: Mutex<Option<TrackInfo>>,
@@ -260,6 +273,65 @@ impl AudioState {
             f32::from_bits(self.left_level_bits.load(Ordering::Relaxed)) as f64,
             f32::from_bits(self.right_level_bits.load(Ordering::Relaxed)) as f64,
         )
+    }
+
+    /// Устанавливает уровни каналов записи (0.0..1.0): левый и правый.
+    ///
+    /// Это ручки «ЗАПИСЬ» магнитофона «Нота»: они задают усиление входного
+    /// микрофонного сигнала до записи и VU-метра.
+    pub fn set_record_levels(&self, left: f64, right: f64) {
+        let left = left.clamp(0.0, 1.0) as f32;
+        let right = right.clamp(0.0, 1.0) as f32;
+        self.record_left_bits
+            .store(left.to_bits(), Ordering::Relaxed);
+        self.record_right_bits
+            .store(right.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Возвращает уровни каналов записи (левый, правый).
+    pub fn record_levels(&self) -> (f64, f64) {
+        (
+            f32::from_bits(self.record_left_bits.load(Ordering::Relaxed)) as f64,
+            f32::from_bits(self.record_right_bits.load(Ordering::Relaxed)) as f64,
+        )
+    }
+
+    /// Идёт ли сейчас запись с микрофона.
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+
+    /// VU записи (левый, правый) 0.0..1.0 по входному сигналу после
+    /// регуляторов «ЗАПИСЬ». Вне записи — нули.
+    pub fn record_vu_channels(&self) -> (f32, f32) {
+        if !self.is_recording() {
+            return (0.0, 0.0);
+        }
+        let left = f32::from_bits(self.record_meter_l.load(Ordering::Relaxed));
+        let right = f32::from_bits(self.record_meter_r.load(Ordering::Relaxed));
+        (vu_level(left), vu_level(right))
+    }
+
+    /// Забирает итог очередной завершённой записи (один раз).
+    pub fn take_recording_result(&self) -> Option<RecordingResult> {
+        self.recording_results.lock_ok().pop_front()
+    }
+
+    /// Подготавливает состояние к новой записи.
+    pub(crate) fn begin_recording(&self) {
+        self.record_meter_l.store(0, Ordering::Relaxed);
+        self.record_meter_r.store(0, Ordering::Relaxed);
+        self.recording.store(true, Ordering::Release);
+    }
+
+    /// Завершает запись: публикует итог, сбрасывает флаг и метры.
+    pub(crate) fn finish_recording(&self, result: RecordingResult) {
+        // Сначала результат, затем снятие флага: UI-цикл, который ждёт по
+        // `is_recording()`, гарантированно увидит итог на следующем тике.
+        self.recording_results.lock_ok().push_back(result);
+        self.recording.store(false, Ordering::Release);
+        self.record_meter_l.store(0, Ordering::Relaxed);
+        self.record_meter_r.store(0, Ordering::Relaxed);
     }
 
     /// Текущий темп протяжки (1.0 — обычная скорость).
@@ -476,6 +548,13 @@ impl AudioState {
             live_speed: Mutex::new(None),
             meter_l: Arc::new(AtomicU32::new(0)),
             meter_r: Arc::new(AtomicU32::new(0)),
+
+            recording: AtomicBool::new(false),
+            record_left_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            record_right_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            record_meter_l: Arc::new(AtomicU32::new(0)),
+            record_meter_r: Arc::new(AtomicU32::new(0)),
+            recording_results: Mutex::new(VecDeque::new()),
 
             current_path: Mutex::new(None),
             current_info: Mutex::new(None),

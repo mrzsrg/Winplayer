@@ -10,6 +10,7 @@ import {
   importLibrary,
   inspectAudioBlob,
   listTracks,
+  putTrack,
   removeTrack,
   rereadTrack,
 } from "../src/library";
@@ -98,6 +99,39 @@ describe("резервная копия ленты", () => {
     const restored = await importLibrary(await exportLibrary());
     expect(restored.added).toBe(0);
     expect((await listTracks())).toHaveLength(1);
+  });
+});
+
+describe("записи с микрофона в ленте", () => {
+  beforeEach(async () => {
+    await clearTracks();
+  });
+
+  it("сохраняет пометку recorded при экспорте и восстановлении", async () => {
+    await putTrack({
+      id: "rec-1",
+      name: "Запись_2026-12-18_14-30-22",
+      blob: new Blob([new Uint8Array([0x66, 0x74, 0x79, 0x70, 1, 2, 3, 4])], {
+        type: "audio/mp4",
+      }),
+      duration: 3.5,
+      addedAt: 1,
+      recorded: true,
+    });
+
+    const tracks = await listTracks();
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0].recorded).toBe(true);
+
+    const backup = await exportLibrary();
+    await clearTracks();
+    const restored = await importLibrary(backup);
+    expect(restored).toEqual({ added: 1, skipped: 0 });
+    const after = await listTracks();
+    expect(after[0].name).toBe("Запись_2026-12-18_14-30-22");
+    expect(after[0].duration).toBe(3.5);
+    expect(after[0].recorded).toBe(true);
+    expect(after[0].blob.type).toBe("audio/mp4");
   });
 });
 

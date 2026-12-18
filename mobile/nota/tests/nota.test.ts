@@ -130,6 +130,7 @@ describe("транспорт", () => {
 
   it("запись независима, Stop её отпускает", () => {
     const state = new NotaState();
+    state.powerOn = true;
     const record = notaApply(state, "record");
     expect(record.status.record).toBe(true);
     expect(record.pressed).toBe(true);
@@ -146,12 +147,33 @@ describe("транспорт", () => {
 
     // Stop при защёлкнутой только записи — тоже занятый механизм.
     const recordOnly = new NotaState();
+    recordOnly.powerOn = true;
     notaApply(recordOnly, "record");
     const release = notaApply(recordOnly, "stop");
     expect(recordOnly.recording).toBe(false);
     expect(release.stop).toBe(true);
     expect(release.onPowered).toBe(false);
     expect(release.changed).toBe(true);
+
+    // Обесточенный магнитофон запись не запускает и молчит.
+    const off = new NotaState();
+    const denied = notaApply(off, "record");
+    expect(off.recording).toBe(false);
+    expect(denied.changed).toBe(false);
+    expect(denied.pressed).toBe(false);
+  });
+
+  it("выключение питания снимает защёлку записи", () => {
+    const state = new NotaState();
+    state.powerOn = true;
+    const record = notaApply(state, "record");
+    expect(record.status.record).toBe(true);
+
+    const off = notaApply(state, "power");
+    expect(off.offPowered).toBe(true);
+    expect(off.changed).toBe(true);
+    expect(off.status.record).toBe(false);
+    expect(state.recording).toBe(false);
   });
 
   it("Play снимает паузу и запускает мотор", () => {
@@ -257,18 +279,19 @@ describe("транспорт", () => {
     expect(speed.status.speed19).toBe(false);
 
     const record = notaApply(state, "record");
-    expect(record.pressed).toBe(true);
-    expect(record.changed).toBe(true);
-    expect(record.status.record).toBe(true);
+    expect(record.pressed).toBe(false);
+    expect(record.changed).toBe(false);
+    expect(record.status.record).toBe(false);
 
-    // Включение питания ничего не сбрасывает.
+    // Включение питания ничего не сбрасывает: защёлки остаются как есть,
+    // а запись снова доступна.
     const on = notaApply(state, "power");
     expect(on.onPowered).toBe(true);
     expect(on.offPowered).toBe(false);
     expect(on.changed).toBe(true);
     expect(on.status.powerOn).toBe(true);
     expect(on.status.transport).toBe("next");
-    expect(on.status.record).toBe(true);
+    expect(on.status.record).toBe(false);
     expect(on.status.paused).toBe(true);
     expect(on.status.speed19).toBe(false);
   });

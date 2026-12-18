@@ -356,11 +356,11 @@ impl Worker {
 }
 
 /// `MFStartup`/`MFShutdown`, парные на поток-воркер.
-struct MfGuard;
+pub(crate) struct MfGuard;
 
 impl MfGuard {
-    fn new() -> Result<Self> {
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("MFStartup for audio fallback")?;
+    pub(crate) fn new() -> Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("MFStartup")?;
         Ok(Self)
     }
 }
@@ -374,12 +374,12 @@ impl Drop for MfGuard {
 }
 
 /// Инициализация COM (MTA) на поток-воркер.
-struct ComGuard {
+pub(crate) struct ComGuard {
     initialized: bool,
 }
 
 impl ComGuard {
-    fn init() -> Self {
+    pub(crate) fn init() -> Self {
         // S_FALSE (уже MTA) — тоже успех; при RPC_E_CHANGED_MODE поток уже
         // принадлежит другому апартаменту, и CoUninitialize вызывать нельзя.
         let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };

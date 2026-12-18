@@ -9,6 +9,7 @@ use super::*;
 pub struct AudioPlayer {
     pub(crate) state: Arc<AudioState>,
     stream: Option<OutputStream>,
+    recorder: Option<recorder::RecorderHandle>,
 }
 
 impl std::ops::Deref for AudioPlayer {
@@ -34,6 +35,63 @@ impl AudioPlayer {
         Self {
             state,
             stream: None,
+            recorder: None,
+        }
+    }
+
+    /// Запускает запись с микрофона в `dir`.
+    ///
+    /// Захват и кодирование идут в отдельном потоке, поэтому аудиопоток и
+    /// воспроизведение не блокируются. Ошибки старта/финализации приходят
+    /// в общее состояние как [`RecordingResult`] с `error`.
+    pub(crate) fn start_recording(&mut self, dir: &Path) {
+        // Предыдущая запись могла ещё дописывать файл (Stop уже отправлен):
+        // дожидаемся её, иначе новая команда потерялась бы, а защёлка REC
+        // осталась бы нажатой без записи. `join` перед стартом безопасен:
+        // его результат уже в очереди и будет обработан UI как обычно.
+        if let Some(mut handle) = self.recorder.take() {
+            log::info!("Recorder: waiting for previous recording to finish");
+            handle.stop();
+            handle.join();
+        }
+        self.state.begin_recording();
+        match recorder::RecorderHandle::start(Arc::clone(&self.state), dir.to_path_buf()) {
+            Ok(handle) => self.recorder = Some(handle),
+            Err(error) => {
+                log::error!("Recorder: cannot spawn thread: {error}");
+                self.state.finish_recording(RecordingResult {
+                    path: None,
+                    duration_secs: 0.0,
+                    error: Some(format!("Не удалось запустить запись: {error}")),
+                });
+            }
+        }
+    }
+
+    /// Просит фоновый поток записи остановиться. Поток сам допишет файл и
+    /// опубликует результат; join выполняется в [`Self::poll_recording`].
+    pub(crate) fn stop_recording(&mut self) {
+        if let Some(handle) = &self.recorder {
+            handle.stop();
+        }
+    }
+
+    /// Присоединяет уже завершившийся поток записи.
+    pub(crate) fn poll_recording(&mut self) {
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(recorder::RecorderHandle::is_finished)
+            && let Some(mut handle) = self.recorder.take()
+        {
+            handle.join();
+        }
+    }
+
+    /// Останавливает и дожидается записи (при закрытии приложения).
+    pub(crate) fn finish_recording(&mut self) {
+        if let Some(mut handle) = self.recorder.take() {
+            handle.join();
         }
     }
 
@@ -1114,6 +1172,7 @@ impl AudioPlayer {
     /// Освобождает shared-поток rodio и `sink`, чтобы корректно завершить
     /// аудиоустройство. Вызывается из аудиопотока при остановке.
     pub fn release_output_stream(&mut self) {
+        self.finish_recording();
         {
             let sink_lock = self.state.sink.lock();
             if let Ok(mut slot) = sink_lock
@@ -1139,6 +1198,7 @@ impl Default for AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
+        self.finish_recording();
         self.stop();
     }
 }

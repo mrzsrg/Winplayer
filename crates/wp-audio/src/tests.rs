@@ -45,6 +45,47 @@ fn unsupported_codecs_stay_out_of_the_playlist() {
 }
 
 #[test]
+fn record_levels_are_clamped_and_vu_is_published() {
+    let state = AudioState::new();
+    assert!(!state.is_recording());
+    assert_eq!(state.record_levels(), (1.0, 1.0));
+    assert_eq!(state.record_vu_channels(), (0.0, 0.0));
+
+    state.set_record_levels(2.0, -1.0);
+    assert_eq!(state.record_levels(), (1.0, 0.0));
+    state.set_record_levels(0.25, 0.75);
+    assert_eq!(state.record_levels(), (0.25, 0.75));
+
+    state.begin_recording();
+    assert!(state.is_recording());
+    state
+        .record_meter_l
+        .store(0.5f32.to_bits(), Ordering::Relaxed);
+    state
+        .record_meter_r
+        .store(0.25f32.to_bits(), Ordering::Relaxed);
+    let (left, right) = state.record_vu_channels();
+    assert!(left > right && right > 0.0, "VU записи: {left} / {right}");
+
+    // Вне записи стрелки стоят в покое, даже если метры не обнулились.
+    state.recording.store(false, Ordering::Release);
+    assert_eq!(state.record_vu_channels(), (0.0, 0.0));
+
+    state.finish_recording(RecordingResult {
+        path: Some(PathBuf::from("Запись.m4a")),
+        duration_secs: 1.5,
+        error: None,
+    });
+    assert!(!state.is_recording());
+    assert_eq!(state.record_vu_channels(), (0.0, 0.0));
+    let result = state.take_recording_result().expect("итог записи");
+    assert_eq!(result.path.unwrap(), PathBuf::from("Запись.m4a"));
+    assert_eq!(result.duration_secs, 1.5);
+    assert!(result.error.is_none());
+    assert!(state.take_recording_result().is_none());
+}
+
+#[test]
 fn lock_ext_recovers_from_poison() {
     let mutex = Arc::new(Mutex::new(7));
     let poisoned = Arc::clone(&mutex);

@@ -52,4 +52,6 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_ToolHelp",
     # Приоритет рендер-потока WASAPI (SetThreadPriority/GetCurrentThread).
     "Win32_System_Threading",
+    # Локальное время для имён файлов записей (GetLocalTime).
+    "Win32_System_SystemInformation",
 ] }

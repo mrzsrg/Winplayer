@@ -190,6 +190,9 @@ impl ApplicationHandler<AppEvent> for App {
         self.sync_nota_tracks();
         self.sync_vinyl_tracks();
         self.handle_track_end();
+        if self.poll_recording_result() {
+            redraw = true;
+        }
         // Изменение размера применяется с троттлингом: доводим его до
         // последнего положения курсора, пока мышь ещё удерживается.
         let resizing = self.flush_window_resize();
@@ -309,6 +312,13 @@ impl ApplicationHandler<AppEvent> for App {
         if now >= self.next_spectrum {
             let samples = self.audio.spectrum_samples(2048);
             let (vu_left, vu_right) = self.audio.vu_channels();
+            // Во время записи стрелки «Ноты» показывают вход микрофона после
+            // регуляторов «ЗАПИСЬ», а не (стоящий на паузе) playback.
+            let (nota_vu_left, nota_vu_right) = if self.audio.is_recording() {
+                self.audio.record_vu_channels()
+            } else {
+                (vu_left, vu_right)
+            };
             if let Some(main) = self.main_mut()
                 && main
                     .renderer
@@ -337,7 +347,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 let changed = match state.kind {
                     WindowKind::Kassette => state.renderer.advance_kassette(dt, playing),
-                    WindowKind::Nota => state.renderer.tick_nota(dt, vu_left, vu_right),
+                    WindowKind::Nota => {
+                        state
+                            .renderer
+                            .tick_nota(dt, nota_vu_left, nota_vu_right)
+                    }
                     // Пластинка «винила» крутится под музыку и на паузе, а
                     // тонарм плавно идёт к цели — кадр нужен каждый тик.
                     WindowKind::Vinyl => state.renderer.advance_vinyl(dt),

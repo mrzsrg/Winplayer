@@ -80,6 +80,85 @@ function isIosWebKit(): boolean {
   );
 }
 
+/** Итог записи с микрофона: готовый файл, MIME и длительность. */
+export interface RecordingResult {
+  blob: Blob;
+  mime: string;
+  duration: number;
+}
+
+/** Запуск записи отменён (Stop/выключение питания до готовности микрофона). */
+export class RecordCancelledError extends Error {
+  constructor() {
+    super("запись отменена");
+    this.name = "RecordCancelledError";
+  }
+}
+
+type RecordRoute = "m4a" | "wav";
+
+interface RecordSession {
+  route: RecordRoute;
+  stream: MediaStream;
+  nodes: AudioNode[];
+  leftGain: GainNode;
+  rightGain: GainNode;
+  leftAnalyser: AnalyserNode;
+  rightAnalyser: AnalyserNode;
+  buffers: [Float32Array<ArrayBuffer>, Float32Array<ArrayBuffer>];
+  recorder: MediaRecorder | null;
+  recorderChunks: Blob[];
+  worklet: AudioWorkletNode | null;
+  workletChunks: Int16Array<ArrayBuffer>[];
+  workletFrames: number;
+  startedAt: number;
+  error: unknown;
+  stopped: boolean;
+}
+
+/** Процессор AudioWorklet для запасной записи WAV: шлёт PCM-кадры в main. */
+const CAPTURE_WORKLET_NAME = "nota-capture";
+const CAPTURE_WORKLET_SOURCE = `
+class NotaCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+    const left = input[0];
+    if (!left) return true;
+    const right = input[1] || left;
+    const frames = left.length;
+    const out = new Float32Array(frames * 2);
+    for (let i = 0; i < frames; i += 1) {
+      out[i * 2] = left[i] || 0;
+      out[i * 2 + 1] = right[i] || 0;
+    }
+    this.port.postMessage(out, [out.buffer]);
+    return true;
+  }
+}
+registerProcessor(${JSON.stringify(CAPTURE_WORKLET_NAME)}, NotaCaptureProcessor);
+`;
+
+/** MIME для записи AAC/M4A: основной формат на iPhone — audio/mp4. */
+function pickM4aMime(): string | null {
+  if (typeof MediaRecorder === "undefined") {
+    return null;
+  }
+  if (typeof MediaRecorder.isTypeSupported !== "function") {
+    return null;
+  }
+  for (const mime of ["audio/mp4", "audio/mp4;codecs=mp4a.40.2"]) {
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) {
+        return mime;
+      }
+    } catch {
+      // Некоторые сборки бросают на незнакомом codec — пробуем следующий.
+    }
+  }
+  return null;
+}
+
 export class AudioEngine {
   /** Передний план: элемент, подключённый к Web Audio (СШП и VU). */
   readonly element: HTMLAudioElement;
@@ -145,11 +224,22 @@ export class AudioEngine {
   /** WAV-луп перемотки: MP3 с `loop` на WebKit щёлкает на стыке. */
   private rewindUrl: string | null = null;
   private buildingRewind = false;
+  /** Уровни регуляторов «ЗАПИСЬ» каналов I/II (0..1). */
+  private recordLevels: [number, number] = [1, 1];
+  private recordSession: RecordSession | null = null;
+  private recordPending = false;
+  /** Сколько записей сейчас финализируется (M4A дописывает хвост асинхронно). */
+  private recordFinalizing = 0;
+  private recordToken = 0;
+  private recordMeter: [number, number] = [0, 0];
+  private recordMeterTime = 0;
 
   onError: ((error: unknown) => void) | null = null;
   onEnded: (() => void) | null = null;
   onTimeUpdate: (() => void) | null = null;
   onLoadedMetadata: (() => void) | null = null;
+  /** Сбой уже начавшейся записи (MediaRecorder.onerror): приложение снимет REC. */
+  onRecordError: ((error: unknown) => void) | null = null;
 
   constructor() {
     this.element = this.createElement("auto");
@@ -249,7 +339,11 @@ export class AudioEngine {
 
   /** Создаёт граф в жесте пользователя: iOS не даёт это сделать позже. */
   unlock(): void {
-    this.usePlaybackSession();
+    // Во время записи сессия уже `play-and-record`: не сбиваем её обратно в
+    // playback, если трек загружается/переключается посреди записи.
+    if (!this.recording) {
+      this.usePlaybackSession();
+    }
     if (!this.context) {
       const Ctor =
         window.AudioContext ??
@@ -535,7 +629,11 @@ export class AudioEngine {
     }
     this.backgroundActive = true;
     this.foregroundPending = null;
-    this.usePlaybackSession();
+    // Запись держит сессию `play-and-record`: фоновое воспроизведение ей не
+    // нужно (лента на записи стоит), а сброс типа сессии сорвал бы захват.
+    if (!this.recording) {
+      this.usePlaybackSession();
+    }
     // Сначала запускаем фоновый тракт и только потом глушим передний: если
     // сессия на миг останется без активного элемента, iOS может отклонить
     // `play()` без жеста пользователя.
@@ -682,6 +780,500 @@ export class AudioEngine {
   setNoiseReduction(on: boolean, level: number): void {
     this.noise = { on, level: Math.min(1, Math.max(0, level)) };
     this.applyNoise();
+  }
+
+  /** Идёт ли запись с микрофона (включая ожидание разрешения и дописывание файла). */
+  get recording(): boolean {
+    return (
+      this.recordSession !== null ||
+      this.recordPending ||
+      this.recordFinalizing > 0
+    );
+  }
+
+  /** Уровни регуляторов «ЗАПИСЬ»: усиление микрофона до записи и VU. */
+  setRecordLevels(levels: [number, number]): void {
+    this.recordLevels = [
+      Math.min(1, Math.max(0, Number.isFinite(levels[0]) ? levels[0] : 0)),
+      Math.min(1, Math.max(0, Number.isFinite(levels[1]) ? levels[1] : 0)),
+    ];
+    this.applyRecordGains();
+  }
+
+  private applyRecordGains(): void {
+    const session = this.recordSession;
+    if (!session || !this.context) {
+      return;
+    }
+    const now = this.context.currentTime;
+    const set = (param: AudioParam, value: number) => {
+      if (typeof param.setTargetAtTime === "function") {
+        param.setTargetAtTime(value, now, 0.003);
+      } else {
+        param.value = value;
+      }
+    };
+    set(session.leftGain.gain, this.recordLevels[0]);
+    set(session.rightGain.gain, this.recordLevels[1]);
+  }
+
+  /**
+   * Запускает запись с микрофона. Основной маршрут — `MediaRecorder` с
+   * `audio/mp4` (AAC/M4A); если он недоступен или не стартовал, запасной
+   * маршрут — PCM через AudioWorklet с сохранением в WAV. Микрофонный граф
+   * отдельный от графа воспроизведения и не выводится в динамики.
+   */
+  async startRecording(): Promise<void> {
+    if (
+      this.recordSession ||
+      this.recordPending ||
+      this.recordFinalizing > 0
+    ) {
+      throw new Error("Запись уже идёт");
+    }
+    const token = ++this.recordToken;
+    this.recordPending = true;
+    const nodes: AudioNode[] = [];
+    let stream: MediaStream | null = null;
+    let pendingRecorder: MediaRecorder | null = null;
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== "function"
+      ) {
+        throw new Error("микрофон недоступен в этом браузере");
+      }
+      this.unlock();
+      const context = this.context;
+      if (!context) {
+        throw new Error("Web Audio недоступен — запись невозможна");
+      }
+      this.useRecordSession();
+      await context.resume().catch(() => undefined);
+      if (token !== this.recordToken) {
+        throw new RecordCancelledError();
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+      if (token !== this.recordToken) {
+        throw new RecordCancelledError();
+      }
+      if (
+        typeof context.createMediaStreamSource !== "function" ||
+        typeof context.createMediaStreamDestination !== "function"
+      ) {
+        throw new Error("Web Audio не умеет работать с микрофоном");
+      }
+
+      const source = context.createMediaStreamSource(stream);
+      // Моно-микрофон поднимаем до стерео: иначе splitter отдал бы во второй
+      // канал тишину, и правый регулятор «ЗАПИСЬ» ничего бы не записал.
+      // Правила speaker-микширования дублируют моно в оба канала, стерео
+      // проходит как есть.
+      const input = context.createGain();
+      input.channelCount = 2;
+      input.channelCountMode = "explicit";
+      input.channelInterpretation = "speakers";
+      input.gain.value = 1;
+      const splitter = context.createChannelSplitter(2);
+      const leftGain = context.createGain();
+      const rightGain = context.createGain();
+      leftGain.gain.value = this.recordLevels[0];
+      rightGain.gain.value = this.recordLevels[1];
+      const leftAnalyser = context.createAnalyser();
+      const rightAnalyser = context.createAnalyser();
+      leftAnalyser.fftSize = 2048;
+      rightAnalyser.fftSize = 2048;
+      const merger = context.createChannelMerger(2);
+      source.connect(input);
+      input.connect(splitter);
+      splitter.connect(leftGain, 0);
+      splitter.connect(rightGain, 1);
+      leftGain.connect(leftAnalyser);
+      rightGain.connect(rightAnalyser);
+      leftAnalyser.connect(merger, 0, 0);
+      rightAnalyser.connect(merger, 0, 1);
+      nodes.push(
+        source,
+        input,
+        splitter,
+        leftGain,
+        rightGain,
+        leftAnalyser,
+        rightAnalyser,
+        merger,
+      );
+
+      const session: RecordSession = {
+        route: "wav",
+        stream,
+        nodes,
+        leftGain,
+        rightGain,
+        leftAnalyser,
+        rightAnalyser,
+        buffers: [
+          new Float32Array(leftAnalyser.fftSize),
+          new Float32Array(rightAnalyser.fftSize),
+        ],
+        recorder: null,
+        recorderChunks: [],
+        worklet: null,
+        workletChunks: [],
+        workletFrames: 0,
+        startedAt: Date.now(),
+        error: null,
+        stopped: false,
+      };
+
+      let started = false;
+      const mime = pickM4aMime();
+      if (mime !== null && typeof MediaRecorder !== "undefined") {
+        let destination: MediaStreamAudioDestinationNode | null = null;
+        let recorder: MediaRecorder | null = null;
+        try {
+          destination = context.createMediaStreamDestination();
+          merger.connect(destination);
+          try {
+            recorder = new MediaRecorder(destination.stream, {
+              mimeType: mime,
+              audioBitsPerSecond: 128_000,
+            });
+          } catch {
+            recorder = new MediaRecorder(destination.stream, { mimeType: mime });
+          }
+          pendingRecorder = recorder;
+          recorder.ondataavailable = (event: BlobEvent) => {
+            if (event.data && event.data.size > 0) {
+              session.recorderChunks.push(event.data);
+            }
+          };
+          recorder.onerror = (event: Event) => {
+            const error =
+              (event as Event & { error?: unknown }).error ??
+              new Error("ошибка MediaRecorder");
+            session.error = error;
+            diagLog("error", "запись: сбой MediaRecorder", describeError(error));
+            this.onRecordError?.(error);
+          };
+          recorder.start();
+          session.route = "m4a";
+          session.recorder = recorder;
+          nodes.push(destination);
+          started = true;
+        } catch (error) {
+          diagLog(
+            "warn",
+            "запись: M4A не запустился — перехожу на WAV",
+            describeError(error),
+          );
+          if (recorder) {
+            recorder.ondataavailable = null;
+            recorder.onerror = null;
+            try {
+              if (recorder.state !== "inactive") {
+                recorder.stop();
+              }
+            } catch {
+              // Процессор уже остановлен.
+            }
+            pendingRecorder = null;
+          }
+          if (destination) {
+            try {
+              destination.disconnect();
+            } catch {
+              // Не был подключён.
+            }
+            const index = nodes.indexOf(destination);
+            if (index >= 0) {
+              nodes.splice(index, 1);
+            }
+          }
+        }
+      }
+
+      if (!started) {
+        pendingRecorder = null;
+        if (
+          !context.audioWorklet ||
+          typeof AudioWorkletNode === "undefined" ||
+          typeof URL === "undefined" ||
+          typeof URL.createObjectURL !== "function"
+        ) {
+          throw new Error("запись WAV недоступна: нет AudioWorklet");
+        }
+        const moduleUrl = URL.createObjectURL(
+          new Blob([CAPTURE_WORKLET_SOURCE], {
+            type: "application/javascript",
+          }),
+        );
+        try {
+          await context.audioWorklet.addModule(moduleUrl);
+        } finally {
+          URL.revokeObjectURL(moduleUrl);
+        }
+        if (token !== this.recordToken) {
+          throw new RecordCancelledError();
+        }
+        const capture = new AudioWorkletNode(context, CAPTURE_WORKLET_NAME, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 2,
+          channelCountMode: "explicit",
+          channelInterpretation: "speakers",
+        });
+        const mute = context.createGain();
+        mute.gain.value = 0;
+        capture.port.onmessage = (event: MessageEvent) => {
+          const data = event.data as Float32Array | undefined;
+          if (!data || session.stopped || session.error) {
+            return;
+          }
+          const chunk = new Int16Array(data.length);
+          for (let index = 0; index < data.length; index += 1) {
+            const sample = Math.max(-1, Math.min(1, data[index]));
+            chunk[index] =
+              sample < 0
+                ? Math.round(sample * 0x8000)
+                : Math.round(sample * 0x7fff);
+          }
+          session.workletChunks.push(chunk);
+          session.workletFrames += data.length >> 1;
+        };
+        merger.connect(capture);
+        capture.connect(mute);
+        mute.connect(context.destination);
+        session.route = "wav";
+        session.worklet = capture;
+        nodes.push(capture, mute);
+      }
+
+      session.startedAt = Date.now();
+      this.recordSession = session;
+      this.recordMeter = [0, 0];
+      this.recordMeterTime = 0;
+      this.applyRecordGains();
+      diagLog("info", "запись: начата", {
+        route: session.route,
+        mime,
+        sampleRate: context.sampleRate,
+      });
+    } catch (error) {
+      if (pendingRecorder) {
+        try {
+          pendingRecorder.ondataavailable = null;
+          pendingRecorder.onerror = null;
+          if (pendingRecorder.state !== "inactive") {
+            pendingRecorder.stop();
+          }
+        } catch {
+          // Процессор уже остановлен.
+        }
+      }
+      for (const node of nodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Не был подключён.
+        }
+      }
+      if (stream) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Дорожка уже остановлена.
+          }
+        }
+      }
+      if (!(error instanceof RecordCancelledError)) {
+        diagLog("error", "запись: не удалось начать", describeError(error));
+      }
+      throw error;
+    } finally {
+      if (token === this.recordToken) {
+        this.recordPending = false;
+      }
+      // Возвращаем playback-сессию, только если никакая запись не осталась
+      // активной: отменённый запуск мог идти уже после новой попытки.
+      if (
+        this.recordSession === null &&
+        !this.recordPending &&
+        this.recordFinalizing === 0
+      ) {
+        this.usePlaybackSession();
+      }
+    }
+  }
+
+  /**
+   * Останавливает запись и возвращает готовый файл (M4A или WAV). Если
+   * запись ещё ждёт разрешения на микрофон, запуск отменяется и `null`.
+   */
+  async stopRecording(): Promise<RecordingResult | null> {
+    if (this.recordPending) {
+      this.recordToken += 1;
+      this.recordPending = false;
+    }
+    const session = this.recordSession;
+    if (!session) {
+      return null;
+    }
+    this.recordSession = null;
+    session.stopped = true;
+    this.recordMeter = [0, 0];
+    this.recordMeterTime = 0;
+    this.recordFinalizing += 1;
+    try {
+      let duration = Math.max(0, (Date.now() - session.startedAt) / 1000);
+      let blob: Blob;
+      let mime: string;
+
+      if (session.route === "m4a" && session.recorder) {
+        const recorder = session.recorder;
+        blob = await new Promise<Blob>((resolve) => {
+          let done = false;
+          let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+          const finish = () => {
+            if (done) {
+              return;
+            }
+            done = true;
+            if (timer !== null) {
+              globalThis.clearTimeout(timer);
+            }
+            resolve(new Blob(session.recorderChunks, { type: "audio/mp4" }));
+          };
+          recorder.ondataavailable = (event: BlobEvent) => {
+            if (event.data && event.data.size > 0) {
+              session.recorderChunks.push(event.data);
+            }
+          };
+          recorder.onstop = finish;
+          recorder.onerror = () => finish();
+          try {
+            if (recorder.state !== "inactive") {
+              recorder.stop();
+            } else {
+              finish();
+            }
+          } catch {
+            finish();
+          }
+          timer = globalThis.setTimeout(finish, 1500);
+        });
+        mime = "audio/mp4";
+      } else {
+        const sampleRate = this.context?.sampleRate ?? 44100;
+        blob = encodeWavChunks(session.workletChunks, sampleRate);
+        mime = "audio/wav";
+        if (session.workletFrames > 0) {
+          duration = session.workletFrames / sampleRate;
+        }
+      }
+
+      this.teardownRecordSession(session);
+      if (session.error) {
+        throw session.error;
+      }
+      if (blob.size === 0) {
+        throw new Error("запись получилась пустой");
+      }
+      if (!Number.isFinite(duration) || duration <= 0) {
+        duration = 0;
+      }
+      diagLog("info", "запись: завершена", {
+        mime,
+        duration: Math.round(duration * 10) / 10,
+        bytes: blob.size,
+      });
+      return { blob, mime, duration };
+    } finally {
+      this.recordFinalizing -= 1;
+      if (
+        this.recordFinalizing === 0 &&
+        this.recordSession === null &&
+        !this.recordPending
+      ) {
+        this.usePlaybackSession();
+      }
+    }
+  }
+
+  private teardownRecordSession(session: RecordSession): void {
+    if (session.recorder) {
+      session.recorder.ondataavailable = null;
+      session.recorder.onerror = null;
+      session.recorder.onstop = null;
+      try {
+        if (session.recorder.state !== "inactive") {
+          session.recorder.stop();
+        }
+      } catch {
+        // Уже остановлен.
+      }
+    }
+    if (session.worklet) {
+      session.worklet.port.onmessage = null;
+    }
+    for (const node of session.nodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // Не был подключён.
+      }
+    }
+    for (const track of session.stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Дорожка уже остановлена.
+      }
+    }
+  }
+
+  /**
+   * VU записи (0..1, линейный RMS) — по входному сигналу после регуляторов
+   * «ЗАПИСЬ». Та же баллистика, что у метра воспроизведения.
+   */
+  recordVu(): [number, number] {
+    const session = this.recordSession;
+    if (!session || !this.context) {
+      return [0, 0];
+    }
+    const now = this.context.currentTime;
+    const dt =
+      this.recordMeterTime === 0
+        ? 1 / 60
+        : Math.min(0.25, Math.max(0, now - this.recordMeterTime));
+    this.recordMeterTime = now;
+    const attack = Math.exp(-dt / METER_ATTACK_SECONDS);
+    const release = Math.exp(-dt / METER_RELEASE_SECONDS);
+    const [left, right] = [session.leftAnalyser, session.rightAnalyser];
+    const [bufferLeft, bufferRight] = session.buffers;
+    left.getFloatTimeDomainData(bufferLeft);
+    right.getFloatTimeDomainData(bufferRight);
+    const nextLeft = this.updateMeter(
+      this.recordMeter[0],
+      rmsTail(bufferLeft, METER_BLOCK_SAMPLES),
+      attack,
+      release,
+    );
+    const nextRight = this.updateMeter(
+      this.recordMeter[1],
+      rmsTail(bufferRight, METER_BLOCK_SAMPLES),
+      attack,
+      release,
+    );
+    this.recordMeter = [nextLeft, nextRight];
+    return [nextLeft, nextRight];
   }
 
   /**
@@ -1238,6 +1830,20 @@ export class AudioEngine {
     }
   }
 
+  /** На время записи сессии нужен и микрофон, и вывод: play-and-record. */
+  private useRecordSession(): void {
+    try {
+      const session = (
+        navigator as Navigator & { audioSession?: { type?: string } }
+      ).audioSession;
+      if (session) {
+        session.type = "play-and-record";
+      }
+    } catch {
+      // Safari до 16.4 такого API не знает.
+    }
+  }
+
   private applyGains(): void {
     if (!this.gains || !this.context) {
       return;
@@ -1284,6 +1890,43 @@ function rmsTail(buffer: Float32Array, block: number): number {
     sum += sample * sample;
   }
   return Math.sqrt(sum / (buffer.length - start));
+}
+
+/** WAV PCM16 стерео из Int16-чанков, снятых AudioWorklet-ом. */
+function encodeWavChunks(
+  chunks: Int16Array<ArrayBuffer>[],
+  sampleRate: number,
+): Blob {
+  let dataBytes = 0;
+  for (const chunk of chunks) {
+    dataBytes += chunk.length * 2;
+  }
+  const header = new DataView(new ArrayBuffer(44));
+  const text = (offset: number, value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      header.setUint8(offset + index, value.charCodeAt(index));
+    }
+  };
+  text(0, "RIFF");
+  header.setUint32(4, Math.min(0xffff_ffff, 36 + dataBytes), true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, 2, true);
+  header.setUint32(24, sampleRate, true);
+  header.setUint32(28, sampleRate * 4, true);
+  header.setUint16(32, 4, true);
+  header.setUint16(34, 16, true);
+  text(36, "data");
+  header.setUint32(40, Math.min(0xffff_ffff, dataBytes), true);
+  const parts: BlobPart[] = [header.buffer];
+  for (const chunk of chunks) {
+    parts.push(
+      new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+    );
+  }
+  return new Blob(parts, { type: "audio/wav" });
 }
 
 /** WAV PCM16 из декодированного буфера, склеенного `copies` раз. */

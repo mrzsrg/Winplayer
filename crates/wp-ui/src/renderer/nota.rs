@@ -24,14 +24,21 @@ impl Renderer {
             if nota_advance_reels(nota, dt_secs) {
                 dirty = true;
             }
-            let signal = nota.power_on
-                && nota.transport == NotaTransport::Play
-                && !nota.paused
-                && playback == PlaybackState::Playing;
+            let (signal, source) = if nota.power_on && nota.recording {
+                (true, (vu_left, vu_right))
+            } else {
+                (
+                    nota.power_on
+                        && nota.transport == NotaTransport::Play
+                        && !nota.paused
+                        && playback == PlaybackState::Playing,
+                    (vu_left, vu_right),
+                )
+            };
             let (target_left, target_right) = if signal {
                 (
-                    smooth_vu(self.display.vu_left, vu_left),
-                    smooth_vu(self.display.vu_right, vu_right),
+                    smooth_vu(self.display.vu_left, source.0),
+                    smooth_vu(self.display.vu_right, source.1),
                 )
             } else if nota.power_on {
                 (
@@ -94,8 +101,11 @@ impl Renderer {
             return false;
         }
         let changed = match self.nota.as_mut() {
-            Some(nota) if nota.power_on != on => {
+            Some(nota) if nota.power_on != on || (!on && nota.recording) => {
                 nota.power_on = on;
+                if !on {
+                    nota.recording = false;
+                }
                 true
             }
             _ => false,
@@ -168,6 +178,32 @@ impl Renderer {
             .as_ref()
             .map(|nota| nota.play_levels)
             .unwrap_or([1.0, 1.0])
+    }
+
+    /// Уровни каналов I и II по регуляторам «ЗАПИСЬ» (0..1).
+    ///
+    /// Приложение передаёт их в аудиодвижок: это усиление входного сигнала
+    /// микрофона до записи и VU-метра.
+    pub fn nota_record_levels(&self) -> [f32; 2] {
+        self.nota
+            .as_ref()
+            .map(|nota| nota.record_levels)
+            .unwrap_or([1.0, 1.0])
+    }
+
+    /// Принудительно ставит или снимает защёлку REC (например, при ошибке
+    /// запуска записи или остановке записи системой).
+    ///
+    /// Возвращает `true`, если состояние изменилось.
+    pub fn set_nota_recording(&mut self, on: bool) -> bool {
+        let Some(nota) = self.nota.as_mut() else {
+            return false;
+        };
+        if nota.recording == on {
+            return false;
+        }
+        nota.recording = on;
+        true
     }
 
     /// Состояние СШП: защёлкнута ли клавиша и глубина по регулятору (0..1).
