@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   AudioEngine,
+  RECORD_MONO_FOLD_GAIN,
   RECORD_PREAMP_GAIN,
   RecordCancelledError,
 } from "../src/audio";
@@ -736,18 +737,24 @@ describe("запись с микрофона", () => {
     expect(recorder.audioBitsPerSecond).toBe(128_000);
     expect(recorder.state).toBe("recording");
 
-    // Первый GainNode записи — подъём моно до стерео и предусиление
-    // микрофона, дальше ручки каналов.
-    const input = context.gains[baseGains];
-    const left = context.gains[baseGains + 1];
-    const right = context.gains[baseGains + 2];
+    // Первые GainNode записи — моно-свёртка входа, подъём моно до стерео с
+    // предусилением микрофона, дальше ручки каналов.
+    const fold = context.gains[baseGains];
+    const input = context.gains[baseGains + 1];
+    const left = context.gains[baseGains + 2];
+    const right = context.gains[baseGains + 3];
+    expect(fold.channelCount).toBe(1);
+    expect(fold.channelCountMode).toBe("explicit");
+    expect(fold.channelInterpretation).toBe("speakers");
+    expect(fold.gain.value).toBeCloseTo(RECORD_MONO_FOLD_GAIN, 10);
+    expect(fold.connections[0]?.destination).toBe(input);
     expect(input.channelCount).toBe(2);
     expect(input.channelCountMode).toBe("explicit");
     expect(input.channelInterpretation).toBe("speakers");
     expect(input.gain.value).toBeCloseTo(RECORD_PREAMP_GAIN, 10);
     expect(left.gain.value).toBeCloseTo(0.25, 10);
     expect(right.gain.value).toBeCloseTo(0.75, 10);
-    // Моно-поток идёт в предусиление, затем лимитер и splitter каналов.
+    // Вход сводится в моно, поднимается в стерео, затем лимитер и splitter.
     const limiter = context.compressors[0];
     expect(limiter).toBeDefined();
     expect(input.connections[0]?.destination).toBe(limiter);
@@ -765,7 +772,7 @@ describe("запись с микрофона", () => {
 
     // Граф записи обязан иметь тихий выход в destination: иначе WebKit не
     // тянет его и MediaRecorder/анализаторы получают тишину.
-    const monitor = context.gains[baseGains + 3];
+    const monitor = context.gains[baseGains + 4];
     expect(monitor.gain.value).toBe(0);
     expect(monitor.connections.map((entry) => entry.destination)).toContain(
       context.destination,

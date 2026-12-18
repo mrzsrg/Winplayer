@@ -56,13 +56,23 @@ const METER_GATE_RMS = 0.003_162_3;
 const METER_BLOCK_SAMPLES = 1024;
 
 /**
+ * Компенсация −6 дБ при сведении стерео-входа к моно (0.5·(L+R)).
+ *
+ * WebKit на iPhone отдаёт «стерео»-шину микрофона, где сигнал есть только
+ * в одном канале, а второй пустой. Сведение в моно с множителем 2 сохраняет
+ * уровень одиночного активного канала и позволяет продублировать его в оба
+ * канала ленты и VU.
+ */
+export const RECORD_MONO_FOLD_GAIN = 2;
+
+/**
  * Предусиление микрофона до регуляторов «ЗАПИСЬ», раз (+12 дБ).
  *
  * На iPhone WebKit отдаёт сырой микрофон без системного усиления: при
  * выключенных AGC/шумодаве речи «прямо в микрофон» едва хватало на треть
- * шкалы VU, а запись получалась тихой. Усиление стоит до splitter, поэтому
- * его видят и VU, и оба канала записи; регуляторы «ЗАПИСЬ» по-прежнему
- * плавно ослабляют сигнал от этого уровня до нуля.
+ * шкалы VU, а запись получалась тихой. Усиление стоит после моно-свёртки и
+ * до splitter, поэтому его видят и VU, и оба канала записи; регуляторы
+ * «ЗАПИСЬ» по-прежнему плавно ослабляют сигнал от этого уровня до нуля.
  */
 export const RECORD_PREAMP_GAIN = 4;
 /** Порог лимитера записи, дБFS: близкие к микрофону пики не срезаются. */
@@ -923,10 +933,18 @@ export class AudioEngine {
       }
 
       const source = context.createMediaStreamSource(stream);
-      // Моно-микрофон поднимаем до стерео: иначе splitter отдал бы во второй
-      // канал тишину, и правый регулятор «ЗАПИСЬ» ничего бы не записал.
-      // Правила speaker-микширования дублируют моно в оба канала, стерео
-      // проходит как есть.
+      // Сначала сводим вход в моно: WebKit на iPhone отдаёт микрофон
+      // «стерео»-шиной, где сигнал есть только в одном канале. Явное сведение
+      // гарантирует одинаковый сигнал для обоих каналов VU и записи, а
+      // множитель 2 компенсирует 0.5·(L+R) от speaker-микширования.
+      const fold = context.createGain();
+      fold.channelCount = 1;
+      fold.channelCountMode = "explicit";
+      fold.channelInterpretation = "speakers";
+      fold.gain.value = RECORD_MONO_FOLD_GAIN;
+      // Моно поднимаем обратно до стерео по правилам speakers: GainNode
+      // дублирует единственный канал в оба, и splitter больше не отдаёт
+      // во второй канал тишину.
       const input = context.createGain();
       input.channelCount = 2;
       input.channelCountMode = "explicit";
@@ -955,7 +973,8 @@ export class AudioEngine {
       // и запись (особенно на iOS). Gain 0 не выводит микрофон в динамики.
       const monitor = context.createGain();
       monitor.gain.value = 0;
-      source.connect(input);
+      source.connect(fold);
+      fold.connect(input);
       input.connect(limiter);
       limiter.connect(splitter);
       splitter.connect(leftGain, 0);
@@ -968,6 +987,7 @@ export class AudioEngine {
       monitor.connect(context.destination);
       nodes.push(
         source,
+        fold,
         input,
         limiter,
         splitter,
