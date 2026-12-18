@@ -305,7 +305,7 @@ describe("панель и механизм", () => {
     expect(notaPanelSprite(false, false)).toBeNull();
   });
 
-  it("следует защёлке Play, а не питанию", () => {
+  it("следует защёлкам Play и REC, а не питанию", () => {
     const state = new NotaState();
     expect(notaMechanismLifted(state)).toBe(false);
 
@@ -333,6 +333,20 @@ describe("панель и механизм", () => {
     expect(notaMechanismLifted(state), "механизм работает без питания").toBe(
       true,
     );
+  });
+
+  it("REC поднимает механизм и будит кадр без защёлки Play", () => {
+    const state = new NotaState();
+    state.powerOn = true;
+    notaApply(state, "record");
+    expect(state.transport).toBe("none");
+    expect(notaMechanismLifted(state), "REC поднимает головки").toBe(true);
+    expect(notaMechanismMoving(state), "катушки записи крутятся").toBe(true);
+
+    const stop = notaApply(state, "stop");
+    expect(stop.status.record).toBe(false);
+    expect(notaMechanismLifted(state)).toBe(false);
+    expect(notaMechanismMoving(state)).toBe(false);
   });
 });
 
@@ -495,6 +509,44 @@ describe("катушки", () => {
     expect(state.spinLeft).toBeLessThan(0);
     expect(state.spinRight).toBeLessThan(0);
     expect(state.counter).not.toBe(0);
+  });
+
+  it("в записи катушки идут вперёд, даже если транспорт стоял", () => {
+    const state = new NotaState();
+    state.powerOn = true;
+    const record = notaApply(state, "record");
+    expect(record.status.record).toBe(true);
+    expect(state.transport).toBe("none");
+
+    expect(notaAdvanceReels(state, 0.1)).toBe(true);
+    expect(state.angleLeft).toBeLessThan(0);
+    expect(state.angleRight).toBeLessThan(0);
+    near(Math.abs(state.spinRight), NOTA_REEL_SPEED_19 * 2);
+    near(Math.abs(state.angleRight), Math.abs(state.angleLeft) * 4, 1e-4);
+    expect(state.counter).toBeGreaterThan(0);
+
+    // Скорость 9,53 см/с вдвое медленнее и тоже только вперёд.
+    notaApply(state, "speed9");
+    const leftBefore = state.angleLeft;
+    const counterBefore = state.counter;
+    expect(notaAdvanceReels(state, 0.1)).toBe(true);
+    expect(angleDelta(leftBefore, state.angleLeft)).toBeLessThan(0);
+    expect(state.spinLeft).toBeGreaterThan(-NOTA_REEL_SPEED_19);
+    expect(state.counter).toBeGreaterThan(counterBefore);
+
+    // Пауза и перемотка не останавливают и не разворачивают ленту записи.
+    notaApply(state, "pause");
+    notaApply(state, "prev");
+    const angleBefore = state.angleLeft;
+    expect(notaAdvanceReels(state, 0.1)).toBe(true);
+    expect(angleDelta(angleBefore, state.angleLeft)).toBeLessThan(0);
+    expect(state.spinRight).toBeLessThan(0);
+
+    // Stop отпускает REC, и катушки доигрывают инерционный кивок.
+    notaApply(state, "stop");
+    expect(state.recording).toBe(false);
+    expect(notaAdvanceReels(state, 0.1)).toBe(true);
+    expect(notaAdvanceReels(state, NOTA_WOBBLE_PERIOD)).toBe(false);
   });
 });
 

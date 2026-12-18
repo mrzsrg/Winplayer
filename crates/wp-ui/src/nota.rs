@@ -328,13 +328,14 @@ pub(crate) fn nota_apply(nota: &mut NotaState, action: ButtonAction) -> NotaPres
 
 /// Поднят ли механизм верхней панели.
 ///
-/// Слой `on_mechanism_without_power_supply` приводится в движение защёлкой
-/// Play, а не питанием: прижимной ролик и головки поднимаются механикой, и
-/// в оригинале их видно даже с выключенной сетью. Prev/Next механизм не
+/// Слой `on_mechanism_without_power_supply` приводится в движение защёлками
+/// Play и REC, а не питанием: прижимной ролик и головки поднимаются механикой,
+/// и в оригинале их видно даже с выключенной сетью. Prev/Next механизм не
 /// поднимают — при перемотке лента отведена от головок, а пауза клавишу Play
-/// не отпускает, поэтому механизм на паузе остаётся поднятым.
+/// не отпускает, поэтому механизм на паузе остаётся поднятым. REC поднимает
+/// головки сам, даже если транспорт до этого стоял.
 pub(crate) fn nota_mechanism_lifted(nota: &NotaState) -> bool {
-    nota.transport == NotaTransport::Play
+    nota.recording || nota.transport == NotaTransport::Play
 }
 
 /// Спрайт верхней панели по питанию и защёлке Play.
@@ -363,8 +364,10 @@ pub(crate) fn nota_panel_sprite(
 /// подающей катушки к принимающей, поэтому обе катушки всегда крутятся в одну
 /// сторону, а быстрее идёт принимающая: при Play/FF это правая (её рулон
 /// тоньше — в четыре раза быстрее левой), при Rewind — левая. Перемотка крутит
-/// катушки в двадцать один раз быстрее воспроизведения. Остановка не обрывает
-/// вращение мгновенно: [`nota_settle_reels`] доигрывает инерционный кивок.
+/// катушки в двадцать один раз быстрее воспроизведения. Запись (REC) — тоже
+/// рабочий ход ленты: даже со свободным транспортом катушки идут вперёд с
+/// выбранной скоростью, как при Play. Остановка не обрывает вращение
+/// мгновенно: [`nota_settle_reels`] доигрывает инерционный кивок.
 ///
 /// Катушек может и не быть: на пустом плейлисте их спрайты не рисуются, но
 /// прижимные шайбы с винтами остаются на приборе. Плёнки нет — оси ничем не
@@ -387,13 +390,23 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     } else {
         NOTA_REEL_SPEED_9
     };
+    // REC — это тоже рабочий ход ленты: защёлка записи сама запускает
+    // механизм и тянет ленту вперёд с выбранной скоростью, даже если
+    // транспорт до этого стоял. Пауза запись не останавливает, а перемотка
+    // поверх записи не запускается — поэтому в REC всегда Play.
+    let transport = if nota.recording {
+        NotaTransport::Play
+    } else {
+        nota.transport
+    };
+    let paused = if nota.recording { false } else { nota.paused };
     // Знак общий для обеих катушек: лента не может наматываться на одну и
     // сматываться с другой при вращении в разные стороны. Без плёнки оси не
     // связаны, и мотор гонит только ведущий узел — принимающий: на прямом
     // ходе это правая ось, на Rewind — левая.
-    let spin = match nota.transport {
+    let spin = match transport {
         // Пауза останавливает только Play; перемотку она не трогает.
-        NotaTransport::Play if nota.paused => None,
+        NotaTransport::Play if paused => None,
         NotaTransport::Play | NotaTransport::Next => Some(if nota.has_tracks {
             (-base * 0.5, -base * 2.0)
         } else {
@@ -414,7 +427,7 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     let Some((left, right)) = spin else {
         return nota_settle_reels(nota, dt_secs);
     };
-    let wind = if nota.transport == NotaTransport::Play {
+    let wind = if transport == NotaTransport::Play {
         1.0
     } else {
         NOTA_WIND_FACTOR
@@ -533,14 +546,17 @@ pub(crate) fn nota_sync_latches(nota: &mut NotaState, playback: PlaybackState) -
 
 /// Двигается ли механика «Ноты» прямо сейчас.
 ///
-/// Катушки крутятся по защёлке транспорта (Play с паузой не в счёт) или
-/// доигрывают инерционный кивок после остановки. Пока это так, окно нужно
-/// перерисовывать на каждом тике индикаторов — даже если звука нет вовсе
+/// Катушки крутятся по защёлке транспорта (Play с паузой не в счёт), в режиме
+/// записи или доигрывают инерционный кивок после остановки. Пока это так, окно
+/// нужно перерисовывать на каждом тике индикаторов — даже если звука нет вовсе
 /// (пустой плейлист, мотор крутит оси вхолостую).
 pub(crate) fn nota_mechanism_moving(nota: &NotaState) -> bool {
     if !nota.power_on {
         // Обесточенный мотор не тянет ленту, кивок тоже замирает.
         return false;
+    }
+    if nota.recording {
+        return true;
     }
     let spinning = match nota.transport {
         NotaTransport::Play => !nota.paused,

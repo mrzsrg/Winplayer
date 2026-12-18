@@ -55,6 +55,22 @@ const METER_GATE_RMS = 0.003_162_3;
 /** Размер блока RMS (DECODE_BLOCK_FRAMES в wp-audio). */
 const METER_BLOCK_SAMPLES = 1024;
 
+/**
+ * Предусиление микрофона до регуляторов «ЗАПИСЬ», раз (+12 дБ).
+ *
+ * На iPhone WebKit отдаёт сырой микрофон без системного усиления: при
+ * выключенных AGC/шумодаве речи «прямо в микрофон» едва хватало на треть
+ * шкалы VU, а запись получалась тихой. Усиление стоит до splitter, поэтому
+ * его видят и VU, и оба канала записи; регуляторы «ЗАПИСЬ» по-прежнему
+ * плавно ослабляют сигнал от этого уровня до нуля.
+ */
+export const RECORD_PREAMP_GAIN = 4;
+/** Порог лимитера записи, дБFS: близкие к микрофону пики не срезаются. */
+const RECORD_LIMITER_THRESHOLD_DB = -3;
+const RECORD_LIMITER_RATIO = 20;
+const RECORD_LIMITER_ATTACK = 0.003;
+const RECORD_LIMITER_RELEASE = 0.15;
+
 /** Сколько копий `rewind.mp3` склеиваем в WAV-луп. */
 const REWIND_LOOP_COPIES = 8;
 
@@ -915,7 +931,15 @@ export class AudioEngine {
       input.channelCount = 2;
       input.channelCountMode = "explicit";
       input.channelInterpretation = "speakers";
-      input.gain.value = 1;
+      input.gain.value = RECORD_PREAMP_GAIN;
+      // Лимитер после предусиления: громкая речь вплотную к микрофону не
+      // срежется в каше, а тихая — дотянется до середины шкалы VU.
+      const limiter = context.createDynamicsCompressor();
+      limiter.threshold.value = RECORD_LIMITER_THRESHOLD_DB;
+      limiter.knee.value = 0;
+      limiter.ratio.value = RECORD_LIMITER_RATIO;
+      limiter.attack.value = RECORD_LIMITER_ATTACK;
+      limiter.release.value = RECORD_LIMITER_RELEASE;
       const splitter = context.createChannelSplitter(2);
       const leftGain = context.createGain();
       const rightGain = context.createGain();
@@ -932,7 +956,8 @@ export class AudioEngine {
       const monitor = context.createGain();
       monitor.gain.value = 0;
       source.connect(input);
-      input.connect(splitter);
+      input.connect(limiter);
+      limiter.connect(splitter);
       splitter.connect(leftGain, 0);
       splitter.connect(rightGain, 1);
       leftGain.connect(leftAnalyser);
@@ -944,6 +969,7 @@ export class AudioEngine {
       nodes.push(
         source,
         input,
+        limiter,
         splitter,
         leftGain,
         rightGain,

@@ -281,8 +281,9 @@ export function notaApply(state: NotaState, action: NotaAction): NotaPress {
  * Вращение катушек по защёлке транспорта.
  *
  * Положительный угол — по часовой стрелке; прямой ход идёт в минус, поэтому
- * принимающая катушка крутится быстрее подающей. Возвращает `true`, пока
- * механизм двигается и кадр нужно перерисовать.
+ * принимающая катушка крутится быстрее подающей. В режиме записи лента
+ * всегда идёт вперёд с выбранной скоростью (REC сам запускает механизм).
+ * Возвращает `true`, пока механизм двигается и кадр нужно перерисовать.
  */
 export function notaAdvanceReels(state: NotaState, dtSecs: number): boolean {
   if (!state.powerOn) {
@@ -292,10 +293,16 @@ export function notaAdvanceReels(state: NotaState, dtSecs: number): boolean {
     return false;
   }
   const base = state.speed19 ? NOTA_REEL_SPEED_19 : NOTA_REEL_SPEED_9;
+  // REC — это тоже рабочий ход ленты: на магнитофоне защёлка записи сама
+  // запускает механизм и тянет ленту вперёд с выбранной скоростью, даже
+  // если транспорт до этого стоял. Пауза запись не останавливает, а
+  // перемотка поверх записи не запускается — поэтому в REC всегда Play.
+  const transport = state.recording ? "play" : state.transport;
+  const paused = state.recording ? false : state.paused;
   let spin: [number, number] | null;
-  switch (state.transport) {
+  switch (transport) {
     case "play":
-      if (state.paused) {
+      if (paused) {
         spin = null;
       } else {
         spin = state.hasTracks
@@ -315,7 +322,7 @@ export function notaAdvanceReels(state: NotaState, dtSecs: number): boolean {
   if (!spin) {
     return notaSettleReels(state, dtSecs);
   }
-  const wind = state.transport === "play" ? 1 : NOTA_WIND_FACTOR;
+  const wind = transport === "play" ? 1 : NOTA_WIND_FACTOR;
   const left = spin[0] * wind;
   const right = spin[1] * wind;
 
@@ -388,9 +395,9 @@ export function notaWobbleOffset(
   return at(to) - at(from);
 }
 
-/** Поднят ли механизм верхней панели (защёлка Play, а не питание). */
+/** Поднят ли механизм верхней панели (защёлка Play или REC, а не питание). */
 export function notaMechanismLifted(state: NotaState): boolean {
-  return state.transport === "play";
+  return state.recording || state.transport === "play";
 }
 
 /** Спрайт верхней панели по питанию и защёлке Play. */
@@ -412,6 +419,9 @@ export function notaPanelSprite(
 export function notaMechanismMoving(state: NotaState): boolean {
   if (!state.powerOn) {
     return false;
+  }
+  if (state.recording) {
+    return true;
   }
   const spinning =
     state.transport === "play"

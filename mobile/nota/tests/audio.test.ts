@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AudioEngine, RecordCancelledError } from "../src/audio";
+import {
+  AudioEngine,
+  RECORD_PREAMP_GAIN,
+  RecordCancelledError,
+} from "../src/audio";
 import { diagClear, diagEntries } from "../src/diag";
 
 /**
@@ -125,6 +129,14 @@ class FakeBiquadFilterNode extends FakeNode {
   gain = new FakeParam();
 }
 
+class FakeDynamicsCompressorNode extends FakeNode {
+  threshold = new FakeParam();
+  knee = new FakeParam();
+  ratio = new FakeParam();
+  attack = new FakeParam();
+  release = new FakeParam();
+}
+
 class FakeBufferSourceNode extends FakeNode {
   buffer: AudioBuffer | null = null;
   playbackRate = { value: 1 };
@@ -219,6 +231,7 @@ class FakeAudioContext {
     addModule: async (_url: string): Promise<void> => undefined,
   };
   gains: FakeGainNode[] = [];
+  compressors: FakeDynamicsCompressorNode[] = [];
   analysers: FakeAnalyserNode[] = [];
   bufferSources: FakeBufferSourceNode[] = [];
   decodeHandler: ((data: ArrayBuffer) => Promise<AudioBuffer>) | null = null;
@@ -255,6 +268,12 @@ class FakeAudioContext {
     const gain = new FakeGainNode();
     this.gains.push(gain);
     return gain;
+  }
+
+  createDynamicsCompressor(): FakeDynamicsCompressorNode {
+    const compressor = new FakeDynamicsCompressorNode();
+    this.compressors.push(compressor);
+    return compressor;
   }
 
   createAnalyser(): FakeAnalyserNode {
@@ -717,17 +736,24 @@ describe("запись с микрофона", () => {
     expect(recorder.audioBitsPerSecond).toBe(128_000);
     expect(recorder.state).toBe("recording");
 
-    // Первый GainNode записи — подъём моно до стерео, дальше ручки каналов.
+    // Первый GainNode записи — подъём моно до стерео и предусиление
+    // микрофона, дальше ручки каналов.
     const input = context.gains[baseGains];
     const left = context.gains[baseGains + 1];
     const right = context.gains[baseGains + 2];
     expect(input.channelCount).toBe(2);
     expect(input.channelCountMode).toBe("explicit");
     expect(input.channelInterpretation).toBe("speakers");
+    expect(input.gain.value).toBeCloseTo(RECORD_PREAMP_GAIN, 10);
     expect(left.gain.value).toBeCloseTo(0.25, 10);
     expect(right.gain.value).toBeCloseTo(0.75, 10);
-    // Моно-поток приходит в upmix, затем splitter раздаёт оба канала.
-    const splitter = input.connections[0]?.destination;
+    // Моно-поток идёт в предусиление, затем лимитер и splitter каналов.
+    const limiter = context.compressors[0];
+    expect(limiter).toBeDefined();
+    expect(input.connections[0]?.destination).toBe(limiter);
+    expect(limiter.threshold.value).toBeLessThan(0);
+    expect(limiter.ratio.value).toBeGreaterThan(1);
+    const splitter = limiter.connections[0]?.destination;
     expect(splitter).toBeDefined();
     expect(splitter!.connections.map((entry) => entry.output)).toEqual([0, 1]);
     expect(splitter!.connections[0].destination).toBe(left);

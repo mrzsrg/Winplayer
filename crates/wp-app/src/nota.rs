@@ -70,7 +70,7 @@ impl App {
         if self.record_requested {
             return;
         }
-        // Лента на время записи молчит и не крутится.
+        // Звук ленты на время записи стоит, но катушки в REC идут вперёд.
         self.cancel_nota_rewind(false);
         self.audio.pause();
         self.set_playback_ui();

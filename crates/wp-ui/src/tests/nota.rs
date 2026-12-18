@@ -556,6 +556,50 @@ fn nota_reels_turn_one_way_and_take_up_is_faster() {
 }
 
 #[test]
+fn nota_record_reels_run_forward_from_stopped_transport() {
+    let mut nota = NotaState::new();
+    nota.power_on = true;
+    let record = nota_apply(&mut nota, ButtonAction::NotaRecord);
+    assert!(record.status.record);
+    assert_eq!(nota.transport, NotaTransport::None);
+    assert!(nota_mechanism_lifted(&nota), "REC поднимает головки");
+    assert!(nota_mechanism_moving(&nota), "катушки записи крутятся");
+
+    assert!(nota_advance_reels(&mut nota, 0.1));
+    assert!(nota.angle_left < 0.0 && nota.angle_right < 0.0);
+    assert!((nota.spin_right.abs() - NOTA_REEL_SPEED_19 * 2.0).abs() < 1e-6);
+    assert!((nota.angle_right.abs() - nota.angle_left.abs() * 4.0).abs() < 1e-4);
+    assert!(nota.counter > 0.0);
+
+    // 9,53 см/с вдвое медленнее и тоже только вперёд.
+    nota_apply(&mut nota, ButtonAction::NotaSpeed9);
+    let left_before = nota.angle_left;
+    let counter_before = nota.counter;
+    assert!(nota_advance_reels(&mut nota, 0.1));
+    let half_turn = TAU / 2.0;
+    let delta = (nota.angle_left - left_before + half_turn).rem_euclid(TAU) - half_turn;
+    assert!(delta < 0.0, "запись всегда идёт вперёд");
+    assert!(nota.spin_left > -NOTA_REEL_SPEED_19);
+    assert!(nota.counter > counter_before);
+
+    // Пауза и перемотка не останавливают и не разворачивают ленту записи.
+    nota_apply(&mut nota, ButtonAction::NotaPause);
+    nota_apply(&mut nota, ButtonAction::NotaPrev);
+    let angle_before = nota.angle_left;
+    assert!(nota_advance_reels(&mut nota, 0.1));
+    let delta = (nota.angle_left - angle_before + half_turn).rem_euclid(TAU) - half_turn;
+    assert!(delta < 0.0);
+    assert!(nota.spin_right < 0.0);
+
+    // Stop отпускает REC, и катушки доигрывают инерционный кивок.
+    nota_apply(&mut nota, ButtonAction::NotaStop);
+    assert!(!nota.recording);
+    assert!(!nota_mechanism_lifted(&nota));
+    assert!(nota_advance_reels(&mut nota, NOTA_WOBBLE_PERIOD));
+    assert!(!nota_advance_reels(&mut nota, NOTA_WOBBLE_PERIOD));
+}
+
+#[test]
 fn nota_counter_digits_wrap_like_a_mechanical_counter() {
     assert_eq!(nota_counter_digits(0.0), [0, 0, 0]);
     // Дробная часть — это недокрученная лента, цифра берётся по полу.
