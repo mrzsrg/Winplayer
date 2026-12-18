@@ -399,6 +399,104 @@ describe("фоновый тракт «Ноты»", () => {
     expect(background(engine).currentTime).toBe(12);
   });
 
+  it("после возврата звук идёт, даже если iOS сама остановила фоновый элемент", () => {
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    engine.enterBackground();
+    // Система могла поставить фоновый элемент на паузу (например, при
+    // блокировке экрана), но пользователь музыку не останавливал.
+    background(engine).paused = true;
+    background(engine).currentTime = 47;
+
+    engine.enterForeground();
+
+    expect(engine.hiddenMode).toBe(false);
+    expect(background(engine).paused).toBe(true);
+    expect(foreground(engine).paused).toBe(false);
+    expect(foreground(engine).currentTime).toBe(47);
+  });
+
+  it("отклонённый фоновый play() не выводит звук из фона и повторяется", async () => {
+    const timers: Array<() => void> = [];
+    vi.stubGlobal("window", {
+      setTimeout: (fn: () => void) => {
+        timers.push(fn);
+        return timers.length;
+      },
+    });
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => {
+      errors.push(error);
+    };
+    engine.load("blob:track-1", true);
+    foreground(engine).currentTime = 42;
+    const bg = background(engine);
+    const play = vi.spyOn(bg, "play").mockRejectedValueOnce(new Error("gesture"));
+
+    engine.enterBackground();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(engine.hiddenMode).toBe(true);
+    expect(errors).toHaveLength(0);
+    expect(bg.paused).toBe(true);
+    expect(play).toHaveBeenCalledTimes(1);
+
+    // Таймер повтора поднимает тот же фоновый тракт.
+    timers.splice(0).forEach((run) => run());
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(bg.paused).toBe(false);
+    expect(engine.hiddenMode).toBe(true);
+  });
+
+  it("без метаданных фоновый тракт всё равно запускается по страховочному таймеру", () => {
+    const timers: Array<() => void> = [];
+    vi.stubGlobal("window", {
+      setTimeout: (fn: () => void) => {
+        timers.push(fn);
+        return timers.length;
+      },
+    });
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    foreground(engine).currentTime = 12;
+    background(engine).readyState = 0;
+
+    engine.enterBackground();
+    expect(background(engine).paused).toBe(true);
+    expect(timers).toHaveLength(1);
+
+    background(engine).readyState = 1;
+    timers.splice(0).forEach((run) => run());
+
+    expect(background(engine).paused).toBe(false);
+    expect(background(engine).currentTime).toBe(12);
+  });
+
+  it("закрытие страницы глушит оба тракта и не даёт им ожить", () => {
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    foreground(engine).currentTime = 42;
+    engine.enterBackground();
+
+    engine.shutdown();
+
+    expect(engine.hiddenMode).toBe(false);
+    expect(background(engine).paused).toBe(true);
+    expect(foreground(engine).paused).toBe(true);
+    expect(foreground(engine).getAttribute("src")).toBeNull();
+    expect(background(engine).getAttribute("src")).toBeNull();
+    expect(engine.playing).toBe(false);
+
+    // pageshow после закрытия (bfcache) и случайный play() не воскрешают звук.
+    engine.enterForeground();
+    engine.play();
+    expect(foreground(engine).paused).toBe(true);
+    expect(background(engine).paused).toBe(true);
+    expect(engine.playing).toBe(false);
+  });
+
   it("конец трека засчитывается только активному тракту", () => {
     const engine = new AudioEngine();
     let ended = 0;

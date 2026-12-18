@@ -462,6 +462,24 @@ export class NotaApp {
     });
     // Восстановление из bfcache (кнопка «назад»): контекст тоже спал.
     window.addEventListener("pageshow", () => this.engine.enterForeground());
+    // Закрытие приложения (свайп из списка задач, закрытие вкладки, уход со
+    // страницы): в отличие от сворачивания, продолжать звук некому. `pagehide`
+    // — единственное событие, которое WebKit отдаёт перед выгрузкой; журнал
+    // покажет, дошло ли оно на конкретном iPhone (в режиме PWA событие может
+    // не прийти, тогда звук глушится системой вместе с процессом).
+    window.addEventListener("pagehide", (event) => {
+      const playing = this.isPlaying();
+      this.lastHiddenAt = 0;
+      diagLog("info", "приложение закрыто — звук остановлен", {
+        persisted: event.persisted,
+        hidden: document.hidden,
+        playing,
+      });
+      this.engine.shutdown();
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.playbackState = "none";
+      }
+    });
     this.refreshAll();
     this.paintKnobs();
     this.paintReels();

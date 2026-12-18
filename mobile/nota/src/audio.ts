@@ -45,6 +45,12 @@ const EFFECT_FILES: EffectName[] = [
 const NOISE_MAX_DB = 10;
 const NOISE_SHELF_HZ = 2000;
 
+/** Ожидание метаданных фонового элемента, прежде чем играть без них. */
+const BACKGROUND_METADATA_FALLBACK_MS = 700;
+/** Повторы `play()` фонового тракта, если iOS отклонила первый запуск. */
+const BACKGROUND_RETRY_LIMIT = 3;
+const BACKGROUND_RETRY_MS = 400;
+
 // Баллистика метра VU — точный перенос `update_meter` из wp-audio/tone/dsp.rs:
 // RMS блока, шумовой порог −50 дБFS и экспоненциальные attack/release.
 // Именно она делает стрелку тяжёлой, как у механического индикатора;
@@ -236,6 +242,8 @@ export class AudioEngine {
   private backgroundUrl: string | null = null;
   /** Позиция, ожидающая метаданных фонового элемента. */
   private backgroundPending: { position: number; play: boolean } | null = null;
+  /** Сколько раз уже перезапускали отклонённый фоновый `play()`. */
+  private backgroundRetries = 0;
   /** Позиция, с которой передний элемент должен продолжить после возврата. */
   private foregroundPending: number | null = null;
   /** Позиция на момент переключения тракта — пока новый не готов. */
@@ -601,8 +609,13 @@ export class AudioEngine {
   }
 
   play(): void {
+    // После shutdown() (закрытие страницы) играть нечего до нового load().
+    if (this.currentUrl === null) {
+      return;
+    }
     this.unlock();
     this.wantedPlay = true;
+    this.backgroundRetries = 0;
     if (this.backgroundActive) {
       // Фоновый элемент не в графе: iOS продолжает играть им и при
       // заблокированном экране.
@@ -657,6 +670,7 @@ export class AudioEngine {
     }
     this.backgroundActive = true;
     this.foregroundPending = null;
+    this.backgroundRetries = 0;
     // Запись держит сессию `play-and-record`: фоновое воспроизведение ей не
     // нужно (лента на записи стоит), а сброс типа сессии сорвал бы захват.
     if (!this.recording) {
@@ -667,6 +681,8 @@ export class AudioEngine {
     // `play()` без жеста пользователя.
     if (playing) {
       this.startBackground(this.fallbackTime, true);
+    } else {
+      this.background.pause();
     }
     this.element.pause();
     diagLog("info", "звук: фон — медиаэлемент без графа", {
@@ -683,22 +699,24 @@ export class AudioEngine {
       return;
     }
     const background = this.background;
-    // Фон мог быть ещё в процессе запуска (метаданные не пришли): намерение
-    // играть хранится в pending.play, а не в paused элемента.
+    // Опираемся на намерение, а не на `paused`: iOS вправе остановить фоновый
+    // элемент (например, при блокировке экрана), но пользователь музыку не
+    // ставил на паузу — при возврате звук должен продолжиться.
     const playing =
-      (this.backgroundPending?.play ?? false) ||
-      (!background.paused && !background.ended);
+      this.backgroundPending?.play === true ||
+      (this.wantedPlay && !background.ended);
     const time = background.currentTime;
     const position = this.backgroundPending
       ? this.backgroundPending.position
       : Number.isFinite(time) && time > 0
         ? time
         : this.fallbackTime;
-    if (playing) {
+    if (!background.paused) {
       background.pause();
     }
     this.backgroundActive = false;
     this.backgroundPending = null;
+    this.backgroundRetries = 0;
     this.fallbackTime = position;
     this.bufferRoute = false;
     this.bufferOffset = position;
@@ -735,6 +753,7 @@ export class AudioEngine {
 
   pause(): void {
     this.wantedPlay = false;
+    this.backgroundRetries = 0;
     this.background.pause();
     if (this.bufferRoute) {
       this.stopBufferPlayback();
@@ -746,6 +765,40 @@ export class AudioEngine {
       this.backgroundPending.play = false;
     }
     this.foregroundPending = null;
+  }
+
+  /**
+   * Страница закрывается (свайп приложения из списка задач, закрытие вкладки,
+   * уход со страницы). В отличие от сворачивания, звук продолжать некому,
+   * поэтому глушим оба тракта и отпускаем файлы. После этого `play()` снова
+   * работает только через явный `load()`.
+   */
+  shutdown(): void {
+    const wasPlaying =
+      this.wantedPlay || this.bufferPlaying || !this.activeElement.paused;
+    this.pause();
+    this.stopRewind();
+    for (const pool of this.effects.values()) {
+      for (const audio of pool) {
+        audio.pause();
+      }
+    }
+    this.resetBufferState();
+    this.backgroundActive = false;
+    this.backgroundRetries = 0;
+    this.backgroundPending = null;
+    this.backgroundUrl = null;
+    this.foregroundPending = null;
+    this.fallbackTime = 0;
+    this.bufferOffset = 0;
+    this.currentUrl = null;
+    for (const audio of [this.element, this.background]) {
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    diagLog("info", "звук: страница закрывается — оба тракта остановлены", {
+      playing: wasPlaying,
+    });
   }
 
   seek(seconds: number): void {
@@ -1494,20 +1547,13 @@ export class AudioEngine {
       this.backgroundPending = pending;
       background.src = this.currentUrl;
       background.load();
-      // Страховка: iOS иногда не отдаёт метаданные, пока элемент не начал
-      // играть. Запускаем как есть — позицию применит flushBackground.
-      window.setTimeout(() => {
-        if (this.backgroundPending !== pending || !this.backgroundActive) {
-          return;
-        }
-        if (pending.play) {
-          this.startAudio(background);
-        }
-      }, 700);
+      this.scheduleBackgroundFallback(pending);
       return;
     }
     if (background.readyState < 1) {
-      this.backgroundPending = { position, play };
+      const pending = { position, play };
+      this.backgroundPending = pending;
+      this.scheduleBackgroundFallback(pending);
       return;
     }
     this.backgroundPending = null;
@@ -1517,6 +1563,30 @@ export class AudioEngine {
     } else {
       background.pause();
     }
+  }
+
+  /**
+   * Страховка: iOS иногда не отдаёт метаданные, пока элемент не начал играть.
+   * Запускаем как есть — позицию применит flushBackground, когда метаданные
+   * всё же придут.
+   */
+  private scheduleBackgroundFallback(pending: {
+    position: number;
+    play: boolean;
+  }): void {
+    window.setTimeout(() => {
+      if (this.backgroundPending !== pending || !this.backgroundActive) {
+        return;
+      }
+      if (!pending.play) {
+        return;
+      }
+      if (this.background.readyState >= 1) {
+        this.backgroundPending = null;
+        this.setPosition(this.background, pending.position);
+      }
+      this.startAudio(this.background);
+    }, BACKGROUND_METADATA_FALLBACK_MS);
   }
 
   private flushBackground(): void {
@@ -1541,23 +1611,72 @@ export class AudioEngine {
 
   private startAudio(audio: HTMLAudioElement): void {
     const promise = audio.play();
-    if (promise) {
-      promise.catch((error: unknown) => {
+    if (!promise) {
+      return;
+    }
+    const isBackground = audio === this.background;
+    void promise.then(
+      () => {
+        if (isBackground) {
+          this.backgroundRetries = 0;
+        }
+      },
+      (error: unknown) => {
+        if (isBackground) {
+          // Возвращаться на передний тракт нельзя: граф в фоне всё равно
+          // подвешен. Повторяем запуск, не снимая фоновый режим и не пугая
+          // пользователя ошибкой файла, который играет нормально.
+          diagLog("warn", "звук: фоновый тракт не запустился", {
+            ...describeError(error),
+            attempt: this.backgroundRetries + 1,
+          });
+          this.retryBackground();
+          return;
+        }
         diagLog(
           "warn",
-          audio === this.background
-            ? "звук: фон отклонён — возврат к переднему тракту"
-            : "звук: воспроизведение отклонено",
+          "звук: воспроизведение отклонено",
           describeError(error),
         );
-        // Фоновый тракт не запустился: не оставляем активным тот, что молчит.
-        if (audio === this.background && this.backgroundActive) {
-          this.backgroundActive = false;
-          this.backgroundPending = null;
-        }
         this.onError?.(error);
-      });
+      },
+    );
+  }
+
+  /** Повторный запуск фонового `play()` с нарастающей паузой. */
+  private retryBackground(): void {
+    if (
+      !this.backgroundActive ||
+      !this.wantedPlay ||
+      this.background.ended ||
+      this.backgroundRetries >= BACKGROUND_RETRY_LIMIT
+    ) {
+      if (
+        this.backgroundActive &&
+        this.wantedPlay &&
+        this.backgroundRetries >= BACKGROUND_RETRY_LIMIT
+      ) {
+        diagLog("warn", "звук: фоновый тракт так и не запустился", {
+          url: this.currentUrl,
+        });
+      }
+      return;
     }
+    this.backgroundRetries += 1;
+    const attempt = this.backgroundRetries;
+    window.setTimeout(() => {
+      if (
+        !this.backgroundActive ||
+        !this.wantedPlay ||
+        this.background.ended ||
+        this.backgroundRetries !== attempt
+      ) {
+        return;
+      }
+      if (this.background.paused) {
+        this.startAudio(this.background);
+      }
+    }, BACKGROUND_RETRY_MS * attempt);
   }
 
   private targetRate(): number {
