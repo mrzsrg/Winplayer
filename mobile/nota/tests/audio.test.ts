@@ -213,6 +213,8 @@ class FakeAudioContext {
   currentTime = 0;
   sampleRate = 44100;
   destination = new FakeNode();
+  state = "running";
+  resumeCalls = 0;
   audioWorklet = {
     addModule: async (_url: string): Promise<void> => undefined,
   };
@@ -268,6 +270,8 @@ class FakeAudioContext {
   }
 
   resume(): Promise<void> {
+    this.resumeCalls += 1;
+    this.state = "running";
     return Promise.resolve();
   }
 
@@ -733,6 +737,24 @@ describe("запись с микрофона", () => {
     expect(left.gain.value).toBeCloseTo(0.5, 10);
     expect(right.gain.value).toBeCloseTo(0.4, 10);
 
+    // Граф записи обязан иметь тихий выход в destination: иначе WebKit не
+    // тянет его и MediaRecorder/анализаторы получают тишину.
+    const monitor = context.gains[baseGains + 3];
+    expect(monitor.gain.value).toBe(0);
+    expect(monitor.connections.map((entry) => entry.destination)).toContain(
+      context.destination,
+    );
+    const recorderMerger = context.analysers[2].connections[0]?.destination;
+    expect(recorderMerger).toBeDefined();
+    expect(
+      recorderMerger!.connections.map((entry) => entry.destination),
+    ).toContain(monitor);
+    expect(
+      recorderMerger!.connections.some(
+        (entry) => entry.destination instanceof FakeStreamDestinationNode,
+      ),
+    ).toBe(true);
+
     // Анализаторы записи идут после двух анализаторов воспроизведения.
     context.analysers[2].dataValue = 0.5;
     context.analysers[3].dataValue = 0.25;
@@ -748,6 +770,30 @@ describe("запись с микрофона", () => {
     expect(engine.recording).toBe(false);
     expect(stop).toHaveBeenCalled();
     expect(audioSession.type).toBe("playback");
+  });
+
+  it("возобновляет AudioContext после разрешения микрофона и при прерывании", async () => {
+    const { stream } = makeStream();
+    let resumesAtMic = -1;
+    const { engine, context } = setupRecording(async () => {
+      const ctx = FakeAudioContext.last!;
+      resumesAtMic = ctx.resumeCalls;
+      // iOS прерывает контекст, когда активируется захват микрофона.
+      ctx.state = "suspended";
+      return stream;
+    });
+
+    await engine.startRecording();
+    expect(resumesAtMic).toBeGreaterThan(0);
+    expect(context.resumeCalls).toBeGreaterThan(resumesAtMic);
+    expect(context.state).toBe("running");
+
+    context.state = "suspended";
+    engine.recordVu();
+    await flushMicrotasks();
+    expect(context.state).toBe("running");
+
+    await engine.stopRecording();
   });
 
   it("Stop во время ожидания микрофона отменяет запуск и отпускает дорожку", async () => {

@@ -233,6 +233,8 @@ export class AudioEngine {
   private recordToken = 0;
   private recordMeter: [number, number] = [0, 0];
   private recordMeterTime = 0;
+  /** Когда последний раз просили iOS возобновить контекст во время записи. */
+  private recordResumeAt = 0;
 
   onError: ((error: unknown) => void) | null = null;
   onEnded: (() => void) | null = null;
@@ -800,6 +802,37 @@ export class AudioEngine {
     this.applyRecordGains();
   }
 
+  /**
+   * Возвращает контекст в рабочее состояние после смены аудиосессии.
+   * На iOS `getUserMedia` и запуск `MediaRecorder` переводят AVAudioSession
+   * в режим записи и прерывают уже работающий `AudioContext`. Пока он не
+   * возобновлён, граф не обрабатывает микрофон: `MediaRecorder` пишет тишину,
+   * анализаторы VU отдают нули, а регуляторы «ЗАПИСЬ» ни на что не влияют.
+   */
+  private resumeRecordContext(context: AudioContext): void {
+    try {
+      // Не ждём промис: во время системного прерывания WebKit может держать
+      // его незавершённым, а запись должна запуститься сразу.
+      void context.resume().catch(() => undefined);
+    } catch {
+      // Контекст мог быть закрыт или ещё прерван системой — попробуем позже.
+    }
+  }
+
+  /** Страховка на случай повторного прерывания контекста уже во время записи. */
+  private nudgeRecordContext(context: AudioContext): void {
+    const state = (context as AudioContext & { state?: string }).state;
+    if (typeof state !== "string" || state === "running" || state === "closed") {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.recordResumeAt < 500) {
+      return;
+    }
+    this.recordResumeAt = now;
+    this.resumeRecordContext(context);
+  }
+
   private applyRecordGains(): void {
     const session = this.recordSession;
     if (!session || !this.context) {
@@ -844,16 +877,15 @@ export class AudioEngine {
       ) {
         throw new Error("микрофон недоступен в этом браузере");
       }
+      // Сессию переключаем до создания/возобновления графа: иначе WebKit
+      // успевает открыть AudioContext в режиме playback и прерывает его.
+      this.useRecordSession();
       this.unlock();
       const context = this.context;
       if (!context) {
         throw new Error("Web Audio недоступен — запись невозможна");
       }
-      this.useRecordSession();
-      await context.resume().catch(() => undefined);
-      if (token !== this.recordToken) {
-        throw new RecordCancelledError();
-      }
+      this.resumeRecordContext(context);
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
@@ -864,6 +896,9 @@ export class AudioEngine {
       if (token !== this.recordToken) {
         throw new RecordCancelledError();
       }
+      // Разрешение на микрофон активирует запись в системе и прерывает
+      // контекст на iOS — поднимаем его сразу после получения потока.
+      this.resumeRecordContext(context);
       if (
         typeof context.createMediaStreamSource !== "function" ||
         typeof context.createMediaStreamDestination !== "function"
@@ -891,6 +926,11 @@ export class AudioEngine {
       leftAnalyser.fftSize = 2048;
       rightAnalyser.fftSize = 2048;
       const merger = context.createChannelMerger(2);
+      // Тихий выход в аппаратный destination: WebKit не тянет граф, у которого
+      // есть только MediaStreamDestination. Без него замолкают анализаторы VU
+      // и запись (особенно на iOS). Gain 0 не выводит микрофон в динамики.
+      const monitor = context.createGain();
+      monitor.gain.value = 0;
       source.connect(input);
       input.connect(splitter);
       splitter.connect(leftGain, 0);
@@ -899,6 +939,8 @@ export class AudioEngine {
       rightGain.connect(rightAnalyser);
       leftAnalyser.connect(merger, 0, 0);
       rightAnalyser.connect(merger, 0, 1);
+      merger.connect(monitor);
+      monitor.connect(context.destination);
       nodes.push(
         source,
         input,
@@ -908,6 +950,7 @@ export class AudioEngine {
         leftAnalyser,
         rightAnalyser,
         merger,
+        monitor,
       );
 
       const session: RecordSession = {
@@ -1029,8 +1072,6 @@ export class AudioEngine {
           channelCountMode: "explicit",
           channelInterpretation: "speakers",
         });
-        const mute = context.createGain();
-        mute.gain.value = 0;
         capture.port.onmessage = (event: MessageEvent) => {
           const data = event.data as Float32Array | undefined;
           if (!data || session.stopped || session.error) {
@@ -1048,14 +1089,16 @@ export class AudioEngine {
           session.workletFrames += data.length >> 1;
         };
         merger.connect(capture);
-        capture.connect(mute);
-        mute.connect(context.destination);
+        capture.connect(monitor);
         session.route = "wav";
         session.worklet = capture;
-        nodes.push(capture, mute);
+        nodes.push(capture);
       }
 
       session.startedAt = Date.now();
+      // Запуск MediaRecorder/AudioWorklet тоже может прервать контекст на iOS:
+      // просим resume повторно; recordVu() добьёт, если система ещё прервана.
+      this.resumeRecordContext(context);
       this.recordSession = session;
       this.recordMeter = [0, 0];
       this.recordMeterTime = 0;
@@ -1064,6 +1107,7 @@ export class AudioEngine {
         route: session.route,
         mime,
         sampleRate: context.sampleRate,
+        contextState: context.state,
       });
     } catch (error) {
       if (pendingRecorder) {
@@ -1248,6 +1292,9 @@ export class AudioEngine {
     if (!session || !this.context) {
       return [0, 0];
     }
+    // Если система снова прервала контекст (звонок, переключение маршрута),
+    // просим resume: без работающего контекста стрелки и регуляторы мертвы.
+    this.nudgeRecordContext(this.context);
     const now = this.context.currentTime;
     const dt =
       this.recordMeterTime === 0
