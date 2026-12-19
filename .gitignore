@@ -32,9 +32,10 @@ dist/
 # кодировкой: источник — GitHub, в git не храним.
 /gitlog.txt
 
-# Локальный остаток снятого с проекта окна vinyl_record_player (~63 МБ PSD):
-# код его не читает, в LFS ему тоже не место.
-assets/sprites/vinyl_record_player/
+# «Винил» Ноты-203: PNG-спрайты читает код и тесты (crates/wp-ui/src/tests/vinyl.rs),
+# поэтому они в git. А исходник vinyl_record_player.psd (~36 МБ) живёт только
+# локально — для tools/export_vinyl.py, по образцу nota_203.psd и kassettes.
+assets/sprites/vinyl_record_player/*.psd
 
 # OS files
 .DS_Store
