@@ -69,9 +69,11 @@ class FakeAudio extends EventTarget {
   }
 
   load(): void {
-    // Как настоящий элемент: перезагрузка src останавливает воспроизведение.
+    // Как настоящий элемент: перезагрузка src останавливает воспроизведение
+    // и снимает прежнюю ошибку.
     this.paused = true;
     this.ended = false;
+    this.error = null;
     this.currentTime = 0;
     this.readyState = 1;
     queueMicrotask(() => this.dispatchEvent(new Event("loadedmetadata")));
@@ -532,6 +534,126 @@ describe("фоновый тракт «Ноты»", () => {
     expect(foreground(engine).getAttribute("src")).toBeNull();
     expect(background(engine).getAttribute("src")).toBeNull();
     expect(engine.playing).toBe(false);
+  });
+});
+
+describe("залипший медиаэлемент: сбой чтения при целых байтах", () => {
+  /** Ошибка кодека так, как её отдаёт WebKit: свойство `error` и событие. */
+  function fail(audio: FakeAudio, code = 4): void {
+    audio.error = { code } as MediaError;
+    audio.dispatchEvent(new Event("error"));
+  }
+
+  it("повторный load() того же трека не перезагружает играющий элемент", () => {
+    const engine = new AudioEngine();
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+    fg.currentTime = 25;
+    const loads = vi.spyOn(fg, "load");
+
+    engine.load("blob:track-1", false);
+
+    expect(loads).not.toHaveBeenCalled();
+    expect(fg.paused).toBe(false);
+    expect(fg.currentTime).toBe(25);
+  });
+
+  it("ошибка активного элемента перезагружает его со сбросом src и с позиции", async () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+    fg.currentTime = 7;
+    const loads = vi.spyOn(fg, "load");
+
+    fail(fg);
+
+    // Сброс без нового blob-адреса: src снят, затем поставлен заново.
+    expect(loads).toHaveBeenCalledTimes(2);
+    expect(fg.getAttribute("src")).toBe("blob:track-1");
+    expect(errors).toHaveLength(0);
+    expect(
+      diagEntries().some((entry) => entry.msg.includes("элемент залип")),
+    ).toBe(true);
+    await flushMicrotasks();
+    expect(engine.playing).toBe(true);
+    expect(fg.currentTime).toBe(7);
+  });
+
+  it("вторая ошибка того же элемента уходит в onError: повтор ограничен", () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+
+    fail(fg);
+    fail(fg);
+
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as MediaError).code).toBe(4);
+  });
+
+  it("явный play() снова даёт одну попытку сброса", () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+    fail(fg);
+    fail(fg);
+    expect(errors).toHaveLength(1);
+
+    engine.play();
+    fail(fg);
+
+    // Кнопка Play — новый запрос пользователя: движок снова лечит элемент.
+    expect(errors).toHaveLength(1);
+    expect(fg.getAttribute("src")).toBe("blob:track-1");
+  });
+
+  it("ошибка неактивного элемента не сбрасывает звук переднего плана", () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    engine.load("blob:track-1", true);
+    const fg = foreground(engine);
+    fg.currentTime = 30;
+
+    fail(background(engine));
+
+    // Фоновый элемент в тени перезагрузит `startBackground`, а играющий звук
+    // не трогаем; ошибка остаётся видимой приложению.
+    expect(fg.paused).toBe(false);
+    expect(fg.currentTime).toBe(30);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("после сброса залипшего элемента декодер пробуется заново", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let decodes = 0;
+    context.decodeHandler = async () => {
+      decodes += 1;
+      if (decodes === 1) {
+        throw new Error("Load failed");
+      }
+      return { duration: 120 } as AudioBuffer;
+    };
+
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    expect(decodes).toBe(1);
+
+    fail(foreground(engine));
+    await flushMicrotasks();
+
+    // Отказ декодера не «залипает» на треке: новая загрузка пробует снова.
+    expect(decodes).toBe(2);
+    expect(engine.playing).toBe(true);
   });
 });
 

@@ -58,6 +58,11 @@ const BACKGROUND_METADATA_FALLBACK_MS = 700;
 /** Повторы `play()` фонового тракта, если iOS отклонила первый запуск. */
 const BACKGROUND_RETRY_LIMIT = 3;
 const BACKGROUND_RETRY_MS = 400;
+/** Сколько раз перезагружаем медиаэлемент, залипший с ошибкой на том же
+ * URL. Ошибка кодека на самом деле может быть сбоем WebKit: одна повторная
+ * загрузка со сбросом лечит его, а настоящий неподдерживаемый файл всё равно
+ * дойдёт до `onError` и журнала. */
+const MEDIA_RETRY_LIMIT = 1;
 
 // Баллистика метра VU — точный перенос `update_meter` из wp-audio/tone/dsp.rs:
 // RMS блока, шумовой порог −50 дБFS и экспоненциальные attack/release.
@@ -289,6 +294,8 @@ export class AudioEngine {
    * приостановить элемент при уходе в фон, а звук при этом нужно отдать
    * фоновому тракту. */
   private wantedPlay = false;
+  /** Сколько раз уже перезагружали залипший медиаэлемент на этом треке. */
+  private mediaRetries = 0;
   /** Сглаженные показания метра (линейный RMS 0..1), как `meter_l/r` в wp-audio. */
   private meter: [number, number] = [0, 0];
   private meterTime = 0;
@@ -369,6 +376,27 @@ export class AudioEngine {
           expected: this.currentUrl,
           background: audio === this.background,
         });
+        return;
+      }
+      // WebKit «залипает» на blob-ссылке: элемент отдаёт код 4 и больше не
+      // грузит тот же src, хотя байты в IndexedDB целы (журнал: «файл
+      // читается, формат не открылся»). Сброс элемента со сбросом src лечит
+      // такой сбой без новой blob-ссылки; повтор ограничен, чтобы настоящий
+      // неподдерживаемый файл дошёл до `onError`.
+      if (
+        this.currentUrl !== null &&
+        audio === this.activeElement &&
+        (mediaError.code === 3 || mediaError.code === 4) &&
+        this.mediaRetries < MEDIA_RETRY_LIMIT
+      ) {
+        this.mediaRetries += 1;
+        diagLog("warn", "звук: элемент залип — перезагрузка трека", {
+          code: mediaError.code,
+          attempt: this.mediaRetries,
+          background: audio === this.background,
+          url: this.currentUrl,
+        });
+        this.load(this.currentUrl, this.wantedPlay, undefined, true);
         return;
       }
       this.onError?.(mediaError);
@@ -606,13 +634,16 @@ export class AudioEngine {
   /** Загружает трек во оба элемента; `url` — blob-ссылка из библиотеки.
    * Пустой `url` сбрасывает деку: лента пуста или файл повреждён.
    * `name` — имя трека для журнала: по одним blob-ссылкам журнал не
-   * сопоставить с ошибками, и разбирать его приходится по uuid. */
-  load(url: string, autoplay: boolean, name?: string): void {
+   * сопоставить с ошибками, и разбирать его приходится по uuid.
+   * `force` — перезагрузить и тот же `url`: так лечится залипший в WebKit
+   * медиаэлемент, когда ссылка на месте, а внутри элемента уже ошибка. */
+  load(url: string, autoplay: boolean, name?: string, force = false): void {
     this.unlock();
     if (url === "") {
       // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
       if (this.currentUrl !== null) {
         this.currentUrl = null;
+        this.mediaRetries = 0;
         this.resetBufferState();
         for (const audio of [this.element, this.background]) {
           audio.removeAttribute("src");
@@ -625,19 +656,39 @@ export class AudioEngine {
       return;
     }
     let started = false;
-    if (this.currentUrl !== url) {
+    const sameUrl = this.currentUrl === url;
+    // Элемент мог залипнуть с ошибкой от прошлой загрузки (WebKit помнит её
+    // для того же src): тогда тот же URL перезагружается со сбросом. Просто
+    // повторный `load()` того же трека элемент не трогает — иначе
+    // перезагрузка обрывала бы уже идущее воспроизведение (перемотка).
+    const stale = sameUrl && (force || this.elementStale());
+    // Позиция для продолжения после перезагрузки залипшего элемента:
+    // ошибка кодека приходит на старте, но и посреди трека бывает.
+    const resumeAt = sameUrl ? this.currentTime : 0;
+    if (sameUrl && !stale) {
+      // Тот же трек и элемент здоров: оставляем загрузку как есть.
+    } else {
       this.currentUrl = url;
+      if (!sameUrl) {
+        this.mediaRetries = 0;
+      }
       this.resetBufferState();
       // Оба элемента грузят один и тот же трек. Фоновому хватает метаданных:
       // так при сворачивании позиция восстанавливается seek-ом сразу, ещё до
       // того, как iOS подвесит JavaScript вкладки, а не «дождётся событий».
       this.backgroundUrl = url;
       for (const audio of [this.element, this.background]) {
-        audio.src = url;
-        audio.load();
+        this.assignSource(audio, url);
+      }
+      if (sameUrl && resumeAt > 0 && !this.backgroundActive) {
+        // После перезагрузки элемента возвращаем звук на прежнее место:
+        // метаданные новых ещё не пришли, поэтому позиция ждёт их события.
+        this.fallbackTime = resumeAt;
+        this.bufferOffset = resumeAt;
+        this.foregroundPending = resumeAt;
       }
       if (this.backgroundActive) {
-        this.startBackground(0, autoplay);
+        this.startBackground(resumeAt, autoplay);
         started = true;
       } else {
         this.backgroundPending = null;
@@ -663,8 +714,37 @@ export class AudioEngine {
       this.ensureDecoded(this.currentUrl);
     }
     if (autoplay && !started) {
-      this.play();
+      // Не через `play()`: тот сбрасывает счётчик самолечения, а повтор после
+      // ошибки не должен выдавать себе новый запас попыток.
+      this.startPlayback();
     }
+  }
+
+  /**
+   * Активный элемент потерял источник или залип в ошибке. Такой элемент
+   * WebKit сам уже не перечитает: тот же `src` в нём не запускает новую
+   * загрузку, поэтому `load()` с тем же URL обязан сбросить его.
+   */
+  private elementStale(): boolean {
+    const audio = this.activeElement;
+    return (
+      audio.error !== null || audio.getAttribute("src") !== this.currentUrl
+    );
+  }
+
+  /**
+   * Ставит элементу источник. Новый адрес — обычная загрузка; тот же адрес
+   * (или элемент с ошибкой) сперва очищается: без `removeAttribute("src")`
+   * присвоение прежнего адреса в WebKit — no-op, и элемент остаётся с
+   * прежней ошибкой декодирования.
+   */
+  private assignSource(audio: HTMLAudioElement, url: string): void {
+    if (audio.getAttribute("src") === url || audio.error !== null) {
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    audio.src = url;
+    audio.load();
   }
 
   play(): void {
@@ -672,6 +752,15 @@ export class AudioEngine {
     if (this.currentUrl === null) {
       return;
     }
+    // Явный запуск приложением (кнопка Play): новая попытка сбросить
+    // залипший элемент, если предыдущая уже израсходована.
+    this.mediaRetries = 0;
+    this.startPlayback();
+  }
+
+  /** Запуск воспроизведения без сброса счётчика самолечения: им пользуется
+   * и `load()`, и `startBackground()`-повтор после ошибки. */
+  private startPlayback(): void {
     this.unlock();
     this.wantedPlay = true;
     this.backgroundRetries = 0;
@@ -782,9 +871,11 @@ export class AudioEngine {
     this.bufferRoute = false;
     this.bufferOffset = position;
     if (this.currentUrl !== null) {
-      if (this.element.getAttribute("src") !== this.currentUrl) {
-        this.element.src = this.currentUrl;
-        this.element.load();
+      if (
+        this.element.getAttribute("src") !== this.currentUrl ||
+        this.element.error !== null
+      ) {
+        this.assignSource(this.element, this.currentUrl);
       }
       this.applyRate();
       if (playing) {
@@ -1681,12 +1772,14 @@ export class AudioEngine {
     }
     const background = this.background;
     this.applyRate();
-    if (background.getAttribute("src") !== this.currentUrl) {
+    if (
+      background.getAttribute("src") !== this.currentUrl ||
+      background.error !== null
+    ) {
       this.backgroundUrl = this.currentUrl;
       const pending = { position, play };
       this.backgroundPending = pending;
-      background.src = this.currentUrl;
-      background.load();
+      this.assignSource(background, this.currentUrl);
       this.scheduleBackgroundFallback(pending);
       return;
     }

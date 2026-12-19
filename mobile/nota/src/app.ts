@@ -94,6 +94,11 @@ const VINYL_SCRATCH_STALL_MS = 120;
  * Паритет: `VINYL_SCRATCH_END_MARGIN` в `crates/wp-app/src/main.rs`. */
 const VINYL_SCRATCH_END_MARGIN = 0.01;
 
+/** Сколько раз на один выбор трека пересоздаём его blob-ссылку, если элемент
+ * отдал ошибку декодирования при читаемых байтах. Один раз лечит зависший
+ * WebKit; настоящий неподдерживаемый кодек дальше просто показывает причину. */
+const MEDIA_HEAL_ATTEMPTS = 1;
+
 /** Коды MediaError → человекочитаемая причина (для диагностики на iPhone). */
 const MEDIA_ERROR_REASONS: Record<number, string> = {
   1: "загрузка прервана",
@@ -202,6 +207,9 @@ export class NotaApp {
   /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
    * должна запускать его несколько раз одновременно. */
   private readonly recovering = new Map<string, Promise<boolean>>();
+  /** Сколько раз уже пересоздавали blob-ссылку трека после ошибки элемента
+   * при читаемых байтах (см. `healMediaUrl`). */
+  private readonly healing = new Map<string, number>();
   private readonly needle = [0, 0];
   private raf = 0;
   private lastFrame = 0;
@@ -327,13 +335,22 @@ export class NotaApp {
           header: health.header,
           code: mediaError?.code,
         });
+        // Байты целы — значит, завис сам медиаэлемент или его blob-ссылка
+        // (WebKit «забывает» содержимое ссылки, не потеряв данные). Даём
+        // треку новую ссылку из свежего чтения, прежде чем пугать кодеком.
+        if (await this.healMediaUrl(track)) {
+          return;
+        }
         this.showToast(
           `Звук не открылся: ${audioErrorMessage(mediaError ?? error)} — файл читается, вероятно, кодек. Журнал — в шторке`,
         );
         return;
       }
-      // NotSupportedError при читаемом файле — обычный отказ проигрывания:
-      // тост остаётся общим.
+      // NotSupportedError при читаемом файле — тот же залипший элемент:
+      // пробуем новую blob-ссылку, и только потом показываем общий тост.
+      if (await this.healMediaUrl(track)) {
+        return;
+      }
     }
     this.showToast(
       `Звук не открылся: ${audioErrorMessage(error)}. Подробности — в «Журнале»`,
@@ -378,6 +395,39 @@ export class NotaApp {
     this.showToast(
       `Трек «${track.name}» не читался — данные восстановлены из памяти`,
     );
+  }
+
+  /**
+   * Читаемый blob не открылся медиаэлементом. Перечитываем трек из IndexedDB
+   * и заменяем blob-ссылку — это то самое восстановление, которое на iPhone
+   * возвращает звук, но без тоста «данные повреждены». Попытка ограничена
+   * `MEDIA_HEAL_ATTEMPTS` на выбор трека, чтобы неподдерживаемый кодек не
+   * перечитывался по кругу. Возвращает true, когда звук перезапущен.
+   */
+  private async healMediaUrl(track: TrackRecord): Promise<boolean> {
+    const attempts = this.healing.get(track.id) ?? 0;
+    if (attempts >= MEDIA_HEAL_ATTEMPTS) {
+      return false;
+    }
+    this.healing.set(track.id, attempts + 1);
+    const { result: recovered, initiated } = await this.recoverTrack(track);
+    if (!recovered) {
+      return false;
+    }
+    if (!initiated) {
+      // Параллельный вызов уже перезагрузил деку с новой ссылкой.
+      return true;
+    }
+    const current = this.tracks[this.currentIndex];
+    if (current && current.id === track.id) {
+      this.engine.load(this.urlForCurrent(), this.isPlaying(), this.currentName());
+      diagLog("info", "звук: ссылка трека пересоздана", {
+        track: track.name,
+        id: track.id,
+        attempt: attempts + 1,
+      });
+    }
+    return true;
   }
 
   /**
@@ -1716,6 +1766,8 @@ export class NotaApp {
   // ── Лента ──────────────────────────────────────────────────────────────
 
   private async loadLibrary(): Promise<void> {
+    // Библиотека перечитана: счётчики самолечения прежних треков не нужны.
+    this.healing.clear();
     try {
       this.tracks = await listTracks();
     } catch (error) {
@@ -2025,6 +2077,8 @@ export class NotaApp {
     const length = this.tracks.length;
     const next = ((index % length) + length) % length;
     this.currentIndex = next;
+    // Новый выбор трека — новая попытка самолечения, если элемент снова залип.
+    this.healing.delete(this.tracks[next].id);
     try {
       localStorage.setItem(CURRENT_KEY, this.tracks[next].id);
     } catch {
@@ -2058,6 +2112,8 @@ export class NotaApp {
       );
       return;
     }
+    // Нажатие Play — новая попытка самолечения, если трек до этого не открылся.
+    this.healing.delete(this.tracks[this.currentIndex].id);
     this.engine.load(url, true, this.currentName());
     this.updateMediaSession();
     this.updatePlate();
