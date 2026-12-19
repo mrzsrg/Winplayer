@@ -19,6 +19,7 @@ import {
   VINYL_PREV_RESTART_SECS,
   VINYL_SCRATCH_R_INNER,
   VINYL_SCRATCH_R_OUTER,
+  VINYL_SCRATCH_RATE_MAX,
   VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_HOLD_STEP_SECS,
   VINYL_SEEK_SPEED_FACTOR,
@@ -36,6 +37,7 @@ import {
   vinylPrevTarget,
   vinylScratchAngle,
   vinylScratchHit,
+  vinylScratchRateStep,
   vinylSpinStep,
   vinylTargetSpeed,
   vinylVolumeLevel,
@@ -560,5 +562,36 @@ describe("скретч «винила» («диджейский» режим)", 
     expect(pivot[1] + VINYL_SCRATCH_R_OUTER).toBeLessThanOrEqual(
       disk.y + disk.h,
     );
+  });
+
+  it("скорость руки: производная позиции, сглаживание, разворот и предел", () => {
+    // Мобильное развитие (в Rust его нет): рука ведёт пластинку ровно 2× —
+    // сглаженная скорость выходит на темп руки.
+    let rate = 1;
+    const dt = 0.016;
+    for (let step = 1; step <= 30; step += 1) {
+      const previous = (step - 1) * 2 * dt;
+      rate = vinylScratchRateStep(rate, previous + 2 * dt, previous, dt);
+    }
+    expect(rate).toBeCloseTo(2, 1);
+    expect(rate).toBeLessThanOrEqual(VINYL_SCRATCH_RATE_MAX);
+
+    // Замершая рука: звук плавно останавливается и точно обнуляется.
+    for (let step = 0; step < 30; step += 1) {
+      rate = vinylScratchRateStep(rate, 1, 1, dt);
+    }
+    expect(rate).toBe(0);
+
+    // Разворот назад меняет знак скорости.
+    rate = vinylScratchRateStep(0, -0.5, 0, dt);
+    expect(rate).toBeLessThan(0);
+
+    // Мгновенный рывок упирается в предел, а не улетает за него.
+    const jerk = vinylScratchRateStep(0, 100, 0, dt);
+    expect(jerk).toBeGreaterThan(0);
+    expect(jerk).toBeLessThanOrEqual(VINYL_SCRATCH_RATE_MAX);
+
+    // Нулевой dt (два кадра с одной меткой) скорость не портит.
+    expect(vinylScratchRateStep(1.5, 10, 0, 0)).toBe(1.5);
   });
 });

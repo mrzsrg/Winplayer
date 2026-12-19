@@ -16,6 +16,12 @@
 //! фильтров первого порядка) поверх мерцания сети 100 Гц модулируют скорость
 //! шага угла менее чем на 0,6 % — метки бегут в разнобой без повторов, как
 //! у настоящей вертушки.
+//!
+//! Второе — оценка скорости руки для скретча (`vinylScratchRateStep` и
+//! `VINYL_SCRATCH_RATE_*`): на iPhone звук скретча ведётся переменным
+//! `playbackRate` буферного источника, поэтому скорость руки считается
+//! производной позиции по времени. Windows-версия по-прежнему шлёт только
+//! позицию шагами seek.
 
 import { TAU } from "./nota";
 
@@ -236,6 +242,56 @@ export function vinylScratchAngle(
   pivot: [number, number],
 ): number {
   return Math.atan2(point[1] - pivot[1], point[0] - pivot[0]);
+}
+
+/** Скретч «винила»: постоянная сглаживания скорости руки, с. Скорость руки
+ * — производная позиции звука по времени (секунд трека за секунду, 1× —
+ * обычное воспроизведение). Экспоненциальное сглаживание убирает дрожание
+ * 60-Гц указателя и даёт пластинке короткую инерцию при развороте. */
+export const VINYL_SCRATCH_RATE_TAU = 0.025;
+
+/** Скретч «винила»: предел скорости звука относительно 1× в обе стороны
+ * (быстрее руки диджей не крутит; заодно это бережёт буфер от перелёта). */
+export const VINYL_SCRATCH_RATE_MAX = 8.0;
+
+/** Скретч «винила»: порог нулевой скорости — ниже него рука считается
+ * замершей, чтобы звук не тянулся на остатках фильтра. */
+export const VINYL_SCRATCH_RATE_EPS = 0.02;
+
+/** Шаг оценки скорости руки для скретча: `rate` — прошлая сглаженная
+ * скорость, `position` и `previousPosition` — позиция звука (с) на текущем
+ * и прошлом кадре, `dt` — время между кадрами (с). Возвращает новую скорость
+ * (секунд трека за секунду, знак — направление). Мобильное развитие: на iOS
+ * звук ведётся переменным `playbackRate` буфера, Rust-версия шлёт только
+ * позицию. */
+export function vinylScratchRateStep(
+  rate: number,
+  position: number,
+  previousPosition: number,
+  dt: number,
+): number {
+  if (!(dt > 0.0005)) {
+    return rate;
+  }
+  const raw = Math.min(
+    VINYL_SCRATCH_RATE_MAX,
+    Math.max(
+      -VINYL_SCRATCH_RATE_MAX,
+      (position - previousPosition) / dt,
+    ),
+  );
+  const blend = 1.0 - Math.exp(-dt / VINYL_SCRATCH_RATE_TAU);
+  let next = rate + (raw - rate) * blend;
+  if (
+    Math.abs(raw) < VINYL_SCRATCH_RATE_EPS &&
+    Math.abs(next) < VINYL_SCRATCH_RATE_EPS
+  ) {
+    next = 0.0;
+  }
+  return Math.min(
+    VINYL_SCRATCH_RATE_MAX,
+    Math.max(-VINYL_SCRATCH_RATE_MAX, next),
+  );
 }
 
 /** Целевая угловая скорость пластинки (рад/с). Перемотка гонит диск до

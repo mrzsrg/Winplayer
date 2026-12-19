@@ -23,11 +23,13 @@ import {
 } from "./vinyl-ui";
 import {
   VINYL_DISK_SPEED,
+  VINYL_SCRATCH_RATE_MAX,
   VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_SPEED_FACTOR,
   VINYL_SEEK_TIMELINE_SPEED,
   VinylMechanics,
   vinylPrevTarget,
+  vinylScratchRateStep,
   type VinylPlayback,
 } from "./vinyl";
 import { WindowCarousel } from "./windows";
@@ -76,13 +78,16 @@ const CURRENT_KEY = "nota203.current";
 const VISITED_KEY = "nota203.visited";
 
 /** Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
- * в руке. Движок делает seek этой частотой — звук следует за рукой;
- * между seek'ами плеер доигрывает текущий кусок на 1×. Паритет:
+ * в руке. На iOS звук тянется за рукой переменной скоростью буферного
+ * источника (`setScratchRate`), поэтому seek лишь уточняет позицию и
+ * закрепляет столл; без готового буфера и на остальных платформах позиция
+ * по-прежнему доводится seek'ами, как в Windows. Паритет по позиции:
  * `VINYL_SCRATCH_SEEK_INTERVAL` в `crates/wp-app/src/main.rs`. */
 const VINYL_SCRATCH_SEEK_MS = 25;
 /** Скретч «винила»: рука замерла дольше этого — позиция закрепляется
- * (столл): один seek и без повторов, пока рука снова не тронется. Паритет:
- * `VINYL_SCRATCH_STALL_DELAY` в `crates/wp-app/src/main.rs`. */
+ * (столл): один seek и без повторов, пока рука снова не тронется. На iOS
+ * столл — это ещё и скорость звука 0: пластинка замирает на месте.
+ * Паритет: `VINYL_SCRATCH_STALL_DELAY` в `crates/wp-app/src/main.rs`. */
 const VINYL_SCRATCH_STALL_MS = 120;
 /** Скретч «винила»: отступ от конца ленты, чтобы дотягивание руки до самого
  * конца не обрывало трек посреди скретча — конец придёт после отпускания.
@@ -120,8 +125,10 @@ interface Settings {
 }
 
 /** Состояние пластинки «винила» в руке («диджейский» скретч): угол диска и
- * позиция звука следуют за пальцем. Паритет: `VinylScratch` в
- * `crates/wp-app/src/main.rs`. */
+ * позиция звука следуют за пальцем. Паритет позиции: `VinylScratch` в
+ * `crates/wp-app/src/main.rs`; оценка скорости руки (`rate`, `lastTick`,
+ * `lastTickPosition`) — мобильное развитие: на iOS скорость становится
+ * `playbackRate` буферного источника, поэтому звук не ступеньками seek'ов. */
 interface VinylScratchState {
   /** Угол пальца в момент захвата (рад): точка отсчёта для развёртки. */
   lastAngle: number;
@@ -148,6 +155,13 @@ interface VinylScratchState {
   /** Столл уже отправлен: замершая рука закрепляется одним seek'ом и не
    * досылается каждый кадр (на iOS seek перезапускает буферный источник). */
   stalled: boolean;
+  /** Сглаженная скорость руки (секунд трека за секунду, знак — направление):
+   * каждый кадр уходит в движок (`setScratchRate`). */
+  rate: number;
+  /** Момент прошлого тика скорости (performance.now, мс) и позиция звука на
+   * нём (с): по ним считается производная позиции. */
+  lastTick: number;
+  lastTickPosition: number;
 }
 
 export class NotaApp {
@@ -1290,6 +1304,7 @@ export class NotaApp {
       return false;
     }
     const position = this.engine.currentTime;
+    const now = performance.now();
     this.vinylScratch = {
       lastAngle: angle,
       accumulated: 0,
@@ -1297,14 +1312,24 @@ export class NotaApp {
       basePosition: position,
       pending: position,
       lastSent: position,
-      lastMove: performance.now(),
-      lastSeek: performance.now(),
+      lastMove: now,
+      lastSeek: now,
       stalled: false,
+      // Пластинка «идёт» с обычного темпа: до первой команды скорости звук
+      // входит в скретч без рывка.
+      rate: clamp(
+        this.engine.playbackRate,
+        -VINYL_SCRATCH_RATE_MAX,
+        VINYL_SCRATCH_RATE_MAX,
+      ),
+      lastTick: now,
+      lastTickPosition: position,
     };
     this.vinylMech.scratchBegin();
-    // На iOS позиция скретча уходит буферным источником (см. движок):
-    // запускаем декодирование трека, пока рука ещё берёт пластинку.
-    this.engine.setVinylScratch(true);
+    // На iOS звук скретча ведёт буферный источник переменной скоростью, а
+    // seek лишь уточняет позицию (см. движок); декодирование запускается,
+    // пока рука ещё берёт пластинку.
+    this.engine.setVinylScratch(true, position);
     this.kick();
     return true;
   }
@@ -1365,8 +1390,9 @@ export class NotaApp {
     }
     this.vinylScratch = null;
     this.vinylMech.scratchEnd();
-    // Флаг скретча снимаем до досылки: позиция уйдёт уже штатным путём
-    // (буферный маршрут активен — досылается через seekBuffer).
+    // Флаг скретча снимаем до досылки: движок «приклеит» учёт позиции к
+    // ещё звучащему буферу (если рука отпустила его рядом) и вернёт обычный
+    // темп без перезапуска-щелчка; далёкая позиция уйдёт штатным seek'ом.
     this.engine.setVinylScratch(false);
     if (seek) {
       this.engine.seek(scratch.pending);
@@ -1374,11 +1400,13 @@ export class NotaApp {
     this.kick();
   }
 
-  /** Тик скретча (из кадра): досылает позицию в аудиодвижок с троттлингом,
-   * а при замершей руке закрепляет её одним seek'ом (столл). Если
-   * предусловия захвата потеряны (стоп, обесточивание, тонарм уехал),
-   * отпускает пластинку. Паритет: `tick_vinyl_scratch` в
-   * `crates/wp-app/src/vinyl.rs`. */
+  /** Тик скретча (из кадра): оценивает скорость руки и шлёт её в движок
+   * каждый кадр (на iOS звук тянется за пальцем переменной скоростью
+   * буфера), досылает позицию с троттлингом, а при замершей руке закрепляет
+   * её одним seek'ом (столл). Если предусловия захвата потеряны (стоп,
+   * обесточивание, тонарм уехал), отпускает пластинку. Паритет позиции:
+   * `tick_vinyl_scratch` в `crates/wp-app/src/vinyl.rs`; скорость руки —
+   * мобильное развитие (в Rust её нет). */
   private tickVinylScratch(now: number): void {
     const scratch = this.vinylScratch;
     if (scratch === null) {
@@ -1397,10 +1425,23 @@ export class NotaApp {
       this.onVinylScratchEnd(this.state.transport !== "none");
       return;
     }
+    // Скорость руки — производная позиции звука по времени (секунд трека
+    // за секунду): сглаженная, она каждый кадр уходит в движок и на iOS
+    // становится playbackRate буферного источника. Замершая рука плавно
+    // сводит скорость в 0 — пластинка замирает без seek'ов.
+    const dt = Math.min(0.05, Math.max(0, (now - scratch.lastTick) / 1000));
+    scratch.rate = vinylScratchRateStep(
+      scratch.rate,
+      scratch.pending,
+      scratch.lastTickPosition,
+      dt,
+    );
+    scratch.lastTick = now;
+    scratch.lastTickPosition = scratch.pending;
+    this.engine.setScratchRate(scratch.rate);
     // Позиция уходит в движок не чаще VINYL_SCRATCH_SEEK_MS: и при движении
-    // руки (звук следует за ней), и при столле — но столл закрепляется одним
-    // seek'ом: на iOS каждый seek перезапускает буферный источник, и
-    // повторять его каждый кадр незачем.
+    // руки (уточняет позицию буфера и работает seek'ом без буфера), и при
+    // столле — но столл закрепляется одним seek'ом и скоростью 0.
     const moved = scratch.pending !== scratch.lastSent;
     const idle = now - scratch.lastMove >= VINYL_SCRATCH_STALL_MS;
     const due = now - scratch.lastSeek >= VINYL_SCRATCH_SEEK_MS;

@@ -113,10 +113,15 @@ class FakeNode {
 class FakeParam {
   value = 1;
   targets: number[] = [];
+  minValue = -3.4028235e38;
 
   setTargetAtTime(value: number): void {
     this.value = value;
     this.targets.push(value);
+  }
+
+  cancelScheduledValues(): void {
+    // В подделке автоматизация мгновенная: снимать нечего.
   }
 }
 
@@ -140,7 +145,7 @@ class FakeDynamicsCompressorNode extends FakeNode {
 
 class FakeBufferSourceNode extends FakeNode {
   buffer: AudioBuffer | null = null;
-  playbackRate = { value: 1 };
+  playbackRate = new FakeParam();
   onended: (() => void) | null = null;
   started: { when: number; offset: number } | null = null;
   stopped = false;
@@ -235,6 +240,9 @@ class FakeAudioContext {
   compressors: FakeDynamicsCompressorNode[] = [];
   analysers: FakeAnalyserNode[] = [];
   bufferSources: FakeBufferSourceNode[] = [];
+  /** Нижняя граница `playbackRate.minValue` у создаваемых источников:
+   * старые сборки WebKit не умели отрицательную скорость (0). */
+  playbackRateMin = -3.4028235e38;
   decodeHandler: ((data: ArrayBuffer) => Promise<AudioBuffer>) | null = null;
 
   constructor(_options?: unknown) {
@@ -285,6 +293,7 @@ class FakeAudioContext {
 
   createBufferSource(): FakeBufferSourceNode {
     const source = new FakeBufferSourceNode();
+    source.playbackRate.minValue = this.playbackRateMin;
     this.bufferSources.push(source);
     return source;
   }
@@ -1021,3 +1030,180 @@ describe("журнал загрузки трека", () => {
     expect(loaded[0].data?.name).toBe("");
   });
 });
+
+describe("iOS: скретч «винила» переменной скоростью буфера", () => {
+  it("ведёт тот же буфер скоростью руки и не перезапускает его на seek", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    engine.setVinylMode(true);
+    foreground(engine).currentTime = 10;
+
+    // Рука берёт пластинку на 10-й секунде: звук переезжает на буфер.
+    engine.setVinylScratch(true, 10);
+    expect(context.bufferSources).toHaveLength(1);
+    const source = context.bufferSources[0];
+    expect(source.started?.offset).toBeCloseTo(10, 10);
+    expect(source.playbackRate.value).toBeCloseTo(1, 10);
+    expect(foreground(engine).paused).toBe(true);
+    expect(foreground(engine).playbackRate).toBe(1);
+    expect(engine.playing).toBe(true);
+
+    // Палец погнал вперёд: звук идёт скоростью 2× того же источника.
+    engine.setScratchRate(2);
+    expect(source.playbackRate.value).toBeCloseTo(2, 10);
+    context.currentTime = 1;
+    // Тик досылки позиции лишь уточняет учёт — источник не перезапущен.
+    engine.seek(12);
+    expect(context.bufferSources).toHaveLength(1);
+    expect(source.stopped).toBe(false);
+    expect(engine.currentTime).toBeCloseTo(12, 10);
+
+    // Разворот назад: знак скорости разворачивает чтение буфера.
+    engine.setScratchRate(-1.5);
+    expect(source.playbackRate.value).toBeCloseTo(-1.5, 10);
+    context.currentTime = 3;
+    engine.seek(9);
+    expect(context.bufferSources).toHaveLength(1);
+    expect(engine.currentTime).toBeCloseTo(9, 10);
+
+    // Рука замерла: скорость 0, звук стоит на месте, источник жив.
+    engine.setScratchRate(0);
+    expect(source.playbackRate.value).toBe(0);
+    context.currentTime = 4;
+    expect(engine.currentTime).toBeCloseTo(9, 10);
+
+    // Отпустила рядом с позицией источника: тот же буфер едет дальше с 1×,
+    // без перезапуска-щелчка.
+    engine.setVinylScratch(false);
+    engine.seek(9.05);
+    expect(context.bufferSources).toHaveLength(1);
+    expect(source.stopped).toBe(false);
+    expect(source.playbackRate.value).toBeCloseTo(1, 10);
+    expect(engine.playing).toBe(true);
+    expect(engine.playbackRate).toBeCloseTo(1, 10);
+    context.currentTime = 5;
+    expect(engine.currentTime).toBeCloseTo(10.05, 10);
+
+    // Далёкий seek в обычном режиме по-прежнему перезапускает буфер.
+    engine.currentTime = 60;
+    expect(source.stopped).toBe(true);
+    expect(context.bufferSources).toHaveLength(2);
+    expect(context.bufferSources[1].started?.offset).toBeCloseTo(60, 10);
+  });
+
+  it("ждёт декодер: буфер подхватывает руку, как только готов", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let releaseDecode!: (buffer: AudioBuffer) => void;
+    context.decodeHandler = () =>
+      new Promise<AudioBuffer>((resolve) => {
+        releaseDecode = resolve;
+      });
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    foreground(engine).currentTime = 5;
+
+    engine.setVinylScratch(true, 5);
+    engine.setScratchRate(2);
+    // Буфера ещё нет: элемент играет на 1×, скорость запомнена.
+    expect(context.bufferSources).toHaveLength(0);
+    expect(foreground(engine).paused).toBe(false);
+    expect(foreground(engine).playbackRate).toBe(1);
+
+    releaseDecode({ duration: 120 } as AudioBuffer);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    const source = context.bufferSources[0];
+    expect(source.started?.offset).toBeCloseTo(5, 10);
+    expect(source.playbackRate.value).toBeCloseTo(2, 10);
+    expect(foreground(engine).paused).toBe(true);
+    expect(foreground(engine).playbackRate).toBe(1);
+    expect(engine.playing).toBe(true);
+  });
+
+  it("без обратной скорости в WebKit назад не пускает (скорость 0)", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.playbackRateMin = 0;
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    engine.setVinylMode(true);
+    foreground(engine).currentTime = 10;
+
+    engine.setVinylScratch(true, 10);
+    const source = context.bufferSources[0];
+    engine.setScratchRate(2);
+    expect(source.playbackRate.value).toBeCloseTo(2, 10);
+    engine.setScratchRate(-3);
+    expect(source.playbackRate.value).toBe(0);
+    context.currentTime = 1;
+    // Учёт позиции не уезжает назад вместе с «замершей» пластинкой.
+    expect(engine.currentTime).toBeCloseTo(10, 10);
+  });
+
+  it("у кромки буфера душит скорость, а onended посреди скретча не кончает трек", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    let ended = 0;
+    engine.onEnded = () => {
+      ended += 1;
+    };
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    engine.setVinylMode(true);
+    foreground(engine).currentTime = 119.99;
+
+    engine.setVinylScratch(true, 119.99);
+    const source = context.bufferSources[0];
+    // Источник стартует с позиции руки (не с нуля), чуть не доезжая кромки.
+    expect(source.started?.offset).toBeCloseTo(119.98, 10);
+    expect(source.playbackRate.value).toBeCloseTo(0.5, 5);
+    engine.setScratchRate(4);
+    expect(source.playbackRate.value).toBeCloseTo(0.5, 5);
+
+    // Даже если источник всё же завершился, скретч не конец трека.
+    source.onended?.();
+    expect(ended).toBe(0);
+    expect(engine.playing).toBe(false);
+    engine.setScratchRate(1);
+    expect(context.bufferSources).toHaveLength(2);
+    expect(context.bufferSources[1].started?.offset).toBeCloseTo(119.98, 10);
+    expect(engine.playing).toBe(true);
+    expect(ended).toBe(0);
+  });
+
+  it("без буфера скретч по-прежнему двигает элемент seek'ом", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.decodeHandler = async () => {
+      throw new Error("decoder failed");
+    };
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    engine.setVinylMode(true);
+    foreground(engine).currentTime = 10;
+
+    engine.setVinylScratch(true, 10);
+    engine.setScratchRate(-2);
+    engine.seek(8);
+    expect(context.bufferSources).toHaveLength(0);
+    expect(foreground(engine).playbackRate).toBe(1);
+    expect(foreground(engine).currentTime).toBeCloseTo(8, 10);
+  });
+});
+

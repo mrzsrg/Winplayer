@@ -23,8 +23,16 @@
 //! подключённый к тому же фильтру СШП и тракту VU. Пока буфер декодируется
 //! или трек слишком длинный для памяти, элемент продолжает звучать на 1×,
 //! так что регулировка строуба не обрывает звук.
+//!
+//! Скретч «винила» на iOS ведёт тот же буферный источник, но не seek'ами:
+//! его `playbackRate` плавно уходит в знаковую скорость руки (0 — пластинка
+//! замерла, минус — назад), поэтому звук тянется за пальцем без ступенек.
+//! Отрицательная скорость есть не во всех сборках WebKit — если
+//! `AudioParam.minValue >= 0`, назад источник не пускается (скорость
+//! зажимается в 0), а без готового буфера остаётся прежний seek по позиции.
 
 import { describeError, diagLog } from "./diag";
+import { VINYL_SCRATCH_RATE_MAX } from "./vinyl";
 
 export type EffectName =
   | "pressed"
@@ -95,6 +103,21 @@ const REWIND_LOOP_COPIES = 8;
  * трек продолжит играть на 1× обычным элементом без обрыва звука. */
 const BUFFER_MAX_SECONDS = 10 * 60;
 const BUFFER_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Скретч «винила»: сглаживание `playbackRate` буфера, с. Сигнал скорости
+ * приходит каждый кадр (≈60 Гц); экспонента сглаживает ступеньки команд,
+ * чтобы WebKit не перестраивал скорость рывками на быстрых движениях. */
+const SCRATCH_RATE_SMOOTHING = 0.012;
+/** Скретч «винила»: запас у краёв буфера, с. У самой кромки скорость руки
+ * душится, чтобы источник не доехал до конца (или нуля) и `onended` не
+ * оборвал воспроизведение посреди скретча. */
+const SCRATCH_EDGE_MARGIN = 0.005;
+/** Скретч «винила»: за сколько секунд до кромки буфера скорость начинает
+ * душиться (≈два кадра). */
+const SCRATCH_EDGE_HORIZON = 0.03;
+/** Скретч «винила»: допустимое расхождение позиции при «склейке» после
+ * отпускания, с. Если рука ушла дальше, источник перезапускается точно. */
+const SCRATCH_RELEASE_GLUE_SECONDS = 0.25;
 
 /** iPhone/iPad (включая iPadOS в режиме настольного UA). */
 function isIosWebKit(): boolean {
@@ -218,10 +241,20 @@ export class AudioEngine {
   /** Ускорение живой перемотки «винила»: 10× на удержании NEXT, 1 — обычный
    * темп. Умножается на базовый темп (`pitch` в винил-режиме). */
   private seekBoost = 1;
-  /** Идёт скретч «винила» (палец на бороздках). На iOS позиция в это время
-   * уходит перезапуском буферного источника: seek графового медиаэлемента
-   * WebKit не озвучивает (см. заголовок файла). */
+  /** Идёт скретч «винила» (палец на бороздках): на iOS звук ведёт буферный
+   * источник переменной скоростью (см. `setScratchRate`), а seek лишь
+   * запоминает позицию. */
   private vinylScratchActive = false;
+  /** Скорость скретча относительно 1× (секунд трека за секунду, знак —
+   * направление): её шлёт приложение каждый кадр, пока палец на бороздках. */
+  private scratchRate = 0;
+  /** Звук скретча уже ведёт буферный источник (переменный playbackRate). */
+  private scratchDriven = false;
+  /** Позиция в руке (с): уходит в буфер, когда он станет готов. */
+  private scratchPosition = 0;
+  /** Пластинку только что отпустили: первый seek после скретча не
+   * перезапускает источник, а «приклеивает» учёт позиции к руке. */
+  private scratchRelease = false;
   /** Общая громкость: одна на оба плеера (бегунок на «виниле»). */
   private masterVolume = 1;
   private currentUrl: string | null = null;
@@ -541,26 +574,32 @@ export class AudioEngine {
       this.setPosition(this.element, position);
       return;
     }
-    // Скретч «винила» на iOS: позиция уходит перезапуском буферного
-    // источника. Seek графового медиаэлемента (element.currentTime) WebKit
-    // на iPhone не озвучивает — звук либо замирает, либо пропадает, — а
-    // перезапуск буфера с новой позиции и есть слышимое «туда-обратно».
+    // Скретч «винила» на iOS: звук уже идёт за рукой переменной скоростью
+    // буфера (см. `setScratchRate`), поэтому seek здесь — только позиция для
+    // учёта: перезапуск источника на каждом тике и был бы «ступеньками».
     // Пока декодер не готов, позиция хотя бы пишется в элемент.
     if (this.iosPitchSafe && this.vinylScratchActive && this.wantedPlay) {
+      this.scratchPosition = position;
       if (this.canUseDecodedBuffer()) {
-        if (this.bufferRoute) {
-          this.seekBuffer(position);
-        } else {
-          this.playBufferAt(position);
+        if (!this.scratchDriven && this.enterScratchVoice()) {
+          this.applyScratchRate(this.scratchRate);
         }
         return;
       }
       this.ensureDecoded(this.currentUrl);
     }
     if (this.bufferRoute && this.canUseDecodedBuffer()) {
-      this.seekBuffer(position);
+      // После скретча источник ещё играет: если рука отпустила пластинку
+      // рядом с его фактической позицией, не перезапускаем (перезапуск —
+      // щелчок), а только синхронизируем учёт позиции и возвращаем темп.
+      const glued = this.scratchRelease && this.glueScratchRelease(position);
+      this.scratchRelease = false;
+      if (!glued) {
+        this.seekBuffer(position);
+      }
       return;
     }
+    this.scratchRelease = false;
     this.setPosition(this.element, position);
   }
 
@@ -688,6 +727,8 @@ export class AudioEngine {
       this.bufferRoute = false;
       this.bufferOffset = this.fallbackTime;
     }
+    this.scratchDriven = false;
+    this.scratchRelease = false;
     this.backgroundActive = true;
     this.foregroundPending = null;
     this.backgroundRetries = 0;
@@ -779,6 +820,8 @@ export class AudioEngine {
       this.stopBufferPlayback();
       this.setPosition(this.element, this.bufferOffset);
     }
+    this.scratchDriven = false;
+    this.scratchRelease = false;
     this.element.pause();
     // Отложенный запуск фона не должен «выстрелить» после паузы.
     if (this.backgroundPending) {
@@ -844,14 +887,75 @@ export class AudioEngine {
     }
   }
 
-  /** Идёт скретч «винила» (палец на бороздках). На iOS позиция в это время
-   * перезапускает буферный источник (см. `set currentTime`), а здесь
-   * запускается декодирование, чтобы буфер был готов к движению руки. */
-  setVinylScratch(active: boolean): void {
+  /** Идёт скретч «винила» (палец на бороздках). На iOS звук ведёт буферный
+   * источник: `playbackRate` тянется за скоростью руки (`setScratchRate`), а
+   * сам источник не перезапускается, пока рука не отпустит пластинку.
+   * `position` — позиция под пальцем в момент захвата: с неё подхватывается
+   * звук, если декодер уже готов. Пока буфера нет, запускается декодирование,
+   * чтобы источник подхватил скретч, как только трек декодируется. */
+  setVinylScratch(active: boolean, position?: number): void {
     this.vinylScratchActive = active;
     if (active) {
+      this.scratchRelease = false;
+      const anchor = position ?? this.currentTime;
+      this.scratchPosition = Number.isFinite(anchor) ? Math.max(0, anchor) : 0;
+      // До первой команды скорости пластинка едет с обычного темпа — звук
+      // входит в скретч без рывка.
+      this.scratchRate = this.clampScratchRate(this.targetRate());
       this.ensureDecoded(this.currentUrl);
+      if (
+        this.iosPitchSafe &&
+        this.context &&
+        this.wantedPlay &&
+        !this.backgroundActive &&
+        this.canUseDecodedBuffer() &&
+        this.enterScratchVoice()
+      ) {
+        this.applyScratchRate(this.scratchRate);
+      }
+      return;
     }
+    if (this.scratchDriven) {
+      this.scratchDriven = false;
+      this.scratchRelease = true;
+    }
+    this.scratchRate = 0;
+  }
+
+  /** Скорость руки во время скретча «винила»: секунд трека за секунду
+   * относительно 1×, знак — направление (минус — назад), 0 — пластинка
+   * замерла. Приложение шлёт её каждый кадр. На iOS скорость становится
+   * `playbackRate` буферного источника, поэтому звук тянется за пальцем без
+   * seek'ов; на остальных платформах и без готового буфера позицию, как и
+   * раньше, доводит `seek` (см. `set currentTime`). */
+  setScratchRate(rate: number): void {
+    const value = this.clampScratchRate(rate);
+    this.scratchRate = value;
+    if (
+      !this.vinylScratchActive ||
+      !this.iosPitchSafe ||
+      !this.wantedPlay ||
+      this.backgroundActive
+    ) {
+      return;
+    }
+    if (!this.canUseDecodedBuffer()) {
+      this.ensureDecoded(this.currentUrl);
+      return;
+    }
+    if (this.enterScratchVoice()) {
+      this.applyScratchRate(value);
+    }
+  }
+
+  private clampScratchRate(rate: number): number {
+    if (!Number.isFinite(rate)) {
+      return 0;
+    }
+    return Math.min(
+      VINYL_SCRATCH_RATE_MAX,
+      Math.max(-VINYL_SCRATCH_RATE_MAX, rate),
+    );
   }
 
   /** Множитель темпа от строуба «винила» (1.0 — норма). */
@@ -1744,6 +1848,18 @@ export class AudioEngine {
       if (this.backgroundActive) {
         return;
       }
+      if (this.vinylScratchActive && this.wantedPlay) {
+        // Скретч ведёт буфер скоростью руки: настройки темпа (строуб,
+        // перемотка) не должны перебивать её до отпускания пластинки.
+        if (this.canUseDecodedBuffer()) {
+          if (this.enterScratchVoice()) {
+            this.applyScratchRate(this.scratchRate);
+          }
+        } else {
+          this.ensureDecoded(this.currentUrl);
+        }
+        return;
+      }
       if (this.bufferRoute && this.canUseDecodedBuffer()) {
         this.updateBufferRate(rate);
         return;
@@ -1881,6 +1997,11 @@ export class AudioEngine {
     this.bufferRoute = false;
     this.bufferOffset = 0;
     this.bufferRate = 1;
+    this.vinylScratchActive = false;
+    this.scratchDriven = false;
+    this.scratchRelease = false;
+    this.scratchRate = 0;
+    this.scratchPosition = 0;
     this.decodeToken += 1;
     this.decodedUrl = null;
     this.decodedBuffer = null;
@@ -1933,6 +2054,8 @@ export class AudioEngine {
     const source = context.createBufferSource();
     source.buffer = buffer;
     const rate = this.targetRate();
+    // Свежий источник ещё без автоматизации: скорость ставим напрямую, а
+    // скретч потом сгладит её через setTargetAtTime (applyScratchRate).
     source.playbackRate.value = rate;
     source.connect(filter);
     source.onended = () => this.onBufferSourceEnded(source);
@@ -1945,6 +2068,111 @@ export class AudioEngine {
       Math.max(0, buffer.duration - 0.001),
     );
     source.start(0, offset);
+    return true;
+  }
+
+  /** Делает буферный источник голосом скретча: если буфер уже звучит —
+   * переиспользует его (никаких перезапусков на тиках), иначе запускает с
+   * позиции под пальцем, а не с нуля (даже у конца дорожки). */
+  private enterScratchVoice(): boolean {
+    const buffer = this.decodedBuffer;
+    if (!buffer) {
+      return false;
+    }
+    if (this.bufferRoute && this.bufferPlaying && this.bufferSource) {
+      this.scratchDriven = true;
+      return true;
+    }
+    const safe = Math.min(
+      Math.max(0, this.scratchPosition),
+      Math.max(0, buffer.duration - 0.02),
+    );
+    if (!this.playBufferAt(safe)) {
+      return false;
+    }
+    this.scratchDriven = true;
+    return true;
+  }
+
+  /** Ведёт буферный источник скоростью руки. У кромок буфера скорость
+   * душится, чтобы источник не доехал до конца и не оборвал скретч; если
+   * сборка WebKit не умеет отрицательный `playbackRate` (`minValue >= 0`),
+   * назад скорость не пускается — пластинка «замирает» на месте. */
+  private applyScratchRate(rate: number): void {
+    const source = this.bufferSource;
+    const buffer = this.decodedBuffer;
+    if (!source || !this.bufferPlaying || !buffer) {
+      return;
+    }
+    this.syncBufferPosition();
+    const position = this.bufferOffset;
+    let limited = rate;
+    if (limited < 0 && !this.canPlayBufferReverse(source)) {
+      limited = 0;
+    }
+    const startRoom = position - SCRATCH_EDGE_MARGIN;
+    const endRoom = buffer.duration - SCRATCH_EDGE_MARGIN - position;
+    if (limited > 0) {
+      limited = Math.min(limited, Math.max(0, endRoom) / SCRATCH_EDGE_HORIZON);
+    } else if (limited < 0) {
+      limited = Math.max(limited, -Math.max(0, startRoom) / SCRATCH_EDGE_HORIZON);
+    }
+    this.bufferRate = limited;
+    this.setBufferPlaybackRate(limited, SCRATCH_RATE_SMOOTHING);
+  }
+
+  /** Умеет ли эта сборка WebKit читать буфер назад: отрицательный
+   * `playbackRate` появился в свежей ветке main, поэтому судим по диапазону
+   * AudioParam, а не по версии браузера. */
+  private canPlayBufferReverse(source: AudioBufferSourceNode): boolean {
+    const param = source.playbackRate as AudioParam & { minValue?: number };
+    return typeof param.minValue === "number" && param.minValue < 0;
+  }
+
+  /** Ставит `playbackRate` источника: с экспоненциальным сглаживанием для
+   * скретча или мгновенно для обычной смены темпа. Автоматизацию всегда
+   * снимаем: иначе `setTargetAtTime` продолжит править скорость после
+   * возврата к обычному темпу. */
+  private setBufferPlaybackRate(rate: number, smoothing?: number): void {
+    const source = this.bufferSource;
+    if (!source) {
+      return;
+    }
+    const param = source.playbackRate;
+    const now = this.context?.currentTime ?? 0;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(now);
+    }
+    if (
+      smoothing !== undefined &&
+      typeof param.setTargetAtTime === "function"
+    ) {
+      param.setTargetAtTime(rate, now, smoothing);
+      return;
+    }
+    param.value = rate;
+  }
+
+  /** Возврат к обычному темпу после скретча без перезапуска источника: если
+   * буфер звучит и его позиция рядом с рукой, поправляем только якорь учёта
+   * и возвращаем темп (перезапуск был бы щелчком). Возвращает `false`, если
+   * расхождение велико — тогда нужен честный seek. */
+  private glueScratchRelease(position: number): boolean {
+    if (!this.bufferPlaying || !this.bufferSource) {
+      return false;
+    }
+    const current = this.bufferPositionNow();
+    if (Math.abs(current - position) > SCRATCH_RELEASE_GLUE_SECONDS) {
+      return false;
+    }
+    const clamped = Math.min(
+      Math.max(0, position),
+      this.decodedBuffer?.duration ?? position,
+    );
+    this.bufferOffset = clamped;
+    this.bufferStartedAt = this.context?.currentTime ?? 0;
+    this.setPosition(this.element, clamped);
+    this.updateBufferRate(this.targetRate());
     return true;
   }
 
@@ -2025,7 +2253,7 @@ export class AudioEngine {
     }
     this.bufferRate = rate;
     if (this.bufferSource) {
-      this.bufferSource.playbackRate.value = rate;
+      this.setBufferPlaybackRate(rate);
     }
   }
 
@@ -2037,13 +2265,22 @@ export class AudioEngine {
     if (!this.bufferPlaying) {
       return;
     }
+    const buffer = this.decodedBuffer;
     this.bufferPlaying = false;
     try {
       source.disconnect();
     } catch {
       // Уже отключён.
     }
-    this.bufferOffset = this.decodedBuffer?.duration ?? this.bufferPositionNow();
+    if (this.vinylScratchActive && this.wantedPlay) {
+      // Скретч не конец трека: если источник всё же доехал до кромки, на
+      // следующем кадре скорости `enterScratchVoice` запустит буфер заново с
+      // позиции руки, а плейлист не переключится.
+      this.bufferOffset = this.bufferRate >= 0 ? (buffer?.duration ?? 0) : 0;
+      this.scratchDriven = false;
+      return;
+    }
+    this.bufferOffset = buffer?.duration ?? this.bufferPositionNow();
     this.wantedPlay = false;
     if (this.backgroundActive) {
       return;
