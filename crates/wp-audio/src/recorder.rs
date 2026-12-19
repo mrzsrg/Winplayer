@@ -177,8 +177,8 @@ struct WavWriter {
 
 impl WavWriter {
     fn create(path: &Path, sample_rate: u32) -> Result<Self, String> {
-        let mut file =
-            File::create(path).map_err(|error| format!("не удалось создать файл записи: {error}"))?;
+        let mut file = File::create(path)
+            .map_err(|error| format!("не удалось создать файл записи: {error}"))?;
         file.write_all(&wav_header(sample_rate, 0))
             .map_err(|error| format!("не удалось записать заголовок WAV: {error}"))?;
         Ok(Self {
@@ -250,11 +250,11 @@ struct AacWriter {
 impl AacWriter {
     fn create(path: &Path, sample_rate: u32) -> Result<Self, String> {
         use windows::Win32::Media::MediaFoundation::{
-            IMFAttributes, IMFByteStream, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-            MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+            IMFAttributes, IMFByteStream, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+            MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
             MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFAudioFormat_AAC,
-            MFAudioFormat_PCM, MFMediaType_Audio, MFCreateMediaType, MFCreateSinkWriterFromURL,
+            MFAudioFormat_PCM, MFCreateMediaType, MFCreateSinkWriterFromURL, MFMediaType_Audio,
         };
         use windows::core::PCWSTR;
 
@@ -272,8 +272,8 @@ impl AacWriter {
         }
         .map_err(|error| format!("MFCreateSinkWriterFromURL: {error}"))?;
 
-        let output_type =
-            unsafe { MFCreateMediaType() }.map_err(|error| format!("MFCreateMediaType: {error}"))?;
+        let output_type = unsafe { MFCreateMediaType() }
+            .map_err(|error| format!("MFCreateMediaType: {error}"))?;
         unsafe {
             output_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
@@ -295,8 +295,8 @@ impl AacWriter {
         let stream_index = unsafe { writer.AddStream(&output_type) }
             .map_err(|error| format!("AddStream AAC: {error}"))?;
 
-        let input_type =
-            unsafe { MFCreateMediaType() }.map_err(|error| format!("MFCreateMediaType: {error}"))?;
+        let input_type = unsafe { MFCreateMediaType() }
+            .map_err(|error| format!("MFCreateMediaType: {error}"))?;
         unsafe {
             input_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
@@ -307,18 +307,17 @@ impl AacWriter {
                 .and_then(|_| input_type.SetUINT32(&MF_MT_AUDIO_CHANNEL_MASK, 3))
                 .and_then(|_| input_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4))
                 .and_then(|_| {
-                    input_type
-                        .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate.saturating_mul(4))
+                    input_type.SetUINT32(
+                        &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                        sample_rate.saturating_mul(4),
+                    )
                 })
         }
         .map_err(|error| format!("настройка типа PCM: {error}"))?;
 
-        unsafe {
-            writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>)
-        }
-        .map_err(|error| format!("SetInputMediaType AAC: {error}"))?;
-        unsafe { writer.BeginWriting() }
-            .map_err(|error| format!("BeginWriting AAC: {error}"))?;
+        unsafe { writer.SetInputMediaType(stream_index, &input_type, None::<&IMFAttributes>) }
+            .map_err(|error| format!("SetInputMediaType AAC: {error}"))?;
+        unsafe { writer.BeginWriting() }.map_err(|error| format!("BeginWriting AAC: {error}"))?;
 
         Ok(Self {
             writer,
@@ -339,9 +338,7 @@ impl AacWriter {
     }
 
     fn write_sample(&mut self, pcm: &[i16]) -> Result<(), String> {
-        use windows::Win32::Media::MediaFoundation::{
-            MFCreateMemoryBuffer, MFCreateSample,
-        };
+        use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
         let frames = (pcm.len() / 2) as u64;
         let bytes: usize = pcm.len() * 2;
         let buffer = unsafe { MFCreateMemoryBuffer(bytes as u32) }
@@ -352,12 +349,15 @@ impl AacWriter {
                 .Lock(&mut ptr, None, None)
                 .map_err(|error| format!("Lock: {error}"))?;
             std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, ptr, bytes);
-            buffer.Unlock().map_err(|error| format!("Unlock: {error}"))?;
+            buffer
+                .Unlock()
+                .map_err(|error| format!("Unlock: {error}"))?;
             buffer
                 .SetCurrentLength(bytes as u32)
                 .map_err(|error| format!("SetCurrentLength: {error}"))?;
         }
-        let sample = unsafe { MFCreateSample() }.map_err(|error| format!("MFCreateSample: {error}"))?;
+        let sample =
+            unsafe { MFCreateSample() }.map_err(|error| format!("MFCreateSample: {error}"))?;
         unsafe {
             sample
                 .AddBuffer(&buffer)
@@ -444,7 +444,8 @@ fn try_record(
     #[cfg(windows)]
     {
         let _com = mf_source::ComGuard::init();
-        let _mf = mf_source::MfGuard::new().map_err(|error| format!("Media Foundation: {error}"))?;
+        let _mf =
+            mf_source::MfGuard::new().map_err(|error| format!("Media Foundation: {error}"))?;
 
         fs::create_dir_all(dir)
             .map_err(|error| format!("не удалось создать папку записей: {error}"))?;
@@ -466,12 +467,7 @@ fn try_record(
         let m4a_part = part_path(&m4a_final);
         let (mut encoder, final_path, part_path, format_name) =
             match AacWriter::create(&m4a_part, sample_rate) {
-                Ok(writer) => (
-                    Encoder::Aac(writer),
-                    m4a_final,
-                    m4a_part,
-                    "M4A/AAC",
-                ),
+                Ok(writer) => (Encoder::Aac(writer), m4a_final, m4a_part, "M4A/AAC"),
                 Err(aac_error) => {
                     log::warn!("AAC unavailable ({aac_error}); falling back to WAV");
                     let _ = fs::remove_file(&m4a_part);
@@ -573,7 +569,11 @@ fn try_record(
             let _ = fs::remove_file(&part_path);
             return Err(error);
         }
-        if let Some(error) = stream_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(error) = stream_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             drop(encoder);
             let _ = fs::remove_file(&part_path);
             return Err(error);
@@ -698,10 +698,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes(header[32..34].try_into().unwrap()), 4);
         assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
         assert_eq!(&header[36..40], b"data");
-        assert_eq!(
-            u32::from_le_bytes(header[40..44].try_into().unwrap()),
-            400
-        );
+        assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), 400);
     }
 
     #[test]
@@ -715,10 +712,8 @@ mod tests {
 
     #[test]
     fn wav_writer_finalizes_data_size() {
-        let dir = std::env::temp_dir().join(format!(
-            "winplayer-recorder-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("winplayer-recorder-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("record.wav");
@@ -734,10 +729,7 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
         assert_eq!(i16::from_le_bytes(bytes[44..46].try_into().unwrap()), 1000);
-        assert_eq!(
-            i16::from_le_bytes(bytes[46..48].try_into().unwrap()),
-            -1000
-        );
+        assert_eq!(i16::from_le_bytes(bytes[46..48].try_into().unwrap()), -1000);
         let _ = fs::remove_dir_all(&dir);
     }
 }

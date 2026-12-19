@@ -120,7 +120,10 @@ impl App {
                 self.audio.pause();
                 self.set_playback_ui();
             }
-            show_message("WINPLAYER — запись", &format!("Не удалось записать: {error}"));
+            show_message(
+                "WINPLAYER — запись",
+                &format!("Не удалось записать: {error}"),
+            );
             return true;
         }
         let Some(path) = result.path else {
@@ -131,7 +134,10 @@ impl App {
                 self.audio.pause();
                 self.set_playback_ui();
             }
-            show_message("WINPLAYER — запись", &format!("Не удалось записать: {error}"));
+            show_message(
+                "WINPLAYER — запись",
+                &format!("Не удалось записать: {error}"),
+            );
             return true;
         };
         log::info!(
