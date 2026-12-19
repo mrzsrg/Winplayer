@@ -218,6 +218,10 @@ export class AudioEngine {
   /** Ускорение живой перемотки «винила»: 10× на удержании NEXT, 1 — обычный
    * темп. Умножается на базовый темп (`pitch` в винил-режиме). */
   private seekBoost = 1;
+  /** Идёт скретч «винила» (палец на бороздках). На iOS позиция в это время
+   * уходит перезапуском буферного источника: seek графового медиаэлемента
+   * WebKit не озвучивает (см. заголовок файла). */
+  private vinylScratchActive = false;
   /** Общая громкость: одна на оба плеера (бегунок на «виниле»). */
   private masterVolume = 1;
   private currentUrl: string | null = null;
@@ -537,6 +541,22 @@ export class AudioEngine {
       this.setPosition(this.element, position);
       return;
     }
+    // Скретч «винила» на iOS: позиция уходит перезапуском буферного
+    // источника. Seek графового медиаэлемента (element.currentTime) WebKit
+    // на iPhone не озвучивает — звук либо замирает, либо пропадает, — а
+    // перезапуск буфера с новой позиции и есть слышимое «туда-обратно».
+    // Пока декодер не готов, позиция хотя бы пишется в элемент.
+    if (this.iosPitchSafe && this.vinylScratchActive && this.wantedPlay) {
+      if (this.canUseDecodedBuffer()) {
+        if (this.bufferRoute) {
+          this.seekBuffer(position);
+        } else {
+          this.playBufferAt(position);
+        }
+        return;
+      }
+      this.ensureDecoded(this.currentUrl);
+    }
     if (this.bufferRoute && this.canUseDecodedBuffer()) {
       this.seekBuffer(position);
       return;
@@ -816,6 +836,22 @@ export class AudioEngine {
   setVinylMode(on: boolean): void {
     this.vinylMode = on;
     this.applyRate();
+    // Буфер для скретча и строуба декодируется заранее: к моменту, когда
+    // рука возьмёт пластинку, он уже готов и seek пойдёт буферным
+    // источником (на iOS seek графового элемента звука не даёт).
+    if (on) {
+      this.ensureDecoded(this.currentUrl);
+    }
+  }
+
+  /** Идёт скретч «винила» (палец на бороздках). На iOS позиция в это время
+   * перезапускает буферный источник (см. `set currentTime`), а здесь
+   * запускается декодирование, чтобы буфер был готов к движению руки. */
+  setVinylScratch(active: boolean): void {
+    this.vinylScratchActive = active;
+    if (active) {
+      this.ensureDecoded(this.currentUrl);
+    }
   }
 
   /** Множитель темпа от строуба «винила» (1.0 — норма). */

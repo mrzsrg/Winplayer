@@ -1302,6 +1302,9 @@ export class NotaApp {
       stalled: false,
     };
     this.vinylMech.scratchBegin();
+    // На iOS позиция скретча уходит буферным источником (см. движок):
+    // запускаем декодирование трека, пока рука ещё берёт пластинку.
+    this.engine.setVinylScratch(true);
     this.kick();
     return true;
   }
@@ -1362,6 +1365,9 @@ export class NotaApp {
     }
     this.vinylScratch = null;
     this.vinylMech.scratchEnd();
+    // Флаг скретча снимаем до досылки: позиция уйдёт уже штатным путём
+    // (буферный маршрут активен — досылается через seekBuffer).
+    this.engine.setVinylScratch(false);
     if (seek) {
       this.engine.seek(scratch.pending);
     }
