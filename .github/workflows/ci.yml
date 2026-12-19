@@ -42,13 +42,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: |
-          # Диагностика: на раннере lib-тесты wp-audio падали с
-          # STATUS_ACCESS_VIOLATION без имени теста (параллельный запуск).
-          # Последовательный прогон печатает имя каждого теста — имя,
-          # на котором процесс упал, укажет виновника. Временная мера.
-          cargo test -p wp-audio --lib -- --test-threads=1
-          cargo test --workspace --no-fail-fast
+        env:
+          # На раннере без аудиоустройства опрос WASAPI (cpal) ронял
+          # lib-тесты wp-audio с STATUS_ACCESS_VIOLATION; тесты звук не
+          # выводят, опрос им не нужен (см. default_output_rate).
+          WP_AUDIO_SKIP_PROBE: "1"
+        run: cargo test --workspace --no-fail-fast
 
   release:
     name: release build (Windows)

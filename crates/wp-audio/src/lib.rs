@@ -165,6 +165,16 @@ const EFFECT_OUTPUT_RETRY_MS: u64 = 15;
 /// открыть поток с другой частотой нельзя, поэтому источники приходится
 /// ресемплировать — см. модуль [`convert`].
 fn default_output_rate() -> Option<u32> {
+    // Тесты не выводят звук, а на CI-раннере без аудиоустройства опрос
+    // WASAPI ронял процесс тестов (STATUS_ACCESS_VIOLATION): cpal 0.15
+    // кэширует enumerator как process-wide static, а COM-инициализация
+    // thread-local, и повторный/межпоточный опрос попадает в COM-объект
+    // без живого апеллятамента. Частота выхода на результаты тестов не
+    // влияет (используется только при открытии потока), поэтому в тестах
+    // опрос пропускается. В продакшене переменная не выставляется.
+    if std::env::var_os("WP_AUDIO_SKIP_PROBE").is_some() {
+        return None;
+    }
     use cpal::traits::{DeviceTrait, HostTrait};
 
     let host = cpal::default_host();
