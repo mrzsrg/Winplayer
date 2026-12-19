@@ -354,17 +354,17 @@ describe("удержание NEXT/PREV и Prev на «виниле»", () => {
 });
 
 describe("раскладка vinyl-layout.json", () => {
-  it("полотно 2498×1940 и пять кнопок", () => {
-    expect(layout.design).toEqual([2498, 1940]);
+  it("полотно 2338×1940 и пять кнопок", () => {
+    expect(layout.design).toEqual([2338, 1940]);
     expect(layout.buttons).toHaveLength(5);
     const actions = layout.buttons.map((button) => button.action);
     expect(actions).toEqual(["power", "prev", "play", "next", "stop"]);
   });
 
   it("оси вращения: шпиндель, тонарм и строуб", () => {
-    expect(layout.pivots.disk).toEqual([1069, 937.5]);
+    expect(layout.pivots.disk).toEqual([953, 937.5]);
     expect(layout.pivots.tonarm[0]).toBeGreaterThan(1800);
-    expect(layout.pivots.strobe).toEqual([290, 1472]);
+    expect(layout.pivots.strobe).toEqual([174, 1472]);
   });
 
   it("все спрайты раскладки есть в public/sprites", async () => {

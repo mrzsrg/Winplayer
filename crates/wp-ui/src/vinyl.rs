@@ -6,39 +6,39 @@
 
 use super::*;
 
-/// Геометрия слоёв PSD (design-единицы, полотно 2498×1940).
-pub(crate) const VINYL_PLATTER: [f32; 4] = [252.0, 118.0, 1636.0, 1636.0];
+/// Геометрия слоёв PSD (design-единицы, полотно 2338×1940).
+pub(crate) const VINYL_PLATTER: [f32; 4] = [136.0, 118.0, 1636.0, 1636.0];
 /// Регулятор скорости (OFF/33/45) в левом нижнем углу панели: погашенный и
 /// подсвеченный варианты лежат в одном прямоугольнике. Рисуется под
 /// пластинкой — её край перекрывает часть синего свечения, как в PSD.
-pub(crate) const VINYL_SPEED_CONTROL: [f32; 4] = [191.0, 1274.0, 370.0, 302.0];
+pub(crate) const VINYL_SPEED_CONTROL: [f32; 4] = [75.0, 1274.0, 370.0, 302.0];
 /// Ручка регулятора строуба (pitch) над синим свечением: слой
 /// `stroboscop_control`. В PSD на ней напечатана дуга OFF…ON, поэтому ручка
 /// поворачивается целиком вокруг своего центра.
-pub(crate) const VINYL_STROBE_KNOB: [f32; 4] = [222.0, 1404.0, 136.0, 136.0];
+pub(crate) const VINYL_STROBE_KNOB: [f32; 4] = [106.0, 1404.0, 136.0, 136.0];
 /// Блик на ручке строуба (слой `блик_stroboscop_control`): веерообразное
 /// отражение света на металле. Рисуется ПОВЕРХ ручки и не поворачивается —
 /// при вращении ручки блик остаётся на месте, как настоящее отражение.
-pub(crate) const VINYL_STROBE_KNOB_GLINT: [f32; 4] = [221.0, 1402.0, 137.0, 136.0];
-pub(crate) const VINYL_DISK: [f32; 4] = [319.0, 188.0, 1500.0, 1484.0];
+pub(crate) const VINYL_STROBE_KNOB_GLINT: [f32; 4] = [105.0, 1402.0, 137.0, 136.0];
+pub(crate) const VINYL_DISK: [f32; 4] = [203.0, 188.0, 1500.0, 1484.0];
 /// Блик на пластинке (слой `блик_disk`): кольцевое отражение света с
 /// прозрачным отверстием под этикетку. Рисуется ПОВЕРХ диска и не
 /// поворачивается — при вращении пластинки блик остаётся на месте.
-pub(crate) const VINYL_DISK_GLINT: [f32; 4] = [319.0, 186.0, 1501.0, 1501.0];
-pub(crate) const VINYL_TRACK_TITLE: [f32; 4] = [881.0, 1024.0, 386.0, 129.0];
+pub(crate) const VINYL_DISK_GLINT: [f32; 4] = [203.0, 186.0, 1501.0, 1501.0];
+pub(crate) const VINYL_TRACK_TITLE: [f32; 4] = [765.0, 1024.0, 386.0, 129.0];
 
 /// Ось вращения пластинки — центр отверстия этикетки, общий для слоёв
 /// `disk` и `блик_disk`. Это не центр bbox [`VINYL_DISK`]: прозрачные поля и
 /// пыль в PSD смещают прямоугольник слоя, и вращение вокруг его центра давало
 /// бы заметное биение пластинки относительно шпинделя и неподвижного блика.
-pub(crate) const VINYL_DISK_PIVOT: [f32; 2] = [1069.0, 937.5];
-pub(crate) const VINYL_SPINDLE: [f32; 4] = [1044.0, 912.0, 46.0, 46.0];
-pub(crate) const VINYL_MECHANISM: [f32; 4] = [1731.0, 166.0, 662.0, 697.0];
-pub(crate) const VINYL_TONARM: [f32; 4] = [1775.0, 145.0, 411.0, 1653.0];
-pub(crate) const VINYL_UNDER_TONARM: [f32; 4] = [1885.0, 341.0, 321.0, 253.0];
-pub(crate) const VINYL_FIXATOR_OPEN: [f32; 4] = [2016.0, 734.0, 188.0, 53.0];
-pub(crate) const VINYL_FIXATOR_CLOSED: [f32; 4] = [2016.0, 734.0, 97.0, 53.0];
-pub(crate) const VINYL_VOLUME_THUMB: [f32; 4] = [2277.0, 1288.0, 95.0, 110.0];
+pub(crate) const VINYL_DISK_PIVOT: [f32; 2] = [953.0, 937.5];
+pub(crate) const VINYL_SPINDLE: [f32; 4] = [928.0, 912.0, 46.0, 46.0];
+pub(crate) const VINYL_MECHANISM: [f32; 4] = [1615.0, 166.0, 662.0, 697.0];
+pub(crate) const VINYL_TONARM: [f32; 4] = [1659.0, 145.0, 411.0, 1653.0];
+pub(crate) const VINYL_UNDER_TONARM: [f32; 4] = [1769.0, 341.0, 321.0, 253.0];
+pub(crate) const VINYL_FIXATOR_OPEN: [f32; 4] = [1900.0, 734.0, 188.0, 53.0];
+pub(crate) const VINYL_FIXATOR_CLOSED: [f32; 4] = [1900.0, 734.0, 97.0, 53.0];
+pub(crate) const VINYL_VOLUME_THUMB: [f32; 4] = [2161.0, 1288.0, 95.0, 110.0];
 
 /// Ось тонарма — центр блестящей шайбы на пластине `under_tonarm`.
 ///
@@ -46,7 +46,7 @@ pub(crate) const VINYL_VOLUME_THUMB: [f32; 4] = [2277.0, 1288.0, 95.0, 110.0];
 /// вокруг этой точки на [`VINYL_TONEARM_ON_ANGLE`], совпадает с маской
 /// `tonarm_on` (перекрытие почти полное, расхождение — только по кромке в
 /// один пиксель).
-pub(crate) const VINYL_TONEARM_PIVOT: [f32; 2] = [2079.25, 507.5];
+pub(crate) const VINYL_TONEARM_PIVOT: [f32; 2] = [1963.25, 507.5];
 
 /// Угол тонарма в положении «на пластинке»: поворот, переводящий штатную
 /// позу PSD (`tonarm_off`) в позу над пластинкой (`tonarm_on`).
@@ -107,7 +107,7 @@ pub(crate) const VINYL_VOL_TOP: f32 = 1200.0;
 pub(crate) const VINYL_VOL_BOTTOM: f32 = 1635.0;
 
 /// Зона захвата ползунка: утопленная панель шкалы с запасом по краям.
-pub(crate) const VINYL_VOL_ZONE: [f32; 4] = [2255.0, 1150.0, 140.0, 560.0];
+pub(crate) const VINYL_VOL_ZONE: [f32; 4] = [2139.0, 1150.0, 140.0, 560.0];
 
 /// Цвет названия трека на тёмно-синей площадке `track_title`: светлый,
 /// контрастный этикетке — как печать на новой пластинке.
@@ -207,35 +207,35 @@ pub(crate) fn vinyl_title_rect() -> [f32; 4] {
 /// предыдущий трек, play/pause, следующий и stop (со сбросом в конец).
 pub(crate) const VINYL_BUTTONS: [ButtonSpec; 5] = [
     ButtonSpec {
-        rect: [178.0, 1638.0, 135.0, 135.0],
+        rect: [62.0, 1638.0, 135.0, 135.0],
         normal: "vinyl_btn_power",
         hover: "vinyl_btn_power",
         pressed: "vinyl_btn_power_pressed",
         action: ButtonAction::Power,
     },
     ButtonSpec {
-        rect: [1654.0, 1801.0, 130.0, 47.0],
+        rect: [1538.0, 1801.0, 130.0, 47.0],
         normal: "vinyl_btn_prew",
         hover: "vinyl_btn_prew",
         pressed: "vinyl_btn_prew_pressed",
         action: ButtonAction::Previous,
     },
     ButtonSpec {
-        rect: [1848.0, 1801.0, 130.0, 47.0],
+        rect: [1732.0, 1801.0, 130.0, 47.0],
         normal: "vinyl_btn_play_pause",
         hover: "vinyl_btn_play_pause",
         pressed: "vinyl_btn_play_pause_pressed",
         action: ButtonAction::TogglePlayPause,
     },
     ButtonSpec {
-        rect: [2042.0, 1801.0, 130.0, 47.0],
+        rect: [1926.0, 1801.0, 130.0, 47.0],
         normal: "vinyl_btn_next",
         hover: "vinyl_btn_next",
         pressed: "vinyl_btn_next_pressed",
         action: ButtonAction::Next,
     },
     ButtonSpec {
-        rect: [2236.0, 1801.0, 130.0, 47.0],
+        rect: [2120.0, 1801.0, 130.0, 47.0],
         normal: "vinyl_btn_stop",
         hover: "vinyl_btn_stop",
         pressed: "vinyl_btn_stop_pressed",

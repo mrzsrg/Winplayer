@@ -53,8 +53,8 @@ impl WindowKind {
             Self::Kassette => [376.0, 252.0],
             // Полотно PSD «Нота-203» 2564×2656 / 5.
             Self::Nota => [512.8, 531.2],
-            // Полотно PSD «винила» 2498×1940 / DESIGN_SCALE.
-            Self::Vinyl => [624.5, 485.0],
+            // Полотно PSD «винила» 2338×1940 / DESIGN_SCALE.
+            Self::Vinyl => [584.5, 485.0],
         }
     }
 
@@ -96,7 +96,7 @@ impl WindowKind {
             // Непрозрачная часть полотна nota.psd после обрезки полей.
             Self::Nota => [2564.0, 2656.0],
             // Полотно PSD vinyl_record_player.psd целиком.
-            Self::Vinyl => [2498.0, 1940.0],
+            Self::Vinyl => [2338.0, 1940.0],
         }
     }
 }

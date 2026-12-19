@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ### Нота-203
 
+- **Обновлён `vinyl_record_player.psd`: подрезано левое поле и перерисованы
+  `vinyl_background` и `platter`.** Полотно после обрезки стало 2338×1940
+  (было 2498×1940): убрана пустая полоса слева, поэтому все слои и кнопки
+  сдвинуты на 116 design-единиц влево, а размеры не изменились. В фоне
+  приглушены напечатанные значки кнопок под `ON/OFF` и рядом с ним, опорный
+  диск `platter` перерисован в центре. Обновлены экспортёры
+  `tools/export_vinyl.py` и `tools/export_vinyl_web.py`, спрайты Windows и
+  PWA (`mobile/nota/public/sprites/vinyl_*`, `vinyl-layout.json`), раскладка
+  `crates/wp-ui/src/vinyl.rs` (все `draw-rect`, ось диска 953,937.5, ось
+  тонарма 1963.25,507.5, зона громкости 2139,1150),
+  `WindowKind::Vinyl::design_size`/`base_size` (2338×1940 → 584.5×485) и
+  `aspect-ratio` окна «винила» в `mobile/nota/src/style.css`. Exe и
+  `dist\winplayer` пересобраны.
+  Проверки — `cargo test --workspace`, `npm test` и `npm run build` в
+  `mobile/nota`.
 - **Новая иконка из `nota.png` для `.exe` и PWA.** `Winplayer.ico`
   (16/24/32/48/64/128/256) пересобран из корневого `nota.png`.
   `tools/export_nota_web.py` теперь берёт оттуда же иконки PWA 180/192/512:

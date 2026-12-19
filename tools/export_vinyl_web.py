@@ -35,14 +35,14 @@ TARGET_WIDTH = 1400
 ALPHA_THRESHOLD = 8  # как alpha_bounding_box в Rust
 
 # Полотно PSD «винил» (WindowKind::Vinyl.design_size() в wp-core).
-DESIGN = [2498.0, 1940.0]
+DESIGN = [2338.0, 1940.0]
 
 # Спрайты, которые ставятся на полотно окна по своему rect из vinyl.rs:
 # в JSON координата — уже место на полотне (rect слоя плюс alpha-bbox),
 # как FIXED_RECTS у «Ноты». Кнопки и бегунок живут внутри своих зон и
 # остаются с bbox-смещением.
 PLACED_SPRITES = {
-    "vinyl_background": [0.0, 0.0, 2498.0, 1940.0],
+    "vinyl_background": [0.0, 0.0, 2338.0, 1940.0],
     "vinyl_platter": "VINYL_PLATTER",
     "vinyl_disk": "VINYL_DISK",
     "vinyl_disk_glint": "VINYL_DISK_GLINT",
