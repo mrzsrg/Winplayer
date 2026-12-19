@@ -277,7 +277,7 @@ def export_icons() -> None:
     OUT_ICONS.mkdir(parents=True, exist_ok=True)
     source = Image.open(SPRITES / "nota_background.png").convert("RGBA")
     # Квадрат вокруг левой катушки: узнаваемый образ деки в маленьком размере.
-    center = (633, 682)
+    center = (633, 633)
     side = 1240
     box = (
         center[0] - side // 2,
@@ -294,7 +294,7 @@ def export_icons() -> None:
 def main() -> None:
     source = read_source()
     # Полотно PSD «Нота-203»: WindowKind::Nota.design_size() в wp-core.
-    design = [2564.0, 2705.0]
+    design = [2564.0, 2656.0]
     # NOTA_KNOB_SWEEP записан выражением, а не числом, — парсим отдельно.
     sweep = re.search(r"const NOTA_KNOB_SWEEP: f32 = ([^;]+);", source)
     if not sweep:

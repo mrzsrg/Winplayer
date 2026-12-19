@@ -90,13 +90,13 @@ fn nota_shape_disc_covers_reel_overhang() {
     // оконный регион обрежет катушку по корпусу.
     let mut mask = ShapeMask {
         layout: ShapeLayout::Direct,
-        rows: vec![vec![(143, 2448)]; 2705],
+        rows: vec![vec![(143, 2448)]; 2656],
         design_width: 2564,
         row_scale: 1.0,
     };
-    mask.add_swept_disc([633.0, 682.0], 633.0);
+    mask.add_swept_disc([633.0, 633.0], 633.0);
     // Через центр катушки диск доходит до левой кромки полотна.
-    assert_eq!(mask.row(682), &[(0, 2448)]);
+    assert_eq!(mask.row(633), &[(0, 2448)]);
     // Выше диска силуэт прежний: катушка туда не достаёт.
     assert_eq!(mask.row(10), &[(143, 2448)]);
 }

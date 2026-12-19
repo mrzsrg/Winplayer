@@ -574,49 +574,49 @@ pub(crate) fn nota_mechanism_moving(nota: &NotaState) -> bool {
 /// кнопку на экране.
 pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     ButtonSpec {
-        rect: [237.0, 1596.0, 135.0, 265.0],
+        rect: [237.0, 1547.0, 135.0, 265.0],
         normal: "nota_recording",
         hover: "nota_recording_pressed",
         pressed: "nota_recording_pressed",
         action: ButtonAction::NotaRecord,
     },
     ButtonSpec {
-        rect: [375.0, 1594.0, 150.0, 255.0],
+        rect: [375.0, 1545.0, 150.0, 255.0],
         normal: "nota_prev",
         hover: "nota_prev_pressed",
         pressed: "nota_prev_pressed",
         action: ButtonAction::NotaPrev,
     },
     ButtonSpec {
-        rect: [518.0, 1594.0, 130.0, 248.0],
+        rect: [518.0, 1545.0, 130.0, 248.0],
         normal: "nota_play",
         hover: "nota_play_pressed",
         pressed: "nota_play_pressed",
         action: ButtonAction::NotaPlay,
     },
     ButtonSpec {
-        rect: [663.0, 1594.0, 125.0, 262.0],
+        rect: [663.0, 1545.0, 125.0, 262.0],
         normal: "nota_next",
         hover: "nota_next_pressed",
         pressed: "nota_next_pressed",
         action: ButtonAction::NotaNext,
     },
     ButtonSpec {
-        rect: [1792.0, 1585.0, 119.0, 271.0],
+        rect: [1792.0, 1536.0, 119.0, 271.0],
         normal: "nota_pause",
         hover: "nota_pause_pressed",
         pressed: "nota_pause_pressed",
         action: ButtonAction::NotaPause,
     },
     ButtonSpec {
-        rect: [1931.0, 1586.0, 129.0, 278.0],
+        rect: [1931.0, 1537.0, 129.0, 278.0],
         normal: "nota_speed_9",
         hover: "nota_speed_9_pressed",
         pressed: "nota_speed_9_pressed",
         action: ButtonAction::NotaSpeed9,
     },
     ButtonSpec {
-        rect: [2081.0, 1586.0, 126.0, 256.0],
+        rect: [2081.0, 1537.0, 126.0, 256.0],
         normal: "nota_speed_19",
         hover: "nota_speed_19_pressed",
         pressed: "nota_speed_19_pressed",
@@ -625,49 +625,49 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     // Маленькие клавиши-переключатели: layout тот же, что у остальных кнопок
     // (общее полотно нормального и нажатого слоёв), но без защёлки.
     ButtonSpec {
-        rect: [259.0, 2124.0, 91.0, 89.0],
+        rect: [259.0, 2075.0, 91.0, 89.0],
         normal: "nota_key_1_4",
         hover: "nota_key_1_4_pressed",
         pressed: "nota_key_1_4_pressed",
         action: ButtonAction::NotaKey(NotaKey::OneFour),
     },
     ButtonSpec {
-        rect: [259.0, 2262.0, 91.0, 89.0],
+        rect: [259.0, 2213.0, 91.0, 89.0],
         normal: "nota_key_3_2",
         hover: "nota_key_3_2_pressed",
         pressed: "nota_key_3_2_pressed",
         action: ButtonAction::NotaKey(NotaKey::ThreeTwo),
     },
     ButtonSpec {
-        rect: [259.0, 2399.0, 91.0, 89.0],
+        rect: [259.0, 2350.0, 91.0, 89.0],
         normal: "nota_key_00",
         hover: "nota_key_00_pressed",
         pressed: "nota_key_00_pressed",
         action: ButtonAction::NotaKey(NotaKey::ZeroZero),
     },
     ButtonSpec {
-        rect: [1149.0, 2509.0, 72.0, 82.0],
+        rect: [1149.0, 2460.0, 72.0, 82.0],
         normal: "nota_key_1",
         hover: "nota_key_1_pressed",
         pressed: "nota_key_1_pressed",
         action: ButtonAction::NotaKey(NotaKey::One),
     },
     ButtonSpec {
-        rect: [1290.0, 2509.0, 72.0, 82.0],
+        rect: [1290.0, 2460.0, 72.0, 82.0],
         normal: "nota_key_2",
         hover: "nota_key_2_pressed",
         pressed: "nota_key_2_pressed",
         action: ButtonAction::NotaKey(NotaKey::Two),
     },
     ButtonSpec {
-        rect: [1428.0, 2510.0, 73.0, 83.0],
+        rect: [1428.0, 2461.0, 73.0, 83.0],
         normal: "nota_key_3",
         hover: "nota_key_3_pressed",
         pressed: "nota_key_3_pressed",
         action: ButtonAction::NotaKey(NotaKey::Three),
     },
     ButtonSpec {
-        rect: [1566.0, 2510.0, 73.0, 83.0],
+        rect: [1566.0, 2461.0, 73.0, 83.0],
         normal: "nota_key_4",
         hover: "nota_key_4_pressed",
         pressed: "nota_key_4_pressed",
@@ -677,7 +677,7 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     // выключении (слой `_pressed` — нажатое состояние). Стоит над регулятором
     // глубины справа от «СПРОИЗВЕДЕНИЕ» II канала.
     ButtonSpec {
-        rect: [2229.0, 2128.0, 80.0, 81.0],
+        rect: [2229.0, 2079.0, 80.0, 81.0],
         normal: "nota_noise",
         hover: "nota_noise_pressed",
         pressed: "nota_noise_pressed",
@@ -685,7 +685,7 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     },
     // Новая клавиша Stop над транспортом: снимает Record/Prev/Play/Next.
     ButtonSpec {
-        rect: [382.0, 1413.0, 286.0, 101.0],
+        rect: [382.0, 1364.0, 286.0, 101.0],
         normal: "nota_stop",
         hover: "nota_stop_pressed",
         pressed: "nota_stop_pressed",
@@ -693,7 +693,7 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     },
     // «СЕТЬ» — питание мини-окна: зажигает шкалы, лампу и катушки.
     ButtonSpec {
-        rect: [2228.0, 1774.0, 86.0, 82.0],
+        rect: [2228.0, 1725.0, 86.0, 82.0],
         normal: "nota_power",
         hover: "nota_power_pressed",
         pressed: "nota_power_pressed",
@@ -703,7 +703,7 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     // счётчика; нажатый слой лежит внутри того же полотна, поэтому клик её
     // не сдвигает.
     ButtonSpec {
-        rect: [1365.0, 1143.0, 46.0, 46.0],
+        rect: [1365.0, 1094.0, 46.0, 46.0],
         normal: "nota_counter_reset",
         hover: "nota_counter_reset_pressed",
         pressed: "nota_counter_reset_pressed",
@@ -714,10 +714,10 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
 // ── «Нота-202»: геометрия динамических узлов ───────────────────────────────
 
 /// Катушки: полотно слоя и ось вращения (центр видимого диска).
-pub(crate) const NOTA_REEL_LEFT: [f32; 4] = [0.0, 49.0, 1266.0, 1266.0];
-pub(crate) const NOTA_REEL_RIGHT: [f32; 4] = [1325.0, 73.0, 1239.0, 1239.0];
-pub(crate) const NOTA_REEL_LEFT_PIVOT: [f32; 2] = [633.0, 682.0];
-pub(crate) const NOTA_REEL_RIGHT_PIVOT: [f32; 2] = [1942.0, 692.5];
+pub(crate) const NOTA_REEL_LEFT: [f32; 4] = [0.0, 0.0, 1266.0, 1266.0];
+pub(crate) const NOTA_REEL_RIGHT: [f32; 4] = [1325.0, 24.0, 1239.0, 1239.0];
+pub(crate) const NOTA_REEL_LEFT_PIVOT: [f32; 2] = [633.0, 633.0];
+pub(crate) const NOTA_REEL_RIGHT_PIVOT: [f32; 2] = [1942.0, 643.5];
 /// Катушки и их оси — для силуэта окна: катушки свисают за корпус, поэтому
 /// оконный регион должен включать диски, которые они заметают.
 pub(crate) const NOTA_REEL_SHAPE_SPRITES: [(&str, [f32; 4], [f32; 2]); 2] = [
@@ -735,42 +735,42 @@ pub(crate) const NOTA_REEL_SHAPE_MARGIN: f32 = 3.0;
 /// правая (подъём к правой). В PSD она лежит над корпусом и под катушками,
 /// поэтому рисуется после фона и до катушек. Плёнка намотана на катушки:
 /// без треков в плейлисте нет ни того, ни другого (см. `NotaState::has_tracks`).
-pub(crate) const NOTA_TAPE_LEFT: [f32; 4] = [372.0, 1242.0, 485.0, 137.0];
-pub(crate) const NOTA_TAPE_RIGHT: [f32; 4] = [1718.0, 707.0, 452.0, 663.0];
+pub(crate) const NOTA_TAPE_LEFT: [f32; 4] = [372.0, 1193.0, 485.0, 137.0];
+pub(crate) const NOTA_TAPE_RIGHT: [f32; 4] = [1718.0, 658.0, 452.0, 663.0];
 // Фиксаторы катушек (прижимные шайбы) — лежат поверх катушек.
-pub(crate) const NOTA_SPOOL_LEFT: [f32; 4] = [490.0, 545.0, 280.0, 280.0];
-pub(crate) const NOTA_SPOOL_RIGHT: [f32; 4] = [1803.0, 544.0, 281.0, 281.0];
+pub(crate) const NOTA_SPOOL_LEFT: [f32; 4] = [490.0, 496.0, 280.0, 280.0];
+pub(crate) const NOTA_SPOOL_RIGHT: [f32; 4] = [1803.0, 495.0, 281.0, 281.0];
 // Центральные оси (винты) фиксаторов: крутятся вместе с катушками. Ось
 // вращения — центр самого винта: в PSD он смещён относительно геометрического
 // центра катушки из-за перспективы снимка, и вращение вокруг центра катушки
 // заставило бы винт «ездить» по кругу.
-pub(crate) const NOTA_SPOOL_AXIS_LEFT: [f32; 4] = [582.0, 644.0, 56.0, 56.0];
-pub(crate) const NOTA_SPOOL_AXIS_RIGHT: [f32; 4] = [1932.0, 643.0, 55.0, 55.0];
-pub(crate) const NOTA_SPOOL_AXIS_LEFT_PIVOT: [f32; 2] = [610.0, 672.0];
-pub(crate) const NOTA_SPOOL_AXIS_RIGHT_PIVOT: [f32; 2] = [1959.5, 670.5];
+pub(crate) const NOTA_SPOOL_AXIS_LEFT: [f32; 4] = [582.0, 595.0, 56.0, 56.0];
+pub(crate) const NOTA_SPOOL_AXIS_RIGHT: [f32; 4] = [1932.0, 594.0, 55.0, 55.0];
+pub(crate) const NOTA_SPOOL_AXIS_LEFT_PIVOT: [f32; 2] = [610.0, 623.0];
+pub(crate) const NOTA_SPOOL_AXIS_RIGHT_PIVOT: [f32; 2] = [1959.5, 621.5];
 // VU: шкала, стрелка, нижний механизм.
-pub(crate) const NOTA_VU_LEFT: [f32; 4] = [847.0, 1917.0, 516.0, 384.0];
-pub(crate) const NOTA_VU_RIGHT: [f32; 4] = [1242.0, 1936.0, 476.0, 342.0];
-pub(crate) const NOTA_NEEDLE_LEFT: [f32; 4] = [1010.0, 2107.0, 100.0, 158.0];
-pub(crate) const NOTA_NEEDLE_RIGHT: [f32; 4] = [1378.0, 2104.0, 109.0, 153.0];
-pub(crate) const NOTA_NEEDLE_LEFT_PIVOT: [f32; 2] = [1099.4, 2253.0];
-pub(crate) const NOTA_NEEDLE_RIGHT_PIVOT: [f32; 2] = [1476.8, 2244.8];
-pub(crate) const NOTA_MECHANISM_LEFT: [f32; 4] = [937.0, 2163.0, 330.0, 136.0];
-pub(crate) const NOTA_MECHANISM_RIGHT: [f32; 4] = [1318.0, 2159.0, 330.0, 140.0];
+pub(crate) const NOTA_VU_LEFT: [f32; 4] = [847.0, 1868.0, 516.0, 384.0];
+pub(crate) const NOTA_VU_RIGHT: [f32; 4] = [1242.0, 1887.0, 476.0, 342.0];
+pub(crate) const NOTA_NEEDLE_LEFT: [f32; 4] = [1010.0, 2058.0, 100.0, 158.0];
+pub(crate) const NOTA_NEEDLE_RIGHT: [f32; 4] = [1378.0, 2055.0, 109.0, 153.0];
+pub(crate) const NOTA_NEEDLE_LEFT_PIVOT: [f32; 2] = [1099.4, 2204.0];
+pub(crate) const NOTA_NEEDLE_RIGHT_PIVOT: [f32; 2] = [1476.8, 2195.8];
+pub(crate) const NOTA_MECHANISM_LEFT: [f32; 4] = [937.0, 2114.0, 330.0, 136.0];
+pub(crate) const NOTA_MECHANISM_RIGHT: [f32; 4] = [1318.0, 2110.0, 330.0, 140.0];
 /// Подсветка кромки панели без механизма (слой `on_effect без включения
 /// механизма`): сеть включена, Play не нажат.
-pub(crate) const NOTA_ON_EFFECT: [f32; 4] = [880.0, 1504.0, 836.0, 37.0];
+pub(crate) const NOTA_ON_EFFECT: [f32; 4] = [880.0, 1455.0, 836.0, 37.0];
 /// Подсветка вместе с поднятым механизмом (слой `on_effect с включенным
 /// механизмом`): сеть включена и нажат Play. Слой уже содержит сам механизм,
 /// поэтому отдельно [`NOTA_ON_MECHANISM`] под ним не рисуется.
-pub(crate) const NOTA_ON_EFFECT_MECHANISM: [f32; 4] = [880.0, 1504.0, 836.0, 37.0];
+pub(crate) const NOTA_ON_EFFECT_MECHANISM: [f32; 4] = [880.0, 1455.0, 836.0, 37.0];
 /// Механизм под подсветкой (слой `on_mechanism_without_power_supply`). Виден
 /// и при выключенном питании — подсветки в этом состоянии нет.
-pub(crate) const NOTA_ON_MECHANISM: [f32; 4] = [880.0, 1506.0, 836.0, 35.0];
+pub(crate) const NOTA_ON_MECHANISM: [f32; 4] = [880.0, 1457.0, 836.0, 35.0];
 /// Красная подсветка лампы «СЕТЬ».
-pub(crate) const NOTA_LIGHT_ON: [f32; 4] = [2069.0, 1394.0, 451.0, 439.0];
+pub(crate) const NOTA_LIGHT_ON: [f32; 4] = [2069.0, 1345.0, 451.0, 439.0];
 /// Зона правого клика по логотипу «НОТА» (с запасом вокруг таблички).
-pub(crate) const NOTA_LOGO_RECT: [f32; 4] = [990.0, 1585.0, 590.0, 205.0];
+pub(crate) const NOTA_LOGO_RECT: [f32; 4] = [990.0, 1536.0, 590.0, 205.0];
 
 // ── «Нота-202»: ленточный счётчик ──────────────────────────────────────────
 
@@ -779,13 +779,13 @@ pub(crate) const NOTA_LOGO_RECT: [f32; 4] = [990.0, 1585.0, 590.0, 205.0];
 /// Кадр и ленты рисуются ДО фона: в `main_fon` прорезано окно ровно под них,
 /// поэтому фон сам обрезает ленты по кромке окна. Рисовать их после фона
 /// нельзя — кадр шире прорези и закрыл бы её металлический борт.
-pub(crate) const NOTA_COUNTER_FRAME: [f32; 4] = [1156.0, 1134.0, 191.0, 58.0];
+pub(crate) const NOTA_COUNTER_FRAME: [f32; 4] = [1156.0, 1085.0, 191.0, 58.0];
 /// Три ленты с цифрами. `place` — степень десяти: 2 — сотни, 1 — десятки,
 /// 0 — единицы. Ленты лежат в PSD на своих местах и двигаются только по Y.
 pub(crate) const NOTA_COUNTER_STRIPS: [(&str, [f32; 4], u32); 3] = [
-    ("nota_counter_3", [1184.0, 1137.0, 32.0, 482.0], 2),
-    ("nota_counter_2", [1239.0, 1137.0, 32.0, 482.0], 1),
-    ("nota_counter_1", [1296.0, 1137.0, 32.0, 482.0], 0),
+    ("nota_counter_3", [1184.0, 1088.0, 32.0, 482.0], 2),
+    ("nota_counter_2", [1239.0, 1088.0, 32.0, 482.0], 1),
+    ("nota_counter_1", [1296.0, 1088.0, 32.0, 482.0], 0),
 ];
 /// Длина ленты: на ней ровно один цикл цифр 0..9.
 pub(crate) const NOTA_COUNTER_LOOP: f32 = 482.0;
@@ -898,34 +898,34 @@ pub(crate) enum NotaKnobTarget {
 
 pub(crate) const NOTA_KNOBS: [NotaKnobSpec; 5] = [
     NotaKnobSpec {
-        rect: [573.0, 2133.0, 138.0, 139.0],
-        glare: [575.0, 2141.0, 48.0, 99.0],
+        rect: [573.0, 2084.0, 138.0, 139.0],
+        glare: [575.0, 2092.0, 48.0, 99.0],
         target: NotaKnobTarget::Record(0),
         sprite: "nota_record_one_chanal",
     },
     NotaKnobSpec {
-        rect: [573.0, 2413.0, 138.0, 139.0],
-        glare: [575.0, 2421.0, 48.0, 99.0],
+        rect: [573.0, 2364.0, 138.0, 139.0],
+        glare: [575.0, 2372.0, 48.0, 99.0],
         target: NotaKnobTarget::Record(1),
         sprite: "nota_record_two_chanal",
     },
     NotaKnobSpec {
-        rect: [1878.0, 2125.0, 138.0, 139.0],
-        glare: [1879.0, 2136.0, 48.0, 99.0],
+        rect: [1878.0, 2076.0, 138.0, 139.0],
+        glare: [1879.0, 2087.0, 48.0, 99.0],
         target: NotaKnobTarget::Play(0),
         sprite: "nota_play_one_chanal",
     },
     NotaKnobSpec {
-        rect: [1871.0, 2414.0, 138.0, 139.0],
-        glare: [1873.0, 2424.0, 48.0, 99.0],
+        rect: [1871.0, 2365.0, 138.0, 139.0],
+        glare: [1873.0, 2375.0, 48.0, 99.0],
         target: NotaKnobTarget::Play(1),
         sprite: "nota_play_two_chanal",
     },
     // Регулятор СШП стоит справа от «СПРОИЗВЕДЕНИЕ» II канала, под клавишей
     // СШП. Полный ход — та же шкала «0…7», что у уровней каналов.
     NotaKnobSpec {
-        rect: [2221.0, 2414.0, 138.0, 139.0],
-        glare: [2223.0, 2424.0, 48.0, 99.0],
+        rect: [2221.0, 2365.0, 138.0, 139.0],
+        glare: [2223.0, 2375.0, 48.0, 99.0],
         target: NotaKnobTarget::Noise,
         sprite: "nota_noise_reg",
     },
@@ -944,8 +944,8 @@ pub(crate) const NOTA_KNOB_SWEEP: f32 = 262.5 * std::f32::consts::PI / 180.0;
 
 /// Сколько design-единиц мыши перекрывают весь ход регулятора.
 ///
-/// Окно «Ноты» показывается в `base_size` = 513×541 px при design-полотне
-/// 2564×2705, то есть 400 design-единиц — это около 80 px экрана: полный ход
+/// Окно «Ноты» показывается в `base_size` = 513×531 px при design-полотне
+/// 2564×2656, то есть 400 design-единиц — это около 80 px экрана: полный ход
 /// укладывается в одно уверенное движение мыши вверх или вниз.
 pub(crate) const NOTA_KNOB_DRAG_SPAN: f32 = 400.0;
 

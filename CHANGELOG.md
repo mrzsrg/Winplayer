@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased] — Тембр-контроль и новый дизайн главного окна
 
+### Нота-203
+
+- **Обновлён `nota.psd`: изменён и подрезан слой `main_fon`.** Верхняя ручка
+  убрана, корпус выровнен по органам управления, а в фоне прорезано окно под
+  счётчик и кнопки. Полотно после обрезки полей стало 2564×2656 (было
+  2564×2705), все координаты слоёв и органов управления сдвинуты на 49
+  design-единиц вверх. Обновлены экспортёры `tools/export_nota_window.py` и
+  `tools/export_nota_web.py`, спрайты Windows и PWA (`nota_background`,
+  `nota-layout.json`, иконки), раскладка `crates/wp-ui/src/nota.rs`,
+  `WindowKind::Nota::design_size`/`base_size` (2564×2656 → 513×531) и угол
+  ресайза окна (`resize_corner`). Проверки — `cargo test --workspace` и
+  `npm test` в `mobile/nota`.
+
 ### Мобильная версия
 
 - **Нота-203: закрытие приложения останавливает музыку, а сворачивание — нет.**

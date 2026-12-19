@@ -37,9 +37,9 @@ DEFAULT_OUT = ROOT / "assets/sprites/nota_203"
 
 # Непрозрачная часть полотна PSD. Пустые поля по краям окну не нужны: они
 # только увеличивают прозрачную рамку вокруг корпуса. Текущий `nota.psd`
-# обрезан вплотную к содержимому, поэтому начало координат — (3, 5), а не
+# обрезан вплотную к содержимому, поэтому начало координат — (3, 14), а не
 # старые поля большого полотна. Правая кромка — по катушке (до 2567).
-CROP = (3, 5, 2567, 2710)
+CROP = (3, 14, 2567, 2670)
 DESIGN_SIZE = (CROP[2] - CROP[0], CROP[3] - CROP[1])
 
 # Статические слои, которые запекаются в фон. VU-циферблаты и механизмы
@@ -108,7 +108,7 @@ BUTTON_SPRITES = [
     ("nota_prev", "prev_btn", "prev_btn pressed"),
     # Нормальный Play теперь называется `play_btn`, а его нажатый слой
     # остался со старым именем `stop_btn pressed` (второй слой с таким именем).
-    ("nota_play", "play_btn", ("stop_btn pressed", (535, 1607, 651, 1847))),
+    ("nota_play", "play_btn", ("stop_btn pressed", (535, 1567, 651, 1807))),
     ("nota_next", "next_btn", "next_btn pressed"),
     ("nota_pause", "pause_btn", "pause_btn pressed"),
     ("nota_speed_9", "9_btn", "9_btn pressed"),
@@ -129,8 +129,8 @@ BUTTON_SPRITES = [
     # Новая кнопка Stop: оба слоя лежат выше транспорта, нажатый — со сдвигом.
     (
         "nota_stop",
-        ("stop_btn", (385, 1423, 671, 1519)),
-        ("stop_btn pressed", (387, 1418, 669, 1512)),
+        ("stop_btn", (385, 1383, 671, 1479)),
+        ("stop_btn pressed", (387, 1378, 669, 1472)),
     ),
     # Сброс ленточного счётчика: маленькая круглая кнопка справа от окна.
     (
@@ -340,8 +340,8 @@ def print_table(psd, out: Path | None = None, only: set[str] | None = None) -> N
     print("  # питание")
     if not selected("nota_power", only):
         return
-    off = find_layer(psd, ("off_btn", (2239, 1781, 2317, 1859)))
-    on = find_layer(psd, ("on_btn_pressed", (2231, 1779, 2312, 1861)))
+    off = find_layer(psd, ("off_btn", (2239, 1741, 2317, 1819)))
+    on = find_layer(psd, ("on_btn_pressed", (2231, 1739, 2312, 1821)))
     bbox = union_bbox(off.bbox, on.bbox)
     left, top = bbox[0] - CROP[0], bbox[1] - CROP[1]
     width, height = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -393,8 +393,8 @@ def export(psd_path: Path, out: Path, only: set[str] | None = None) -> None:
     # плюс красное кольцо `on_btn_pressed`. В PSD по два слоя каждого имени,
     # берём ту пару, которая соответствует текущему draw-rect.
     if selected("nota_power", only):
-        off = find_layer(psd, ("off_btn", (2239, 1781, 2317, 1859)))
-        on = find_layer(psd, ("on_btn_pressed", (2231, 1779, 2312, 1861)))
+        off = find_layer(psd, ("off_btn", (2239, 1741, 2317, 1819)))
+        on = find_layer(psd, ("on_btn_pressed", (2231, 1739, 2312, 1821)))
         bbox = union_bbox(off.bbox, on.bbox)
         save_png(state_image([off], bbox), out / "nota_power.png")
         save_png(state_image([off, on], bbox), out / "nota_power_pressed.png")

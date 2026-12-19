@@ -62,14 +62,14 @@ Add-Type -AssemblyName System.Drawing
 [void][WpWin]::SetThreadDpiAwarenessContext([IntPtr]-4)
 
 $MainDesign = @(3007.0, 1189.0)
-$NotaDesign = @(2564.0, 2705.0)
+$NotaDesign = @(2564.0, 2656.0)
 $PowerButton = @(49.0, 50.0, 130.0, 48.0)
 $PlayButton = @(2270.0, 909.0, 131.0, 131.0)
 $VideoField = @(1668.0, 180.0, 1212.0, 564.0)
 $KassetteButton = @(103.0, 1033.0, 50.0, 50.0)
-$NotaPlay = @(518.0, 1594.0, 130.0, 248.0)
-$NotaPause = @(1792.0, 1585.0, 119.0, 271.0)
-$NotaLogo = @(990.0, 1585.0, 590.0, 205.0)
+$NotaPlay = @(518.0, 1545.0, 130.0, 248.0)
+$NotaPause = @(1792.0, 1536.0, 119.0, 271.0)
+$NotaLogo = @(990.0, 1536.0, 590.0, 205.0)
 
 function Send-Mouse {
     param([IntPtr]$Hwnd, [int]$X, [int]$Y, [switch]$Right)

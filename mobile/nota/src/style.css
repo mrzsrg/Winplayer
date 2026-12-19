@@ -92,7 +92,7 @@ html.deck-zoomed body {
 #stage {
   position: relative;
   width: min(100%, 620px);
-  aspect-ratio: 2564 / 2705;
+  aspect-ratio: 2564 / 2656;
   overflow: hidden;
   /* Горизонтальный жест забирает карусель, вертикальный остаётся
      браузеру (прокрутка страницы в игровом режиме). */

@@ -160,7 +160,7 @@ fn nota_knob_levels_are_stored_per_channel() {
 #[test]
 fn nota_logo_hit_area_covers_the_badge_only() {
     // Внутри таблички «НОТА».
-    assert!(point_in_rect(NOTA_LOGO_RECT, [1200.0, 1670.0]));
+    assert!(point_in_rect(NOTA_LOGO_RECT, [1200.0, 1620.0]));
     // Транспортные клавиши слева и катушка справа не должны возвращать
     // в главное окно.
     assert!(!point_in_rect(NOTA_LOGO_RECT, [600.0, 1700.0]));

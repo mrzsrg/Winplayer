@@ -68,13 +68,13 @@ public static class WpWin {
 [void][WpWin]::SetProcessDpiAwarenessContext([IntPtr]-4)
 [void][WpWin]::SetThreadDpiAwarenessContext([IntPtr]-4)
 
-# Design-прямоугольники (см. wp-ui): главное окно 3007x1189, «Нота» 2564x2705.
+# Design-прямоугольники (см. wp-ui): главное окно 3007x1189, «Нота» 2564x2656.
 $MainPower = @(49.0, 50.0, 130.0, 48.0)
 $MainKassette = @(103.0, 1033.0, 50.0, 50.0)
-$NotaPlay = @(518.0, 1594.0, 130.0, 248.0)
-$NotaNext = @(663.0, 1594.0, 125.0, 262.0)
+$NotaPlay = @(518.0, 1545.0, 130.0, 248.0)
+$NotaNext = @(663.0, 1545.0, 125.0, 262.0)
 $MainDesign = @(3007.0, 1189.0)
-$NotaDesign = @(2564.0, 2705.0)
+$NotaDesign = @(2564.0, 2656.0)
 
 function Send-Click {
     param([IntPtr]$Hwnd, [int]$X, [int]$Y, [switch]$Right)
