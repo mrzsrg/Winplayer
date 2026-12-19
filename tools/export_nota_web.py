@@ -9,7 +9,7 @@
   * обрезает каждый PNG по альфа-каналу и уменьшает под экран телефона;
   * пишет `src/generated/nota-layout.json` (координаты в design-единицах);
   * копирует mp3-щелчки в `public/sfx`;
-  * рисует иконки PWA из фотографии деки.
+  * рисует иконки PWA из `nota.png` в корне (та же картинка, что у `.exe`).
 
 Запуск:  python tools/export_nota_web.py
 """
@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
+ICON_SOURCE = ROOT / "nota.png"
 RUST = ROOT / "crates" / "wp-ui" / "src" / "nota.rs"
 SPRITES = ROOT / "assets" / "sprites" / "nota_203"
 SFX = ROOT / "assets" / "sprites" / "audio_nota_203"
@@ -275,20 +276,20 @@ def export_sfx() -> None:
 
 def export_icons() -> None:
     OUT_ICONS.mkdir(parents=True, exist_ok=True)
-    source = Image.open(SPRITES / "nota_background.png").convert("RGBA")
-    # Квадрат вокруг левой катушки: узнаваемый образ деки в маленьком размере.
-    center = (633, 633)
-    side = 1240
-    box = (
-        center[0] - side // 2,
-        center[1] - side // 2,
-        center[0] + side // 2,
-        center[1] + side // 2,
-    )
-    square = source.crop(box)
+    if not ICON_SOURCE.exists():
+        fail(f"нет исходника иконки {ICON_SOURCE}")
+    source = Image.open(ICON_SOURCE).convert("RGBA")
+    x, y, width, height = alpha_bbox(source)
+    crop = source.crop((x, y, x + width, y + height))
+    # Вся дека на непрозрачном фоне #0d0b09: как apple-touch-icon, так и
+    # manifest-иконки не должны быть прозрачными, а по краям оставляем ~6%
+    # полей под скругление iOS.
+    side = round(max(width, height) / 0.88)
+    canvas = Image.new("RGBA", (side, side), (13, 11, 9, 255))
+    canvas.alpha_composite(crop, ((side - width) // 2, (side - height) // 2))
     for size in (180, 192, 512):
-        square.resize((size, size), Image.LANCZOS).save(OUT_ICONS / f"icon-{size}.png")
-    print("иконки: 180/192/512")
+        canvas.resize((size, size), Image.LANCZOS).save(OUT_ICONS / f"icon-{size}.png")
+    print("иконки: 180/192/512 из nota.png")
 
 
 def main() -> None:

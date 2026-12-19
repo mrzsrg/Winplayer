@@ -22,7 +22,10 @@ pwsh tools/make_dist.ps1 -ExeOnly   # сборка --release + обновлен�
 Иконка exe — `Winplayer.ico` в корне проекта. Её встраивает в бинарник
 `crates/wp-app/build.rs` через `crates/wp-app/winplayer.rc` и `embed-resource`,
 так что пересборка (`make_dist.ps1`) сама обновляет иконку в проводнике,
-на панели задач и в Alt+Tab.
+на панели задач и в Alt+Tab. Исходник иконки — `nota.png` в корне (в git не
+хранится): `pwsh tools/make_ico.ps1 -Source nota.png -Destination Winplayer.ico`
+пересобирает `Winplayer.ico`, а `python tools/export_nota_web.py` — иконки
+PWA «Ноты-203» из того же файла.
 
 Корень ассетов ищется **при запуске** (см. `asset_root` в
 `crates/wp-app/src/main.rs`): сначала рядом с `winplayer.exe`, затем на два
