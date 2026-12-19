@@ -17,6 +17,8 @@ import {
   VINYL_FIXATOR_OPEN_DELAY,
   VINYL_HOLD_DELAY_MS,
   VINYL_PREV_RESTART_SECS,
+  VINYL_SCRATCH_R_INNER,
+  VINYL_SCRATCH_R_OUTER,
   VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_HOLD_STEP_SECS,
   VINYL_SEEK_SPEED_FACTOR,
@@ -32,6 +34,8 @@ import {
   vinylPitchDragLevel,
   vinylPitchFactor,
   vinylPrevTarget,
+  vinylScratchAngle,
+  vinylScratchHit,
   vinylSpinStep,
   vinylTargetSpeed,
   vinylVolumeLevel,
@@ -420,5 +424,141 @@ describe("лампочки подсветки кнопок (button_lit в pointe
     expect(vinylButtonLit("power", paused)).toBe(true);
     // Любая нажатая кнопка на включённом приборе загорается.
     expect(vinylButtonLit("stop", paused, true)).toBe(true);
+  });
+});
+
+describe("скретч «винила» («диджейский» режим)", () => {
+  const pivot = layout.pivots.disk as [number, number];
+
+  it("кольцо бороздок накрывает чёрную область, но не этикетку", () => {
+    // Паритет: vinyl_scratch_zone_covers_the_grooves_but_not_the_label в
+    // crates/wp-ui/src/tests/vinyl.rs.
+    const mid = (VINYL_SCRATCH_R_INNER + VINYL_SCRATCH_R_OUTER) * 0.5;
+    for (const offset of [
+      [mid, 0],
+      [-mid, 0],
+      [0, mid],
+      [0, -mid],
+    ]) {
+      expect(
+        vinylScratchHit([pivot[0] + offset[0], pivot[1] + offset[1]], pivot),
+        `точка ${offset} в бороздках, но зона её не видит`,
+      ).toBe(true);
+    }
+    // Границы включительно: точка на кромке этикетки и на краю диска — ещё
+    // бороздки.
+    expect(
+      vinylScratchHit([pivot[0] + VINYL_SCRATCH_R_INNER, pivot[1]], pivot),
+    ).toBe(true);
+    expect(
+      vinylScratchHit([pivot[0] + VINYL_SCRATCH_R_OUTER, pivot[1]], pivot),
+    ).toBe(true);
+    // Этикетка — не бороздки: палец по ней пластинку не хватает.
+    expect(vinylScratchHit(pivot, pivot)).toBe(false);
+    expect(vinylScratchHit([pivot[0] + 100, pivot[1]], pivot)).toBe(false);
+    // За пределами диска зоны нет.
+    expect(
+      vinylScratchHit([pivot[0] + VINYL_SCRATCH_R_OUTER + 1, pivot[1]], pivot),
+    ).toBe(false);
+    // Кольцо внутри полотна пластинки, а внутренний радиус заведомо больше
+    // кромки этикетки (≈250 px по PSD). Паритет: те же проверки в
+    // Rust-тестах.
+    const disk = layout.sprites.vinyl_disk;
+    expect(VINYL_SCRATCH_R_OUTER).toBeLessThanOrEqual(
+      Math.min(disk.w, disk.h) * 0.5,
+    );
+    expect(VINYL_SCRATCH_R_INNER).toBeGreaterThan(250);
+  });
+
+  it("угол руки считается от оси пластинки", () => {
+    // Паритет: vinyl_scratch_angle_tracks_the_hand_around_the_axis в
+    // crates/wp-ui/src/tests/vinyl.rs. Экранные координаты: y вниз — вправо
+    // 0, вниз π/2, влево ±π, вверх −π/2.
+    const angle = (dx: number, dy: number): number =>
+      vinylScratchAngle([pivot[0] + dx, pivot[1] + dy], pivot);
+    expect(angle(400, 0)).toBeCloseTo(0, 10);
+    expect(angle(0, 400)).toBeCloseTo(Math.PI / 2, 10);
+    expect(Math.abs(angle(-400, 0))).toBeCloseTo(Math.PI, 10);
+    expect(angle(0, -400)).toBeCloseTo(-Math.PI / 2, 10);
+    // Четверть оборота вокруг оси — ровно π/2: поворот руки читается без
+    // разрывов.
+    expect(angle(0, 400) - angle(400, 0)).toBeCloseTo(Math.PI / 2, 10);
+  });
+
+  it("рука держит угол, мотор копит скорость, после отпускания диск едет сам", () => {
+    // Паритет: vinyl_scratch_begin/set/end и guard `advance_vinyl` в
+    // crates/wp-ui/src/renderer/vinyl.rs.
+    const mech = new VinylMechanics(1);
+    mech.powerOn = true;
+    mech.hasTracks = true;
+    mech.snap("playing");
+    expect(mech.scratchBegin()).toBe(true);
+    // Повторный захват: пластинка уже в руке.
+    expect(mech.scratchBegin()).toBe(false);
+    expect(mech.scratchHeld).toBe(true);
+    // Рука ставит угол; значение нормализуется в [0, TAU).
+    expect(mech.scratchSet(0.5)).toBe(true);
+    expect(mech.angle).toBeCloseTo(0.5, 10);
+    mech.scratchSet(-0.25);
+    expect(mech.angle).toBeCloseTo(TAU - 0.25, 10);
+    // Во время скретча мотор не крутит диск: угол остаётся ручным, а маховик
+    // между тем набирает скорость.
+    const held = mech.angle;
+    mech.advance(0.1, "playing");
+    expect(mech.angle).toBe(held);
+    expect(mech.spin).toBeGreaterThan(0);
+    // Отпущена: мотор снова правит вращением с накопленной скорости.
+    expect(mech.scratchEnd()).toBe(true);
+    expect(mech.scratchEnd()).toBe(false);
+    mech.advance(0.1, "playing");
+    expect(mech.angle).not.toBe(held);
+  });
+
+  it("set/end без захвата — no-op", () => {
+    // Паритет: vinyl_scratch_set/end в renderer/vinyl.rs возвращают false
+    // без scratch_held.
+    const mech = new VinylMechanics(1);
+    expect(mech.scratchSet(1)).toBe(false);
+    expect(mech.scratchEnd()).toBe(false);
+    expect(mech.angle).toBe(0);
+  });
+
+  it("кольцо скретча не пересекается с регуляторами и кнопками", () => {
+    // Кольцо вокруг шпинделя (r 254…712) не должно накрывать ручку строуба,
+    // шкалу громкости и кнопки панели: управление остаётся доступным, пока
+    // пластинка в руке.
+    const zones = [
+      layout.rects.strobeKnob,
+      layout.rects.volumeZone,
+      ...layout.buttons.map((button) => button.rect),
+    ];
+    for (const rect of zones) {
+      // Ближайшая точка прямоугольника к оси: если её удаление больше
+      // внешнего радиуса — зона целиком вне кольца.
+      const dx = Math.max(
+        rect[0] - pivot[0],
+        pivot[0] - (rect[0] + rect[2]),
+        0,
+      );
+      const dy = Math.max(
+        rect[1] - pivot[1],
+        pivot[1] - (rect[1] + rect[3]),
+        0,
+      );
+      expect(
+        Math.hypot(dx, dy),
+        `зона ${rect} задела кольцо скретча`,
+      ).toBeGreaterThan(VINYL_SCRATCH_R_OUTER);
+    }
+    // BBox кольца помещается в полотно пластинки: зона не выходит за спрайт.
+    const disk = layout.sprites.vinyl_disk;
+    expect(pivot[0] - VINYL_SCRATCH_R_OUTER).toBeGreaterThanOrEqual(disk.x);
+    expect(pivot[1] - VINYL_SCRATCH_R_OUTER).toBeGreaterThanOrEqual(disk.y);
+    expect(pivot[0] + VINYL_SCRATCH_R_OUTER).toBeLessThanOrEqual(
+      disk.x + disk.w,
+    );
+    expect(pivot[1] + VINYL_SCRATCH_R_OUTER).toBeLessThanOrEqual(
+      disk.y + disk.h,
+    );
   });
 });

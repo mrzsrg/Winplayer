@@ -22,6 +22,7 @@ import {
   type VinylRefs,
 } from "./vinyl-ui";
 import {
+  VINYL_DISK_SPEED,
   VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_SPEED_FACTOR,
   VINYL_SEEK_TIMELINE_SPEED,
@@ -74,6 +75,20 @@ const SETTINGS_KEY = "nota203.settings";
 const CURRENT_KEY = "nota203.current";
 const VISITED_KEY = "nota203.visited";
 
+/** Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
+ * в руке. Движок делает seek этой частотой — звук следует за рукой;
+ * между seek'ами плеер доигрывает текущий кусок на 1×. Паритет:
+ * `VINYL_SCRATCH_SEEK_INTERVAL` в `crates/wp-app/src/main.rs`. */
+const VINYL_SCRATCH_SEEK_MS = 25;
+/** Скретч «винила»: рука замерла дольше этого — позиция закрепляется
+ * (столл): один seek и без повторов, пока рука снова не тронется. Паритет:
+ * `VINYL_SCRATCH_STALL_DELAY` в `crates/wp-app/src/main.rs`. */
+const VINYL_SCRATCH_STALL_MS = 120;
+/** Скретч «винила»: отступ от конца ленты, чтобы дотягивание руки до самого
+ * конца не обрывало трек посреди скретча — конец придёт после отпускания.
+ * Паритет: `VINYL_SCRATCH_END_MARGIN` в `crates/wp-app/src/main.rs`. */
+const VINYL_SCRATCH_END_MARGIN = 0.01;
+
 /** Коды MediaError → человекочитаемая причина (для диагностики на iPhone). */
 const MEDIA_ERROR_REASONS: Record<number, string> = {
   1: "загрузка прервана",
@@ -102,6 +117,37 @@ interface Settings {
   speed19: boolean;
   /** Общая громкость: бегунок «винила» управляет и «нотой». */
   volume: number;
+}
+
+/** Состояние пластинки «винила» в руке («диджейский» скретч): угол диска и
+ * позиция звука следуют за пальцем. Паритет: `VinylScratch` в
+ * `crates/wp-app/src/main.rs`. */
+interface VinylScratchState {
+  /** Угол пальца в момент захвата (рад): точка отсчёта для развёртки. */
+  lastAngle: number;
+  /** Накопленный поворот руки относительно точки захвата (рад): на столько
+   * же повёрнута пластинка и на столько же сдвинута позиция звука. */
+  accumulated: number;
+  /** Угол пластинки в момент захвата (рад): к нему прибавляется поворот
+   * руки. */
+  discAngle: number;
+  /** Позиция трека в момент захвата (с): к ней прибавляется поворот руки,
+   * переведённый в секунды через скорость пластинки. */
+  basePosition: number;
+  /** Последняя вычисленная позиция: уходит в аудиодвижок на тике. */
+  pending: number;
+  /** Позиция, последний раз отправленная в аудиодвижок: пока она не
+   * изменилась и рука не замерла, досылать нечего. */
+  lastSent: number;
+  /** Момент последнего движения руки (performance.now, мс): замерла дольше
+   * `VINYL_SCRATCH_STALL_MS` — начинается столл. */
+  lastMove: number;
+  /** Момент последней отправки позиции (мс): отправки троттлятся
+   * `VINYL_SCRATCH_SEEK_MS`. */
+  lastSeek: number;
+  /** Столл уже отправлен: замершая рука закрепляется одним seek'ом и не
+   * досылается каждый кадр (на iOS seek перезапускает буферный источник). */
+  stalled: boolean;
 }
 
 export class NotaApp {
@@ -135,6 +181,9 @@ export class NotaApp {
   private vinylSeekLive = false;
   /** Накопитель шага живой перемотки, секунды (см. `tickRewind`). */
   private vinylSeekClock = 0;
+  /** Скретч «винила»: пластинка в руке пальцем — угол диска и позиция звука
+   * идут за рукой (см. `onVinylScratchBegin`). `null` — пластинка не в руке. */
+  private vinylScratch: VinylScratchState | null = null;
   private readonly urls = new Map<string, string>();
   /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
    * должна запускать его несколько раз одновременно. */
@@ -387,6 +436,9 @@ export class NotaApp {
       onPitch: (level, live) => this.onVinylPitch(level, live),
       onVolume: (level, live) => this.onVinylVolume(level, live),
       getPitchLevel: () => this.vinylMech.pitchLevel,
+      onScratchBegin: (angle) => this.onVinylScratchBegin(angle),
+      onScratchMove: (angle) => this.onVinylScratchMove(angle),
+      onScratchEnd: () => this.onVinylScratchEnd(true),
     });
     this.carousel = new WindowCarousel(
       must("stage"),
@@ -1158,6 +1210,7 @@ export class NotaApp {
     }
     if (
       this.rewind !== null ||
+      this.vinylScratch !== null ||
       !this.state.powerOn ||
       this.state.recording ||
       this.state.transport !== "play" ||
@@ -1217,6 +1270,142 @@ export class NotaApp {
     }
     this.updatePlate();
     this.kick();
+  }
+
+  // ── Скретч «винила» («диджейский» режим) ─────────────────────────────
+
+  /** Палец берёт пластинку за бороздки: угол диска и позиция звука следуют
+   * за рукой, пока палец не отпущен. Захват возможен только на включённом
+   * приборе, с надетым диском и опущенным тонармом — иначе возвращается
+   * `false`, и жест остаётся у зоны. Паритет: `start_vinyl_scratch` в
+   * `crates/wp-app/src/vinyl.rs`. */
+  private onVinylScratchBegin(angle: number): boolean {
+    if (
+      this.vinylScratch !== null ||
+      this.rewind !== null ||
+      !this.state.powerOn ||
+      !this.vinylMech.hasTracks ||
+      !this.vinylMech.tonearmOnRecord()
+    ) {
+      return false;
+    }
+    const position = this.engine.currentTime;
+    this.vinylScratch = {
+      lastAngle: angle,
+      accumulated: 0,
+      discAngle: this.vinylMech.angle,
+      basePosition: position,
+      pending: position,
+      lastSent: position,
+      lastMove: performance.now(),
+      lastSeek: performance.now(),
+      stalled: false,
+    };
+    this.vinylMech.scratchBegin();
+    this.kick();
+    return true;
+  }
+
+  /** Движение руки: угол разворачивается в накопленный поворот, пластинка
+   * ставится под этим углом, позиция пересчитывается. В аудиодвижок уходит
+   * не здесь, а на тике (`tickVinylScratch`) — с троттлингом: движения
+   * пальца приходят чаще, чем звук успевает переключаться. Паритет:
+   * `move_vinyl_scratch` в `crates/wp-app/src/vinyl.rs`. */
+  private onVinylScratchMove(angle: number): void {
+    const scratch = this.vinylScratch;
+    if (scratch === null) {
+      return;
+    }
+    // Развёртка угла через границу ±π: рука, обогнувшая ось, не должна
+    // «перепрыгивать» на пол-оборота.
+    let delta = angle - scratch.lastAngle;
+    if (delta > Math.PI) {
+      delta -= 2 * Math.PI;
+    } else if (delta < -Math.PI) {
+      delta += 2 * Math.PI;
+    }
+    scratch.accumulated += delta;
+    scratch.lastAngle = angle;
+    // Один оборот руки — одна секунда музыки, делённая на темп строуба:
+    // пластинка и звук движутся вместе (паритет: `move_vinyl_scratch` в
+    // wp-app). Верхняя граница — конец ленты с отступом; если длительность
+    // ещё неизвестна (редко: метаданные не пришли), позиция закрепляется на
+    // точке захвата, чтобы скретч не уводил её в никуда.
+    const duration =
+      this.tracks[this.currentIndex]?.duration || this.engine.duration;
+    const limit =
+      duration > VINYL_SCRATCH_END_MARGIN
+        ? duration - VINYL_SCRATCH_END_MARGIN
+        : scratch.basePosition;
+    scratch.pending = clamp(
+      scratch.basePosition +
+        scratch.accumulated /
+          (VINYL_DISK_SPEED * this.vinylMech.pitchFactor()),
+      0,
+      limit,
+    );
+    scratch.lastMove = performance.now();
+    scratch.stalled = false;
+    this.vinylMech.scratchSet(scratch.discAngle + scratch.accumulated);
+    this.vinylRefs.paint(this.vinylMech);
+    this.kick();
+  }
+
+  /** Отпускает пластинку: последняя позиция уходит в движок, мотор снова
+   * правит вращением с накопленной скоростью. `seek` — слать ли позицию:
+   * при остановке позиция уже сброшена — досылать нечего. Паритет:
+   * `end_vinyl_scratch` в `crates/wp-app/src/vinyl.rs`. */
+  private onVinylScratchEnd(seek: boolean): void {
+    const scratch = this.vinylScratch;
+    if (scratch === null) {
+      return;
+    }
+    this.vinylScratch = null;
+    this.vinylMech.scratchEnd();
+    if (seek) {
+      this.engine.seek(scratch.pending);
+    }
+    this.kick();
+  }
+
+  /** Тик скретча (из кадра): досылает позицию в аудиодвижок с троттлингом,
+   * а при замершей руке закрепляет её одним seek'ом (столл). Если
+   * предусловия захвата потеряны (стоп, обесточивание, тонарм уехал),
+   * отпускает пластинку. Паритет: `tick_vinyl_scratch` в
+   * `crates/wp-app/src/vinyl.rs`. */
+  private tickVinylScratch(now: number): void {
+    const scratch = this.vinylScratch;
+    if (scratch === null) {
+      return;
+    }
+    // Предусловия захвата: питание, надетый диск и тонарм на пластинке.
+    // Стоп/пауза/обесточивание снимают иглу с диска — пластинку пора
+    // отпустить.
+    const healthy =
+      this.state.powerOn &&
+      this.vinylMech.hasTracks &&
+      this.vinylMech.tonearmOnRecord();
+    if (!healthy) {
+      // На паузе позиция сохранена — досылаем её; при остановке позиция
+      // уже сброшена, seek не нужен.
+      this.onVinylScratchEnd(this.state.transport !== "none");
+      return;
+    }
+    // Позиция уходит в движок не чаще VINYL_SCRATCH_SEEK_MS: и при движении
+    // руки (звук следует за ней), и при столле — но столл закрепляется одним
+    // seek'ом: на iOS каждый seek перезапускает буферный источник, и
+    // повторять его каждый кадр незачем.
+    const moved = scratch.pending !== scratch.lastSent;
+    const idle = now - scratch.lastMove >= VINYL_SCRATCH_STALL_MS;
+    const due = now - scratch.lastSeek >= VINYL_SCRATCH_SEEK_MS;
+    if (due && !scratch.stalled && (moved || idle)) {
+      scratch.lastSeek = now;
+      scratch.lastSent = scratch.pending;
+      if (idle) {
+        scratch.stalled = true;
+      }
+      this.engine.seek(scratch.pending);
+    }
   }
 
   /** Перемотка ленты защёлкой «Ноты» (prev/next — `nota_rewind`): звук
@@ -1833,6 +2022,13 @@ export class NotaApp {
     if (this.rewind) {
       return;
     }
+    // Во время скретча «винила» пластинка в руке: конец файла не должен
+    // переключать плейлист — рука может держать её у самого конца дорожки
+    // (позиция ограничена с запасом), а автопереход случится после
+    // отпускания пластинки.
+    if (this.vinylScratch !== null) {
+      return;
+    }
     if (this.currentIndex + 1 < this.tracks.length) {
       this.select(this.currentIndex + 1, true);
       return;
@@ -1947,6 +2143,9 @@ export class NotaApp {
       this.paintCounter();
     }
     this.tickRewind(dt);
+    // Скретч «винила»: досылка позиции в аудиодвижок, столл и проверка
+    // предусловий захвата (см. `tickVinylScratch`).
+    this.tickVinylScratch(time);
 
     // Винил: пластинка и тонарм живут, пока открыто их окно; запрошенный
     // запуск стартует с касания иглы.
@@ -1998,7 +2197,10 @@ export class NotaApp {
       recording ||
       this.rewind ||
       vinylMoving ||
-      this.vinylPendingStart
+      this.vinylPendingStart ||
+      // Скретч: кадр нужен тику досылки позиции, даже когда диск в руке и
+      // механика ничего не двигается.
+      this.vinylScratch !== null
     ) {
       this.raf = requestAnimationFrame(this.frame);
     } else {

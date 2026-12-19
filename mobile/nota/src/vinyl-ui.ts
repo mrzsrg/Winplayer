@@ -12,9 +12,12 @@
 import layoutJson from "./generated/vinyl-layout.json";
 import {
   VINYL_HOLD_DELAY_MS,
+  VINYL_SCRATCH_R_OUTER,
   vinylButtonLit,
   vinylPitchAngle,
   vinylPitchDragLevel,
+  vinylScratchAngle,
+  vinylScratchHit,
   vinylVolumeLevel,
   vinylVolumeThumbRect,
   type VinylMechanics,
@@ -106,6 +109,14 @@ export interface VinylCallbacks {
   onVolume: (level: number, live: boolean) => void;
   /** Текущее положение ручки строуба: от него идёт отсчёт перетаскивания. */
   getPitchLevel: () => number;
+  /** Палец берёт пластинку за бороздки («диджейский» скретч): угол курсора
+   * относительно оси в момент захвата. Возвращает `true`, если захват
+   * состоялся — только тогда зона забирает жест у пальца. */
+  onScratchBegin: (angle: number) => boolean;
+  /** Движение руки: угол курсора относительно оси пластинки (рад). */
+  onScratchMove: (angle: number) => void;
+  /** Пластинка отпущена: мотор снова правит вращением. */
+  onScratchEnd: () => void;
 }
 
 function pxX(value: number): string {
@@ -383,6 +394,30 @@ export function buildVinyl(
   root.append(volumeZone);
   attachVolume(volumeZone, root, callbacks);
 
+  // ── Скретч «винила» («диджейский» режим) ─────────────────────────────
+  // Зона накрывает весь прямоугольник кольца бороздок, но жест берётся
+  // только внутри самого кольца (`vinylScratchHit`): этикетка и пространство
+  // за пластинкой жесту не мешают. Радиусы и ось — те же, что в Windows
+  // (`VINYL_SCRATCH_R_*`, `pivots.disk`).
+  const scratchZone = document.createElement("div");
+  scratchZone.className = "hit vinyl-zone";
+  // Свайп окон и панорама здесь не начинаются: пластинка в руке.
+  scratchZone.dataset.noswipe = "1";
+  scratchZone.setAttribute("role", "slider");
+  scratchZone.setAttribute("aria-label", "Скретч (пластинка)");
+  const scratchRect: Rect = [
+    pivots.disk[0] - VINYL_SCRATCH_R_OUTER,
+    pivots.disk[1] - VINYL_SCRATCH_R_OUTER,
+    VINYL_SCRATCH_R_OUTER * 2,
+    VINYL_SCRATCH_R_OUTER * 2,
+  ];
+  scratchZone.style.left = pxX(scratchRect[0]);
+  scratchZone.style.top = pxY(scratchRect[1]);
+  scratchZone.style.width = pxX(scratchRect[2]);
+  scratchZone.style.height = pxY(scratchRect[3]);
+  root.append(scratchZone);
+  attachScratch(scratchZone, root, callbacks);
+
   // ── Ссылки и обновления ─────────────────────────────────────────────────
   const refs: VinylRefs = {
     root,
@@ -588,6 +623,81 @@ function attachPitch(
       zone.releasePointerCapture(event.pointerId);
     }
     callbacks.onPitch(callbacks.getPitchLevel(), false);
+  };
+  zone.addEventListener("pointerup", finish);
+  zone.addEventListener("pointercancel", finish);
+  zone.addEventListener("contextmenu", (event) => event.preventDefault());
+}
+
+/** Пластинка в руке («диджейский» скретч): палец берёт кольцо бороздок, и
+ * угол руки вокруг оси ведёт диск и позицию звука (в звук их переводит
+ * приложение — как `move_vinyl_scratch` в wp-app). Зона накрывает весь
+ * прямоугольник кольца, но жест берётся только внутри него: касания этикетки
+ * и пространства за пластинкой зона игнорирует. */
+function attachScratch(
+  zone: HTMLDivElement,
+  root: HTMLDivElement,
+  callbacks: VinylCallbacks,
+): void {
+  let holding = false;
+  // Точка в design-единицах полотна: верх левого угла и масштаб снимаются с
+  // трансформированного корня на каждом движении (как у громкости, но с
+  // пересчётом): щипок-зум может поменяться посреди жеста, и жест должен
+  // оставаться привязанным к пальцу.
+  const designPoint = (event: PointerEvent): [number, number] => {
+    const rect = root.getBoundingClientRect();
+    const scale = Math.max(1, rect.width) / W;
+    return [
+      (event.clientX - rect.left) / scale,
+      (event.clientY - rect.top) / scale,
+    ];
+  };
+
+  zone.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    // Жест принадлежит зоне: карусель окон и кнопки за ней не реагируют.
+    event.stopPropagation();
+    if (holding) {
+      return;
+    }
+    const point = designPoint(event);
+    if (!vinylScratchHit(point, vinylLayout.pivots.disk)) {
+      // Этикетка или пространство за пластинкой: пластинку не хватаем.
+      return;
+    }
+    if (
+      !callbacks.onScratchBegin(
+        vinylScratchAngle(point, vinylLayout.pivots.disk),
+      )
+    ) {
+      // Предусловия захвата не выполнены (питание, диск, тонарм) — жест
+      // остаётся у зоны, но скретча не начинается.
+      return;
+    }
+    holding = true;
+    zone.setPointerCapture(event.pointerId);
+    zone.classList.add("dragging");
+  });
+
+  zone.addEventListener("pointermove", (event) => {
+    if (!holding) {
+      return;
+    }
+    callbacks.onScratchMove(
+      vinylScratchAngle(designPoint(event), vinylLayout.pivots.disk),
+    );
+  });
+
+  const finish = (event: PointerEvent) => {
+    if (!holding) {
+      return;
+    }
+    holding = false;
+    zone.classList.remove("dragging");
+    if (zone.hasPointerCapture(event.pointerId)) {
+      zone.releasePointerCapture(event.pointerId);
+    }
+    callbacks.onScratchEnd();
   };
   zone.addEventListener("pointerup", finish);
   zone.addEventListener("pointercancel", finish);

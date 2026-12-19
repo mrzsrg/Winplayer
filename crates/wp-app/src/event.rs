@@ -190,6 +190,11 @@ impl ApplicationHandler<AppEvent> for App {
         self.sync_nota_tracks();
         self.sync_vinyl_tracks();
         self.handle_track_end();
+        // Скретч «винила»: досылка позиции в аудиодвижок (при движении руки
+        // или при столле) и проверка предусловий захвата. Идём после
+        // `handle_track_end`: если трек кончился, игла уже снята с диска —
+        // пластинка отпускается на этом же тике.
+        self.tick_vinyl_scratch(now);
         if self.poll_recording_result() {
             redraw = true;
         }
@@ -347,11 +352,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 let changed = match state.kind {
                     WindowKind::Kassette => state.renderer.advance_kassette(dt, playing),
-                    WindowKind::Nota => {
-                        state
-                            .renderer
-                            .tick_nota(dt, nota_vu_left, nota_vu_right)
-                    }
+                    WindowKind::Nota => state.renderer.tick_nota(dt, nota_vu_left, nota_vu_right),
                     // Пластинка «винила» крутится под музыку и на паузе, а
                     // тонарм плавно идёт к цели — кадр нужен каждый тик.
                     WindowKind::Vinyl => state.renderer.advance_vinyl(dt),
@@ -732,6 +733,16 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // Скретч «винила»: правая кнопка держит пластинку, и её
+                // движение ведёт диск и позицию звука. Жест важнее перетаскивания
+                // окна, ресайза и подсказок курсора — обрабатываем первыми.
+                if self.vinyl_scratch.is_some() {
+                    if let Some(state) = self.state_mut(window_id) {
+                        state.cursor = position;
+                    }
+                    self.move_vinyl_scratch(window_id);
+                    return;
+                }
                 let (window_dragging, window_resizing) = self
                     .state_mut(window_id)
                     .map(|state| {
@@ -778,6 +789,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                // Пластинка ушла из-под курсора вместе с захватом: скретч
+                // заканчивается, позиция закрепляется последним seek'ом.
+                if self.vinyl_scratch.is_some() {
+                    self.end_vinyl_scratch(true);
+                }
                 self.hold = None;
                 if let Some(state) = self.state_mut(window_id)
                     && state.drag.is_none()
@@ -810,9 +826,15 @@ impl ApplicationHandler<AppEvent> for App {
                                 self.open_vinyl_view(event_loop);
                                 return;
                             }
-                            // Правый клик по опорному диску «винила» открывает
-                            // катушечный магнитофон «Нота-202».
+                            // Правый клик по чёрной области с бороздками —
+                            // «диджейский» скретч: пластинка берётся рукой, и
+                            // угол диска с позицией звука следуют за курсором.
+                            // Остальное (этикетка, кант опорного диска) как
+                            // раньше открывает «Ноту-202».
                             Some(WindowKind::Vinyl) => {
+                                if self.start_vinyl_scratch(window_id) {
+                                    return;
+                                }
                                 let on_platter = self.state_mut(window_id).is_some_and(|state| {
                                     state.renderer.vinyl_platter_at(state.cursor)
                                 });
@@ -862,6 +884,10 @@ impl ApplicationHandler<AppEvent> for App {
                         if let Some(state) = self.state_mut(window_id) {
                             state.window.request_redraw();
                         }
+                    } else if self.vinyl_scratch.is_some() {
+                        // Отпущена правая кнопка: пластинка возвращается мотору
+                        // (скретч). Позиция уже догнана тиком, досылаем последнюю.
+                        self.end_vinyl_scratch(true);
                     }
                     return;
                 }
@@ -912,15 +938,15 @@ impl ApplicationHandler<AppEvent> for App {
                         // нажатии, а не на отпускании — иначе звук опаздывает
                         // за пальцем на всё время удержания. Действие остаётся
                         // за отпусканием.
-                        let pressed = self.state_mut(window_id).and_then(|state| {
-                            match state.kind {
-                                WindowKind::Nota | WindowKind::Vinyl => state
-                                    .renderer
-                                    .pressed_action()
-                                    .map(|action| (state.kind, action)),
-                                _ => None,
-                            }
-                        });
+                        let pressed =
+                            self.state_mut(window_id)
+                                .and_then(|state| match state.kind {
+                                    WindowKind::Nota | WindowKind::Vinyl => state
+                                        .renderer
+                                        .pressed_action()
+                                        .map(|action| (state.kind, action)),
+                                    _ => None,
+                                });
                         match pressed {
                             Some((WindowKind::Nota, action)) => {
                                 self.nota_press_down(window_id, action);

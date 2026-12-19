@@ -47,7 +47,11 @@ impl Renderer {
             VINYL_SPIN_DOWN_RATE
         };
         vinyl.spin = vinyl_spin_step(vinyl.spin, target_speed, rate, driving, dt);
-        if vinyl.spin != 0.0 {
+        // Скретч: пластинка в руке — мотор продолжает набирать обороты, но
+        // угол задаёт рука (`vinyl_scratch_set`), а не инерция. После
+        // отпускания диск подхватывается мотором с уже накопленной скорости —
+        // как настоящий маховик, который догоняет руку.
+        if vinyl.spin != 0.0 && !vinyl.scratch_held {
             // При перемотке назад угол уходит в отрицательные значения:
             // держим его в [0, TAU), чтобы поворот спрайтов оставался
             // однообразным.
@@ -260,6 +264,85 @@ impl Renderer {
     /// Попадает ли правый клик в опорный диск (переход «винил → нота»).
     pub fn vinyl_platter_at(&self, position: PhysicalPosition<f64>) -> bool {
         self.kind == WindowKind::Vinyl && vinyl_platter_hit(self.design_point(position))
+    }
+
+    /// Попадает ли правый клик в кольцо бороздок пластинки — зону «диджейского»
+    /// скретча. Требуется надетый диск: по пустому шпинделю пластинку не
+    /// схватишь (тогда правый клик, как раньше, открывает «Ноту-202»).
+    pub fn vinyl_scratch_at(&self, position: PhysicalPosition<f64>) -> bool {
+        self.kind == WindowKind::Vinyl
+            && self.vinyl.as_ref().is_some_and(|vinyl| vinyl.has_tracks)
+            && vinyl_scratch_hit(self.design_point(position))
+    }
+
+    /// Угол курсора относительно оси пластинки (рад): отсчёт руки во время
+    /// скретча. Считается всегда — во время скретча рука может уйти за край
+    /// окна (winit держит захват), и угол всё равно должен считаться.
+    pub fn vinyl_scratch_angle(&self, position: PhysicalPosition<f64>) -> f32 {
+        vinyl_scratch_angle(self.design_point(position))
+    }
+
+    /// Текущий угол пластинки (рад): точка отсчёта руки в момент захвата.
+    pub fn vinyl_disk_angle(&self) -> f32 {
+        self.vinyl.as_ref().map_or(0.0, |vinyl| vinyl.angle)
+    }
+
+    /// Пластинка в руке: правая кнопка нажата на бороздках. Мотор продолжает
+    /// крутить шпиндель, но угол диска задаёт рука. Возвращает `true`, если
+    /// состояние изменилось.
+    pub fn vinyl_scratch_begin(&mut self) -> bool {
+        let Some(vinyl) = self.vinyl.as_mut() else {
+            return false;
+        };
+        if vinyl.scratch_held {
+            return false;
+        }
+        vinyl.scratch_held = true;
+        true
+    }
+
+    /// Ставит пластинку под углом, заданным рукой: накопленный поворот курсора
+    /// прибавляется к углу захвата. Возвращает `true`, если кадр нужно
+    /// перерисовать (спрайты и надпись на этикетке поворачиваются с диском).
+    pub fn vinyl_scratch_set(&mut self, angle: f32) -> bool {
+        let Some(vinyl) = self.vinyl.as_mut() else {
+            return false;
+        };
+        if !vinyl.scratch_held {
+            return false;
+        }
+        // Держим угол в [0, TAU): спрайты поворачиваются на любой угол,
+        // но накопленное значение руки иначе ушло бы за пределы круга.
+        let mut next = angle % TAU;
+        if next < 0.0 {
+            next += TAU;
+        }
+        vinyl.angle = next;
+        self.rebuild_sprites();
+        // Надпись на этикетке следует за вращением пластинки (как в
+        // `advance_vinyl`): вершины перезаписываются на каждое движение руки.
+        if let Some(bytes) = self.vinyl_text_quad() {
+            self.queue.write_buffer(&self.text_buffer, 0, &bytes);
+        }
+        true
+    }
+
+    /// Отпускает пластинку: мотор снова правит вращением с накопленной
+    /// скорости. Возвращает `true`, если состояние изменилось.
+    pub fn vinyl_scratch_end(&mut self) -> bool {
+        let Some(vinyl) = self.vinyl.as_mut() else {
+            return false;
+        };
+        if !vinyl.scratch_held {
+            return false;
+        }
+        vinyl.scratch_held = false;
+        true
+    }
+
+    /// Пластинка сейчас в руке (скретч)?
+    pub fn vinyl_scratching(&self) -> bool {
+        self.vinyl.as_ref().is_some_and(|vinyl| vinyl.scratch_held)
     }
 
     /// Тянется ли сейчас бегунок громкости: приложение подтягивает уровень

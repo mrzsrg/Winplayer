@@ -2,7 +2,11 @@
 //!
 //! Цепочка мини-режимов: «кассета → винил → нота». Правый клик по кассете
 //! открывает проигрыватель виниловых дисков, правый клик по опорному диску —
-//! катушечный магнитофон «Нота-202».
+//! катушечный магнитофон «Нота-202». Правый клик по чёрной области с
+//! бороздками — «диджейский» скретч: пластинка берётся рукой, и угол диска
+//! с позицией звука следуют за курсором (см. `start_vinyl_scratch`).
+
+use std::f32::consts::{PI, TAU};
 
 use super::*;
 
@@ -253,6 +257,172 @@ impl App {
             }
             // Игла ещё в пути: ждём следующего тика.
             Some(_) => {}
+        }
+    }
+
+    // ── Скретч «винила» («диджейский» режим) ─────────────────────────────
+
+    /// Правый клик по кольцу бороздок: рука берёт пластинку («диджейский»
+    /// скретч). Угол диска и позиция звука дальше следуют за курсором, пока
+    /// кнопка нажата. Возвращает `true`, если захват случился — тогда вызывающий
+    /// не должен открывать «Ноту-202» по этому же клику.
+    ///
+    /// Захват возможен только на надетый диск с опущенным тонармом: по
+    /// пустому шпинделю и с поднятой иглой пластинку не схватишь (правый
+    /// клик там, как раньше, открывает «Нота-202»).
+    pub(crate) fn start_vinyl_scratch(&mut self, window_id: WindowId) -> bool {
+        if self.vinyl_scratch.is_some() {
+            return false;
+        }
+        if !self.is_power_on() || self.playlist.is_empty() {
+            return false;
+        }
+        let Some(index) = self
+            .states
+            .iter()
+            .position(|state| state.window.id() == window_id && state.kind == WindowKind::Vinyl)
+        else {
+            return false;
+        };
+        let cursor = self.states[index].cursor;
+        if !self.states[index].renderer.vinyl_scratch_at(cursor)
+            || !self.states[index].renderer.vinyl_tonearm_on_record()
+        {
+            return false;
+        }
+        let angle = self.states[index].renderer.vinyl_scratch_angle(cursor);
+        let disc_angle = self.states[index].renderer.vinyl_disk_angle();
+        let base = self.audio.position_secs();
+        if !self.states[index].renderer.vinyl_scratch_begin() {
+            return false;
+        }
+        let now = Instant::now();
+        self.vinyl_scratch = Some(VinylScratch {
+            last_angle: angle,
+            accumulated: 0.0,
+            disc_angle,
+            base_position: base,
+            pending: base,
+            last_sent: base,
+            last_move: now,
+            last_seek: now,
+        });
+        self.states[index].window.set_cursor(CursorIcon::Grabbing);
+        self.states[index].window.request_redraw();
+        log::info!("vinyl: scratch — record in hand");
+        true
+    }
+
+    /// Движение руки с пластинкой: угол курсора разворачивается в накопленный
+    /// поворот, пластинка ставится под этим углом. Позиция звука пересчитывается,
+    /// но в аудиодвижок уходит не здесь, а на тике — с троттлингом
+    /// (см. `tick_vinyl_scratch`): движения мыши приходят чаще, чем звук
+    /// успевает переключаться.
+    pub(crate) fn move_vinyl_scratch(&mut self, window_id: WindowId) {
+        let angle = {
+            let Some(state) = self
+                .states
+                .iter()
+                .find(|state| state.window.id() == window_id)
+            else {
+                return;
+            };
+            state.renderer.vinyl_scratch_angle(state.cursor)
+        };
+        let Some(scratch) = self.vinyl_scratch.as_mut() else {
+            return;
+        };
+        // Развёртка угла через границу ±π: рука, обогнувшая ось, не должна
+        // «перепрыгивать» на пол-оборота.
+        let mut delta = angle - scratch.last_angle;
+        if delta > PI {
+            delta -= TAU;
+        } else if delta < -PI {
+            delta += TAU;
+        }
+        scratch.accumulated += delta;
+        scratch.last_angle = angle;
+        // Один оборот руки — одна секунда музыки, делённая на темп строуба:
+        // пластинка и звук движутся вместе (паритет с PWA: `vinylScratchPosition`).
+        let pitch = self
+            .states
+            .iter()
+            .find(|state| state.window.id() == window_id)
+            .map_or(1.0, |state| state.renderer.vinyl_pitch()) as f64;
+        let limit = (self.audio.duration_secs() - VINYL_SCRATCH_END_MARGIN).max(0.0);
+        let mapped = (scratch.base_position
+            + scratch.accumulated as f64 / (VINYL_DISK_SPEED as f64 * pitch))
+            .clamp(0.0, limit);
+        scratch.pending = mapped;
+        scratch.last_move = Instant::now();
+        if let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.window.id() == window_id)
+            && state
+                .renderer
+                .vinyl_scratch_set(scratch.disc_angle + scratch.accumulated)
+        {
+            state.window.request_redraw();
+        }
+    }
+
+    /// Отпускание пластинки: последняя позиция уходит в аудиодвижок, мотор
+    /// снова правит вращением. `seek` — слать ли позицию: при потере
+    /// предусловий (стоп, обесточивание) позиция уже сброшена — досылать
+    /// нечего; на паузе позиция сохранена, и seek её закрепляет.
+    pub(crate) fn end_vinyl_scratch(&mut self, seek: bool) {
+        let Some(scratch) = self.vinyl_scratch.take() else {
+            return;
+        };
+        if seek {
+            self.audio.seek_secs(scratch.pending);
+        }
+        if let Some(state) = self
+            .states
+            .iter_mut()
+            .find(|state| state.kind == WindowKind::Vinyl)
+        {
+            state.renderer.vinyl_scratch_end();
+            state.window.set_cursor(CursorIcon::Default);
+            state.window.request_redraw();
+        }
+        log::info!("vinyl: scratch — record released");
+    }
+
+    /// Тик скретча (вызывается на каждом `about_to_wait`): досылает позицию
+    /// в аудиодвижок с троттлингом, а при замершей руке закрепляет её —
+    /// столл: звук так же замирает, как пластинка под рукой. Если предусловия
+    /// захвата потеряны (стоп, обесточивание, смена трека), отпускает
+    /// пластинку.
+    pub(crate) fn tick_vinyl_scratch(&mut self, now: Instant) {
+        if self.vinyl_scratch.is_none() {
+            return;
+        }
+        // Предусловия захвата: питание, надетый диск и тонарм на пластинке.
+        // Стоп/пауза/обесточивание снимают иглу с диска — пластинку пора отпустить.
+        let healthy = self.is_power_on()
+            && !self.playlist.is_empty()
+            && self.states.iter().any(|state| {
+                state.kind == WindowKind::Vinyl && state.renderer.vinyl_tonearm_on_record()
+            });
+        if !healthy {
+            let paused = self.audio.state() == AudioPlaybackState::Paused;
+            self.end_vinyl_scratch(paused);
+            return;
+        }
+        // Позиция уходит в аудиодвижок не чаще VINYL_SCRATCH_SEEK_INTERVAL:
+        // и при движении руки (звук следует за ней), и при замершей руке —
+        // тот же кусок позиции повторяется, и звук замирает вместе с пластинкой.
+        let Some(scratch) = self.vinyl_scratch.as_mut() else {
+            return;
+        };
+        let idle = now.duration_since(scratch.last_move) >= VINYL_SCRATCH_STALL_DELAY;
+        let due = now.duration_since(scratch.last_seek) >= VINYL_SCRATCH_SEEK_INTERVAL;
+        if due && (idle || scratch.pending != scratch.last_sent) {
+            scratch.last_seek = now;
+            scratch.last_sent = scratch.pending;
+            self.audio.seek_secs(scratch.pending);
         }
     }
 }

@@ -59,7 +59,18 @@ pub(crate) const VINYL_FIXATOR_OPEN_DELAY: f32 = 0.2;
 
 /// Скорость вращения пластинки: стандарт LP — 33⅓ оборота в минуту
 /// (0,5556 об/с ≈ 3,49 рад/с). На этикетке в PSD тоже «33».
-pub(crate) const VINYL_DISK_SPEED: f32 = TAU * (100.0 / 3.0) / 60.0;
+/// Экспортируется наружу: приложение «винила» переводит поворот диска в руке
+/// (скретч) в секунды позиции по этой же скорости (см. `VinylScratch`).
+pub const VINYL_DISK_SPEED: f32 = TAU * (100.0 / 3.0) / 60.0;
+
+/// Внутренний и внешний радиусы зоны захвата бороздок пластинки — чёрной
+/// области между этикеткой и краем диска («диджейский» скретч: правая кнопка
+/// мыши на Windows, палец в PWA). Радиусы сняты со спрайта `vinyl_disk`
+/// (полотно 1500×1484, ось ≈ 750,749.5): кромка синей этикетки ≈ 250 px,
+/// край диска ≈ 713 px; спрайт рисуется 1:1, поэтому design-единицы совпадают
+/// с пикселями полотна. Паритет: `VINYL_SCRATCH_R_*` в `mobile/nota/src/vinyl.ts`.
+pub(crate) const VINYL_SCRATCH_R_INNER: f32 = 254.0;
+pub(crate) const VINYL_SCRATCH_R_OUTER: f32 = 712.0;
 
 /// Во сколько раз опорный диск с пластинкой ускоряется на время удержания
 /// NEXT/PREV относительно штатных 33⅓. Перемотка удержанием двигает позицию
@@ -140,6 +151,24 @@ pub(crate) fn vinyl_platter_hit(point: [f32; 2]) -> bool {
     let dx = point[0] - center[0];
     let dy = point[1] - center[1];
     dx * dx + dy * dy <= radius * radius
+}
+
+/// Попадает ли точка в кольцо бороздок пластинки (зона «диджейского» захвата):
+/// чёрная область между этикеткой и краем диска. Паритет: `vinylScratchHit`
+/// в `mobile/nota/src/vinyl.ts`.
+pub(crate) fn vinyl_scratch_hit(point: [f32; 2]) -> bool {
+    let dx = point[0] - VINYL_DISK_PIVOT[0];
+    let dy = point[1] - VINYL_DISK_PIVOT[1];
+    let dist2 = dx * dx + dy * dy;
+    (VINYL_SCRATCH_R_INNER * VINYL_SCRATCH_R_INNER..=VINYL_SCRATCH_R_OUTER * VINYL_SCRATCH_R_OUTER)
+        .contains(&dist2)
+}
+
+/// Угол точки относительно оси пластинки (рад): отсчёт для руки во время
+/// скретча — рука «берёт» пластинку под этим углом и водит её вокруг оси.
+/// Паритет: `vinylScratchAngle` в `mobile/nota/src/vinyl.ts`.
+pub(crate) fn vinyl_scratch_angle(point: [f32; 2]) -> f32 {
+    (point[1] - VINYL_DISK_PIVOT[1]).atan2(point[0] - VINYL_DISK_PIVOT[0])
 }
 
 /// Центр пластинки: вокруг него вращаются диск, площадка названия и текст.
@@ -279,6 +308,10 @@ pub(crate) struct VinylState {
     pub(crate) power_on: bool,
     /// Название трека на площадке `track_title`.
     pub(crate) title: String,
+    /// Пластинка в руке («диджейский» скретч): правая кнопка мыши на Windows,
+    /// палец в PWA. Мотор продолжает крутить шпиндель, но угол диска задаёт
+    /// рука (`Renderer::vinyl_scratch_set`), а позиция звука едет за поворотом.
+    pub(crate) scratch_held: bool,
 }
 
 impl VinylState {
@@ -299,6 +332,7 @@ impl VinylState {
             // главного окна при открытии окна и после анимации питания.
             power_on: false,
             title: String::new(),
+            scratch_held: false,
         }
     }
 

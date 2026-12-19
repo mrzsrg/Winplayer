@@ -401,7 +401,11 @@ fn vinyl_volume_thumb_reaches_the_trough_top_at_max() {
     let top = vinyl_volume_thumb_rect(1.0);
     let bottom = vinyl_volume_thumb_rect(0.0);
     assert!((top[1] - 1145.0).abs() < 1e-4, "верх бегунка {}", top[1]);
-    assert!((bottom[1] - 1580.0).abs() < 1e-4, "низ бегунка {}", bottom[1]);
+    assert!(
+        (bottom[1] - 1580.0).abs() < 1e-4,
+        "низ бегунка {}",
+        bottom[1]
+    );
     assert!((vinyl_volume_level(1200.0) - 1.0).abs() < 1e-6);
     assert!(vinyl_volume_level(1145.0) >= 1.0);
     assert_eq!(vinyl_volume_level(1635.0), 0.0);
@@ -425,4 +429,63 @@ fn vinyl_title_rect_fits_the_new_title_patch() {
         ((rect[0] + rect[2] * 0.5) - vinyl_disk_pivot()[0]).abs() <= 0.01,
         "надпись не отцентрирована по оси пластинки"
     );
+}
+
+#[test]
+fn vinyl_scratch_zone_covers_the_grooves_but_not_the_label() {
+    // Кольцо бороздок — зона «диджейского» захвата: оно должно накрывать
+    // чёрную область между этикеткой и краем диска, но не этикетку и не
+    // пространство за пластинкой (там правый клик по-прежнему открывает
+    // «Ноту-202» через `vinyl_platter_hit`).
+    let pivot = vinyl_disk_pivot();
+    let mid = (VINYL_SCRATCH_R_INNER + VINYL_SCRATCH_R_OUTER) * 0.5;
+    for offset in [[mid, 0.0], [-mid, 0.0], [0.0, mid], [0.0, -mid]] {
+        assert!(
+            vinyl_scratch_hit([pivot[0] + offset[0], pivot[1] + offset[1]]),
+            "точка {:?} в бороздках, но зона её не видит",
+            offset
+        );
+    }
+    // Границы включительно: точка на кромке этикетки и на краю диска — ещё бороздки.
+    assert!(vinyl_scratch_hit([
+        pivot[0] + VINYL_SCRATCH_R_INNER,
+        pivot[1]
+    ]));
+    assert!(vinyl_scratch_hit([
+        pivot[0] + VINYL_SCRATCH_R_OUTER,
+        pivot[1]
+    ]));
+    // Этикетка — не бороздки: правый клик по ней открывает «Ноту-202».
+    assert!(!vinyl_scratch_hit(pivot));
+    assert!(!vinyl_scratch_hit([pivot[0] + 100.0, pivot[1]]));
+    // За пределами диска зоны тоже нет.
+    assert!(!vinyl_scratch_hit([
+        pivot[0] + VINYL_SCRATCH_R_OUTER + 1.0,
+        pivot[1]
+    ]));
+    // Кольцо лежит внутри полотна пластинки: рука не уходит за спрайт.
+    assert!(VINYL_SCRATCH_R_OUTER <= VINYL_DISK[2].min(VINYL_DISK[3]) * 0.5);
+    // Внутренний радиус заведомо больше кромки этикетки (≈250 px по PSD):
+    // рука не хватает пластинку за этикетку. Проверка константная — уходит
+    // в const-блок, иначе clippy ругается на assert с константным значением.
+    const {
+        assert!(VINYL_SCRATCH_R_INNER > 250.0);
+    };
+}
+
+#[test]
+fn vinyl_scratch_angle_tracks_the_hand_around_the_axis() {
+    // Угол руки считается от оси пластинки (экранные координаты: y вниз):
+    // вправо — 0, вниз — π/2, влево — ±π, вверх — −π/2. По этому углу
+    // приложение разворачивает накопленный поворот курсора в секунды позиции.
+    let pivot = VINYL_DISK_PIVOT;
+    let eps = 1e-4;
+    let angle = |dx: f32, dy: f32| vinyl_scratch_angle([pivot[0] + dx, pivot[1] + dy]);
+    assert!(angle(400.0, 0.0).abs() < eps);
+    assert!((angle(0.0, 400.0) - std::f32::consts::FRAC_PI_2).abs() < eps);
+    assert!((angle(-400.0, 0.0).abs() - std::f32::consts::PI).abs() < eps);
+    assert!((angle(0.0, -400.0) + std::f32::consts::FRAC_PI_2).abs() < eps);
+    // Четверть оборота вокруг оси — ровно π/2: поворот руки читается без разрывов.
+    let quarter = angle(0.0, 400.0) - angle(400.0, 0.0);
+    assert!((quarter - std::f32::consts::FRAC_PI_2).abs() < eps);
 }

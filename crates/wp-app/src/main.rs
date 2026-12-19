@@ -22,7 +22,7 @@ use wp_audio::{
 use wp_core::WindowKind;
 use wp_ui::{
     ButtonAction, GpuContext, NotaPress, NotaStatus, NotaTransport, PlaylistRow, PowerState,
-    RenderError, Renderer, VideoControlHit, VideoNotice, VideoSurface,
+    RenderError, Renderer, VINYL_DISK_SPEED, VideoControlHit, VideoNotice, VideoSurface,
 };
 use wp_video::VideoPlayer;
 
@@ -86,6 +86,19 @@ const FULLSCREEN_CONTROLS_FRAME: Duration = Duration::from_millis(16);
 const FULLSCREEN_CONTROLS_ZONE: f64 = 0.80;
 const DROP_DELAY: Duration = Duration::from_millis(120);
 const SEEK_THROTTLE: Duration = Duration::from_millis(100);
+
+/// Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
+/// в руке (правая кнопка). Аудиодвижок делает seek этой частотой — звук
+/// следует за рукой; между seek'ами плеер доигрывает текущий кусок на 1×.
+/// Паритет: `VINYL_SCRATCH_SEEK_MS` в `mobile/nota/src/vinyl.ts`.
+const VINYL_SCRATCH_SEEK_INTERVAL: Duration = Duration::from_millis(25);
+/// Скретч «винила»: рука замерла дольше этого — позиция закрепляется
+/// (столл): звук так же замирает, как пластинка под рукой. Паритет:
+/// `VINYL_SCRATCH_STALL_MS` в `mobile/nota/src/vinyl.ts`.
+const VINYL_SCRATCH_STALL_DELAY: Duration = Duration::from_millis(120);
+/// Скретч «винила»: отступ от конца ленты, чтобы дотягивание руки до самого
+/// конца не обрывало трек посреди скретча — конец придёт после отпускания.
+const VINYL_SCRATCH_END_MARGIN: f64 = 0.01;
 
 /// Шаг громкости: одна цифра индикатора «VOL LVL» (0..10).
 const VOLUME_STEP: f32 = 0.1;
@@ -344,6 +357,10 @@ struct App {
     /// начнётся только после того, как игла коснётся диска (см.
     /// `cue_vinyl_start` и `pump_vinyl_pending_start`).
     vinyl_pending_start: bool,
+    /// Скретч «винила»: пластинка в руке правой кнопки — угол диска и позиция
+    /// звука идут за курсором (см. `start_vinyl_scratch`). `None` — пластинка
+    /// не в руке.
+    vinyl_scratch: Option<VinylScratch>,
     /// Кнопка «ЗАПИСЬ» нажата и команда запуска записи уже отправлена, но
     /// аудиопоток мог её ещё не обработать. Нужно, чтобы Stop/выключение
     /// питания не потерялись из-за гонки с запуском.
@@ -369,6 +386,34 @@ struct HoldRepeat {
     next: Option<Instant>,
     /// Был ли уже хотя бы один автоповтор (тогда клик при отпускании не считается).
     repeated: bool,
+}
+
+/// Состояние пластинки «винила» в руке («диджейский» скретч): правая кнопка
+/// взяла бороздки, и угол диска с позицией звука следуют за курсором.
+#[derive(Clone, Copy, Debug)]
+struct VinylScratch {
+    /// Угол курсора в момент захвата (рад): точка отсчёта для развёртки.
+    last_angle: f32,
+    /// Накопленный поворот руки относительно точки захвата (рад): на столько
+    /// же повёрнута пластинка и на столько же сдвинута позиция звука.
+    accumulated: f32,
+    /// Угол пластинки в момент захвата (рад): к нему прибавляется поворот руки.
+    disc_angle: f32,
+    /// Позиция трека в момент захвата (с): к ней прибавляется поворот руки,
+    /// переведённый в секунды через скорость пластинки.
+    base_position: f64,
+    /// Последняя вычисленная позиция: уходит в аудиодвижок на тике (при
+    /// движении или при замершей руке — столл).
+    pending: f64,
+    /// Позиция, последний раз отправленная в аудиодвижок: пока она не изменилась
+    /// и рука не замерла, досылать нечего.
+    last_sent: f64,
+    /// Момент последнего движения руки: замерла дольше
+    /// `VINYL_SCRATCH_STALL_DELAY` — начинается столл.
+    last_move: Instant,
+    /// Момент последней отправки позиции: отправки троттлятся
+    /// `VINYL_SCRATCH_SEEK_INTERVAL`.
+    last_seek: Instant,
 }
 
 impl HoldRepeat {
@@ -611,6 +656,7 @@ impl App {
             silent_autoplay: false,
             silence_requested: false,
             vinyl_pending_start: false,
+            vinyl_scratch: None,
             record_requested: false,
             record_outstanding: 0,
             last_volume: None,

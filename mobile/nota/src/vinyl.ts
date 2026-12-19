@@ -205,6 +205,39 @@ export function vinylPitchDragLevel(startLevel: number, dy: number): number {
   return clamp01(startLevel + dy / VINYL_PITCH_DRAG_SPAN);
 }
 
+/** Кольцо бороздок (design-единицы) — зона «диджейского» захвата: чёрная
+ * область между кромкой этикетки и краем диска. Радиусы подобраны по PSD:
+ * кромка этикетки ≈ 250 px, край диска ≈ 713 px. Паритет:
+ * `VINYL_SCRATCH_R_*` в `crates/wp-ui/src/vinyl.rs`. */
+export const VINYL_SCRATCH_R_INNER = 254.0;
+export const VINYL_SCRATCH_R_OUTER = 712.0;
+
+/** Попадает ли точка в кольцо бороздок. Ось передаётся аргументом (в Rust
+ * она зашита в `VINYL_DISK_PIVOT` — то же значение, что `pivots.disk`
+ * раскладки). Паритет: `vinyl_scratch_hit` в `crates/wp-ui/src/vinyl.rs`. */
+export function vinylScratchHit(
+  point: [number, number],
+  pivot: [number, number],
+): boolean {
+  const dx = point[0] - pivot[0];
+  const dy = point[1] - pivot[1];
+  const dist2 = dx * dx + dy * dy;
+  return (
+    dist2 >= VINYL_SCRATCH_R_INNER * VINYL_SCRATCH_R_INNER &&
+    dist2 <= VINYL_SCRATCH_R_OUTER * VINYL_SCRATCH_R_OUTER
+  );
+}
+
+/** Угол точки относительно оси пластинки (рад): отсчёт для руки во время
+ * скретча — рука «берёт» пластинку под этим углом и водит её вокруг оси.
+ * Паритет: `vinyl_scratch_angle` в `crates/wp-ui/src/vinyl.rs`. */
+export function vinylScratchAngle(
+  point: [number, number],
+  pivot: [number, number],
+): number {
+  return Math.atan2(point[1] - pivot[1], point[0] - pivot[0]);
+}
+
 /** Целевая угловая скорость пластинки (рад/с). Перемотка гонит диск до
  * 10× штатных скоростей в направление перемотки; мотор — до 33⅓; иначе
  * цель нулевая и диск выбегает по инерции. */
@@ -267,6 +300,12 @@ export class VinylMechanics {
   hasTracks = false;
   /** Питание прибора (общее с «Нотой»). */
   powerOn = false;
+  /** Пластинка в руке («диджейский» скретч): палец на бороздках, угол задаёт
+   * рука (`scratchSet`), а не мотор. Мотор при этом продолжает набирать
+   * обороты — после отпускания диск подхватывается с накопленной скоростью,
+   * как маховик. Паритет: `VinylState::scratch_held` в
+   * `crates/wp-ui/src/vinyl.rs`. */
+  scratchHeld = false;
   /** Часы модуляции мотора (с): фаза flutter идёт от накопленного `dt`.
    * Приватные — это внутренность механики, наружу отдаётся только угол. */
   private flutterTime = 0;
@@ -343,6 +382,44 @@ export class VinylMechanics {
     return true;
   }
 
+  /** Хватает пластинку за бороздки (скретч). Возвращает `false`, если
+   * пластинка уже в руке. Паритет: `vinyl_scratch_begin` в
+   * `crates/wp-ui/src/renderer/vinyl.rs`. */
+  scratchBegin(): boolean {
+    if (this.scratchHeld) {
+      return false;
+    }
+    this.scratchHeld = true;
+    return true;
+  }
+
+  /** Ставит пластинку под угол, заданный рукой: значение нормализуется в
+   * [0, TAU) — спрайты поворачиваются на любой угол, но накопленное значение
+   * руки иначе ушло бы за пределы круга. Паритет: `vinyl_scratch_set` в
+   * `crates/wp-ui/src/renderer/vinyl.rs`. */
+  scratchSet(angle: number): boolean {
+    if (!this.scratchHeld) {
+      return false;
+    }
+    let next = angle % TAU;
+    if (next < 0.0) {
+      next += TAU;
+    }
+    this.angle = next;
+    return true;
+  }
+
+  /** Отпускает пластинку: мотор снова правит вращением с накопленной
+   * скорости. Паритет: `vinyl_scratch_end` в
+   * `crates/wp-ui/src/renderer/vinyl.rs`. */
+  scratchEnd(): boolean {
+    if (!this.scratchHeld) {
+      return false;
+    }
+    this.scratchHeld = false;
+    return true;
+  }
+
   /** Ставит тонарм мгновенно в целевое положение, а пластинку — на рабочую
    * скорость: нужно при входе в окно «винил», пока музыка уже играет. */
   snap(playback: VinylPlayback): void {
@@ -366,7 +443,10 @@ export class VinylMechanics {
     const driving = seeking || motor;
     const rate = driving ? VINYL_SPIN_UP_RATE : VINYL_SPIN_DOWN_RATE;
     this.spin = vinylSpinStep(this.spin, targetSpeed, rate, driving, step);
-    if (this.spin !== 0.0) {
+    // Скретч: пластинка в руке — мотор продолжает набирать обороты, но угол
+    // задаёт рука (`scratchSet`), а не инерция. Паритет: `advance_vinyl` в
+    // `crates/wp-ui/src/renderer/vinyl.rs`.
+    if (this.spin !== 0.0 && !this.scratchHeld) {
       // Модуляция мотора: шаг угла «плавает» на доли процента, как у
       // настоящего мотора с маховиком. На выбеге мотор не работает, и
       // диск крутится ровным экспоненциальным затуханием — без flutter.
