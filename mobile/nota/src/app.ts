@@ -2168,7 +2168,9 @@ export class NotaApp {
       this.select(this.currentIndex + 1, true);
       return;
     }
-    // Конец ленты: прибор останавливается, клавиша Play отжимается.
+    // Конец ленты: прибор останавливается, клавиша Play отжимается —
+    // как у настоящей деки, с щелчком stop.mp3.
+    this.engine.playEffect("stop");
     this.state.transport = "none";
     this.state.paused = false;
     this.syncVinylPending();
