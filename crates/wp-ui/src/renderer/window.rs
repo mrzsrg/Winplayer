@@ -85,6 +85,6 @@ impl Renderer {
     /// У остальных окон (и если окно ещё не создано) — `true`: катушки есть
     /// только у «Ноты», и отсутствие ленты их не касается.
     pub(crate) fn nota_has_tape(&self) -> bool {
-        self.nota.as_ref().is_none_or(|nota| nota_has_tape(nota))
+        self.nota.as_ref().is_none_or(nota_has_tape)
     }
 }
