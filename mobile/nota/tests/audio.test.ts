@@ -655,6 +655,108 @@ describe("залипший медиаэлемент: сбой чтения пр�
     expect(decodes).toBe(2);
     expect(engine.playing).toBe(true);
   });
+
+  it("лечение просит у приложения свежую blob-ссылку вместо прежней", () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    engine.load("blob:track-1", true);
+    engine.onFreshUrl = () => "blob:track-1-fresh";
+    const fg = foreground(engine);
+
+    fail(fg);
+
+    // WebKit на iOS не открывает прежний blob-адрес второй раз — элемент
+    // получает новый адрес, и оба тракта грузят уже его.
+    expect(fg.getAttribute("src")).toBe("blob:track-1-fresh");
+    expect(background(engine).getAttribute("src")).toBe("blob:track-1-fresh");
+    expect(engine.playing).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    // Свежий адрес не выдаёт бесконечный запас попыток: вторая ошибка
+    // уходит в onError.
+    fail(fg);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("отказ play() от прежней загрузки (AbortError) не считается ошибкой трека", async () => {
+    const engine = new AudioEngine();
+    const errors: unknown[] = [];
+    engine.onError = (error) => errors.push(error);
+    const fg = foreground(engine);
+    let rejectPlay: (error: unknown) => void = () => undefined;
+    vi.spyOn(fg, "play").mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectPlay = reject;
+        }),
+    );
+
+    engine.load("blob:track-1", true);
+    // Пока прежний play() не завершился, трек успели сменить.
+    engine.load("blob:track-2", true);
+    rejectPlay(
+      Object.assign(new Error("The operation was aborted."), {
+        name: "AbortError",
+      }),
+    );
+    await flushMicrotasks();
+
+    expect(errors).toHaveLength(0);
+    expect(
+      diagEntries().some((entry) => entry.msg.includes("прерванный запуск")),
+    ).toBe(true);
+  });
+});
+
+describe("iOS: декодер темпа берёт байты трека из памяти", () => {
+  it("decodeAudioData получает копию байтов, а не скачивает blob-ссылку", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    const seen: { data: ArrayBuffer | null } = { data: null };
+    context.decodeHandler = async (data) => {
+      seen.data = data;
+      return { duration: 120 } as AudioBuffer;
+    };
+
+    const bytes = new Uint8Array(64).fill(7).buffer;
+    engine.load("blob:track-1", true, undefined, false, bytes);
+    await flushMicrotasks();
+
+    expect(seen.data?.byteLength).toBe(64);
+    expect(seen.data).not.toBe(bytes);
+  });
+
+  it("байты, догруженные после сбоя fetch, дают декодеру второй шанс", async () => {
+    setupIos();
+    vi.stubGlobal("fetch", (url: string) => {
+      if (url === "./sfx/rewind.mp3") {
+        return new Promise<Response>(() => undefined);
+      }
+      return Promise.reject(new TypeError("Load failed"));
+    });
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let decodedSize = 0;
+    context.decodeHandler = async (data) => {
+      decodedSize = data.byteLength;
+      return { duration: 120 } as AudioBuffer;
+    };
+
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    expect(decodedSize).toBe(0);
+    expect(engine.playing).toBe(true);
+
+    const bytes = new Uint8Array(96).fill(1).buffer;
+    engine.setTrackBytes(bytes);
+    await flushMicrotasks();
+
+    expect(decodedSize).toBe(96);
+  });
 });
 
 describe("громкость, темп и перемотка «винила»", () => {

@@ -11,6 +11,7 @@ import {
   inspectAudioBlob,
   listTracks,
   putTrack,
+  readTrackBytes,
   removeTrack,
   rereadTrack,
 } from "../src/library";
@@ -181,6 +182,64 @@ describe("журнал удаления и очистки", () => {
     expect(cleared).toHaveLength(1);
     expect(cleared[0].data).toEqual({ tracks: 1 });
     expect(await listTracks()).toHaveLength(0);
+  });
+});
+
+describe("чтение байтов трека в память", () => {
+  beforeEach(async () => {
+    await clearTracks();
+    diagClear();
+  });
+
+  it("возвращает всё содержимое трека", async () => {
+    const data = new Uint8Array(32).fill(1);
+    data.set([0x49, 0x44, 0x33, 0x04]); // "ID3"
+    await putTrack({
+      id: "bytes-1",
+      name: "Трек",
+      blob: new Blob([data], { type: "audio/mpeg" }),
+      duration: 0,
+      addedAt: 1,
+    });
+    const track = (await listTracks())[0];
+
+    const bytes = await readTrackBytes(track);
+
+    expect(bytes?.byteLength).toBe(32);
+    expect(new Uint8Array(bytes!)[0]).toBe(0x49);
+  });
+
+  it("затёртый blob перечитывается из IndexedDB", async () => {
+    const good = new Uint8Array(32).fill(5);
+    good.set([0x49, 0x44, 0x33, 0x04]);
+    await putTrack({
+      id: "bytes-2",
+      name: "Трек",
+      blob: new Blob([good], { type: "audio/mpeg" }),
+      duration: 0,
+      addedAt: 1,
+    });
+    const track = (await listTracks())[0];
+    const broken = {
+      ...track,
+      blob: new Blob([new Uint8Array(32)], { type: "audio/mpeg" }),
+    };
+
+    const bytes = await readTrackBytes(broken);
+
+    expect(bytes?.byteLength).toBe(32);
+    expect(new Uint8Array(bytes!)[0]).toBe(0x49);
+  });
+
+  it("возвращает null, если байты недоступны", async () => {
+    const track = {
+      id: "нет-такого-id",
+      name: "x",
+      blob: new Blob([]),
+      duration: 0,
+      addedAt: 1,
+    };
+    expect(await readTrackBytes(track)).toBeNull();
   });
 });
 

@@ -84,6 +84,83 @@ export async function rereadTrack(
   return track;
 }
 
+/**
+ * Читает всё содержимое трека в память. На iOS blob из IndexedDB живёт как
+ * ссылка на файл, и WebKit со временем перестаёт отдавать его медиаэлементу
+ * и `fetch`: заголовок читается, а звук не открывается. ArrayBuffer от этого
+ * не зависит — из него собирается свежий Blob в памяти для каждой загрузки.
+ * Если первое чтение не удалось или вернуло мусор, перечитываем запись из
+ * IndexedDB. `null` — данные недоступны.
+ */
+export async function readTrackBytes(
+  track: TrackRecord,
+): Promise<ArrayBuffer | null> {
+  const fromBlob = await readBlobBytes(track.blob, track.blob.size);
+  if (fromBlob) {
+    return fromBlob;
+  }
+  try {
+    const fresh = await rereadTrack(track.id);
+    if (!fresh) {
+      return null;
+    }
+    return await readBlobBytes(fresh.blob, track.blob.size);
+  } catch {
+    return null;
+  }
+}
+
+async function readBlobBytes(
+  blob: Blob,
+  expectedSize: number,
+): Promise<ArrayBuffer | null> {
+  if (blob.size <= 0 || expectedSize <= 0) {
+    return null;
+  }
+  try {
+    const data = await blob.arrayBuffer();
+    if (data.byteLength !== expectedSize) {
+      return null;
+    }
+    if (!hasAudioBytes(data)) {
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * В байтах есть непустые данные, а не только нули. Смотрим начало (там
+ * сигнатура файла) и прореженно весь файл: молчание в середине трека — не
+ * повод считать его затёртым, а вот целиком нулевой буфер — повод.
+ */
+function hasAudioBytes(data: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(data);
+  if (bytes.length === 0) {
+    return false;
+  }
+  let headNonZero = false;
+  for (let index = 0; index < Math.min(16, bytes.length); index += 1) {
+    if (bytes[index] !== 0) {
+      headNonZero = true;
+      break;
+    }
+  }
+  if (!headNonZero) {
+    return false;
+  }
+  let sampled = 0;
+  for (let index = 0; index < bytes.length; index += 4096) {
+    if (bytes[index] !== 0) {
+      sampled += 1;
+    }
+  }
+  const needed = Math.min(8, Math.max(1, Math.ceil(bytes.length / 4096)));
+  return sampled >= needed;
+}
+
 export interface ImportFailure {
   name: string;
   reason: string;

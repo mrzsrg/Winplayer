@@ -269,7 +269,13 @@ export class AudioEngine {
   private decodedBuffer: AudioBuffer | null = null;
   private decodeInFlight: string | null = null;
   private decodeFailed: string | null = null;
+  /** Декодер отказался из-за длины трека: это не сбой, повторно не пробуем
+   * даже когда подоспеют байты в памяти. */
+  private decodeSkipped: string | null = null;
   private decodeToken = 0;
+  /** Байты текущего трека в памяти: декодер берёт их вместо `fetch`
+   * blob-ссылки, который на iOS падает с «Load failed». */
+  private currentBytes: ArrayBuffer | null = null;
   /** Передний план сейчас играет буфером (а не медиаэлементом). */
   private bufferRoute = false;
   private bufferSource: AudioBufferSourceNode | null = null;
@@ -320,6 +326,11 @@ export class AudioEngine {
   onLoadedMetadata: (() => void) | null = null;
   /** Сбой уже начавшейся записи (MediaRecorder.onerror): приложение снимет REC. */
   onRecordError: ((error: unknown) => void) | null = null;
+  /** Даёт свежую blob-ссылку на текущий трек при самолечении элемента: WebKit
+   * на iOS открывает blob-адрес в медиаэлементе один раз, и повторная
+   * загрузка того же адреса после смены трека даёт MediaError 4. Если колбэк
+   * не задан (тесты), перезагрузка идёт по прежнему адресу. */
+  onFreshUrl: (() => string) | null = null;
 
   constructor() {
     this.element = this.createElement("auto");
@@ -396,7 +407,17 @@ export class AudioEngine {
           background: audio === this.background,
           url: this.currentUrl,
         });
-        this.load(this.currentUrl, this.wantedPlay, undefined, true);
+        // Свежий blob-адрес, если приложение умеет его дать: повторная
+        // загрузка прежнего адреса на iOS обычно падает снова.
+        const fresh = this.onFreshUrl ? this.onFreshUrl() : this.currentUrl;
+        this.load(
+          fresh,
+          this.wantedPlay,
+          undefined,
+          true,
+          this.currentBytes,
+          true,
+        );
         return;
       }
       this.onError?.(mediaError);
@@ -636,14 +657,26 @@ export class AudioEngine {
    * `name` — имя трека для журнала: по одним blob-ссылкам журнал не
    * сопоставить с ошибками, и разбирать его приходится по uuid.
    * `force` — перезагрузить и тот же `url`: так лечится залипший в WebKit
-   * медиаэлемент, когда ссылка на месте, а внутри элемента уже ошибка. */
-  load(url: string, autoplay: boolean, name?: string, force = false): void {
+   * медиаэлемент, когда ссылка на месте, а внутри элемента уже ошибка.
+   * `bytes` — содержимое трека в памяти: декодер темпа возьмёт его вместо
+   * `fetch` blob-ссылки.
+   * `keepRetries` — не сбрасывать счётчик самолечения: свежий адрес того же
+   * трека не должен выдавать бесконечный запас попыток. */
+  load(
+    url: string,
+    autoplay: boolean,
+    name?: string,
+    force = false,
+    bytes: ArrayBuffer | null = null,
+    keepRetries = false,
+  ): void {
     this.unlock();
     if (url === "") {
       // src="" Safari понимает как ошибку — без нового src просто сбрасываем.
       if (this.currentUrl !== null) {
         this.currentUrl = null;
         this.mediaRetries = 0;
+        this.currentBytes = null;
         this.resetBufferState();
         for (const audio of [this.element, this.background]) {
           audio.removeAttribute("src");
@@ -664,15 +697,19 @@ export class AudioEngine {
     const stale = sameUrl && (force || this.elementStale());
     // Позиция для продолжения после перезагрузки залипшего элемента:
     // ошибка кодека приходит на старте, но и посреди трека бывает.
-    const resumeAt = sameUrl ? this.currentTime : 0;
+    const resumeAt = sameUrl || keepRetries ? this.currentTime : 0;
     if (sameUrl && !stale) {
       // Тот же трек и элемент здоров: оставляем загрузку как есть.
+      if (bytes && !this.currentBytes) {
+        this.currentBytes = bytes;
+      }
     } else {
       this.currentUrl = url;
-      if (!sameUrl) {
+      if (!sameUrl && !keepRetries) {
         this.mediaRetries = 0;
       }
       this.resetBufferState();
+      this.currentBytes = bytes;
       // Оба элемента грузят один и тот же трек. Фоновому хватает метаданных:
       // так при сворачивании позиция восстанавливается seek-ом сразу, ещё до
       // того, как iOS подвесит JavaScript вкладки, а не «дождётся событий».
@@ -680,7 +717,7 @@ export class AudioEngine {
       for (const audio of [this.element, this.background]) {
         this.assignSource(audio, url);
       }
-      if (sameUrl && resumeAt > 0 && !this.backgroundActive) {
+      if ((sameUrl || keepRetries) && resumeAt > 0 && !this.backgroundActive) {
         // После перезагрузки элемента возвращаем звук на прежнее место:
         // метаданные новых ещё не пришли, поэтому позиция ждёт их события.
         this.fallbackTime = resumeAt;
@@ -717,6 +754,34 @@ export class AudioEngine {
       // Не через `play()`: тот сбрасывает счётчик самолечения, а повтор после
       // ошибки не должен выдавать себе новый запас попыток.
       this.startPlayback();
+    }
+  }
+
+  /**
+   * Приложение догрузило байты текущего трека в память. Декодер темпа
+   * берёт их вместо `fetch` blob-ссылки, а если прошлая попытка скачать
+   * ссылку не удалась — пробует ещё раз уже по байтам.
+   */
+  setTrackBytes(data: ArrayBuffer | null): void {
+    if (!data) {
+      return;
+    }
+    this.currentBytes = data;
+    const url = this.currentUrl;
+    if (url === null || this.decodeSkipped === url) {
+      return;
+    }
+    if (this.decodeFailed === url) {
+      this.decodeFailed = null;
+    }
+    if (
+      this.iosPitchSafe &&
+      this.context &&
+      !this.backgroundActive &&
+      this.decodedUrl !== url &&
+      this.decodeInFlight !== url
+    ) {
+      this.ensureDecoded(url);
     }
   }
 
@@ -946,6 +1011,7 @@ export class AudioEngine {
     this.fallbackTime = 0;
     this.bufferOffset = 0;
     this.currentUrl = null;
+    this.currentBytes = null;
     for (const audio of [this.element, this.background]) {
       audio.removeAttribute("src");
       audio.load();
@@ -1843,6 +1909,7 @@ export class AudioEngine {
   }
 
   private startAudio(audio: HTMLAudioElement): void {
+    const url = this.currentUrl;
     const promise = audio.play();
     if (!promise) {
       return;
@@ -1864,6 +1931,23 @@ export class AudioEngine {
             attempt: this.backgroundRetries + 1,
           });
           this.retryBackground();
+          return;
+        }
+        // Отказ запуска устаревшей загрузки (AbortError, когда элемент уже
+        // получил новый src после самолечения или смены трека) — не ошибка
+        // файла: новый запуск идёт своим чередом.
+        const name =
+          typeof error === "object" && error !== null && "name" in error
+            ? String((error as { name: unknown }).name)
+            : "";
+        if (
+          url !== this.currentUrl ||
+          (name === "AbortError" && audio.error === null)
+        ) {
+          diagLog("info", "звук: прерванный запуск пропущен", {
+            ...describeError(error),
+            url,
+          });
           return;
         }
         diagLog(
@@ -2019,33 +2103,41 @@ export class AudioEngine {
     if (
       this.decodedUrl === url ||
       this.decodeInFlight === url ||
-      this.decodeFailed === url
+      this.decodeFailed === url ||
+      this.decodeSkipped === url
     ) {
       return;
     }
     const context = this.context;
     const token = ++this.decodeToken;
     this.decodeInFlight = url;
-    void this.decodeTrack(url, context, token);
+    void this.decodeTrack(url, context, token, this.currentBytes);
   }
 
   private async decodeTrack(
     url: string,
     context: AudioContext,
     token: number,
+    bytes: ArrayBuffer | null,
   ): Promise<void> {
     try {
-      const response = await fetch(url);
-      if (response.ok === false) {
-        throw new Error(`HTTP ${response.status}`);
+      let data: ArrayBuffer;
+      if (bytes) {
+        // decodeAudioData забирает буфер себе (detach) — отдаём копию.
+        data = bytes.slice(0);
+      } else {
+        const response = await fetch(url);
+        if (response.ok === false) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        data = await response.arrayBuffer();
       }
-      const data = await response.arrayBuffer();
       if (token !== this.decodeToken || this.currentUrl !== url) {
         return;
       }
       if (data.byteLength > BUFFER_MAX_BYTES) {
         this.decodeInFlight = null;
-        this.decodeFailed = url;
+        this.decodeSkipped = url;
         diagLog("info", "звук: трек длинный — темп без буфера", { url });
         return;
       }
@@ -2059,7 +2151,7 @@ export class AudioEngine {
         buffer.duration > BUFFER_MAX_SECONDS
       ) {
         this.decodeInFlight = null;
-        this.decodeFailed = url;
+        this.decodeSkipped = url;
         diagLog("info", "звук: трек длинный — темп без буфера", {
           url,
           duration: Math.round(buffer.duration * 10) / 10,
@@ -2100,6 +2192,7 @@ export class AudioEngine {
     this.decodedBuffer = null;
     this.decodeInFlight = null;
     this.decodeFailed = null;
+    this.decodeSkipped = null;
   }
 
   private haltBufferSource(): void {

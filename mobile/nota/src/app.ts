@@ -58,6 +58,7 @@ import {
   inspectAudioBlob,
   listTracks,
   putTrack,
+  readTrackBytes,
   removeTrack,
   rereadTrack,
   storageUsage,
@@ -98,6 +99,10 @@ const VINYL_SCRATCH_END_MARGIN = 0.01;
  * отдал ошибку декодирования при читаемых байтах. Один раз лечит зависший
  * WebKit; настоящий неподдерживаемый кодек дальше просто показывает причину. */
 const MEDIA_HEAL_ATTEMPTS = 1;
+
+/** Сколько треков держим в памяти целиком (байты для свежих blob-ссылок).
+ * Два — текущий и соседний: около 20–30 МБ, телефону посильно. */
+const TRACK_BYTES_LIMIT = 2;
 
 /** Коды MediaError → человекочитаемая причина (для диагностики на iPhone). */
 const MEDIA_ERROR_REASONS: Record<number, string> = {
@@ -204,6 +209,15 @@ export class NotaApp {
    * идут за рукой (см. `onVinylScratchBegin`). `null` — пластинка не в руке. */
   private vinylScratch: VinylScratchState | null = null;
   private readonly urls = new Map<string, string>();
+  /** Байты треков в памяти. Blob из IndexedDB на iOS со временем перестаёт
+   * открываться медиаэлементом, а ArrayBuffer — нет: из него собирается
+   * свежий Blob для каждой загрузки. */
+  private readonly trackBytes = new Map<string, ArrayBuffer>();
+  /** Чтения байтов в полёте: параллельные запросы одного трека делят одно. */
+  private readonly readingBytes = new Map<
+    string,
+    Promise<ArrayBuffer | null>
+  >();
   /** Восстановления, уже идущие по трекам: лавина ошибок одного сбоя не
    * должна запускать его несколько раз одновременно. */
   private readonly recovering = new Map<string, Promise<boolean>>();
@@ -291,6 +305,9 @@ export class NotaApp {
       this.clearRecordingLatch();
       this.stopNotaRecording();
     };
+    // Самолечение элемента просит свежий blob-адрес: прежний WebKit на iOS
+    // после смены трека уже не открывает.
+    this.engine.onFreshUrl = () => this.freshUrlForCurrent();
   }
 
   /**
@@ -385,12 +402,9 @@ export class NotaApp {
       // событий: побочные действия выполняются ровно один раз.
       return;
     }
-    if (this.tracks[this.currentIndex]?.id === track.id) {
-      this.engine.load(
-        this.urlForCurrent(),
-        this.isPlaying(),
-        this.currentName(),
-      );
+    const current = this.tracks[this.currentIndex];
+    if (current && current.id === track.id) {
+      this.loadTrack(current, this.freshUrl(current), this.isPlaying());
     }
     this.showToast(
       `Трек «${track.name}» не читался — данные восстановлены из памяти`,
@@ -410,8 +424,11 @@ export class NotaApp {
       return false;
     }
     this.healing.set(track.id, attempts + 1);
+    // Сначала байты в память: даже если blob из IndexedDB перестал
+    // открываться, свежий Blob из ArrayBuffer медиаэлемент примет.
+    const bytes = await this.rememberTrackBytes(track);
     const { result: recovered, initiated } = await this.recoverTrack(track);
-    if (!recovered) {
+    if (!recovered && !bytes) {
       return false;
     }
     if (!initiated) {
@@ -420,11 +437,12 @@ export class NotaApp {
     }
     const current = this.tracks[this.currentIndex];
     if (current && current.id === track.id) {
-      this.engine.load(this.urlForCurrent(), this.isPlaying(), this.currentName());
+      this.loadTrack(current, this.freshUrl(current), this.isPlaying());
       diagLog("info", "звук: ссылка трека пересоздана", {
         track: track.name,
         id: track.id,
         attempt: attempts + 1,
+        fromMemory: bytes !== null,
       });
     }
     return true;
@@ -1326,7 +1344,7 @@ export class NotaApp {
       this.engine.seek(position);
       this.engine.play();
     } else {
-      this.engine.load(this.urlForCurrent(), false, this.currentName());
+      this.loadCurrent(this.urlForCurrent(), false);
       this.engine.seek(position);
       if (wasPlaying) {
         this.startCurrent();
@@ -1643,7 +1661,7 @@ export class NotaApp {
           break;
         }
         if (position !== null) {
-          this.engine.load(this.urlForCurrent(), false, this.currentName());
+          this.loadCurrent(this.urlForCurrent(), false);
           this.engine.seek(position);
         }
         if (status.paused) {
@@ -1795,7 +1813,7 @@ export class NotaApp {
         }
       }
       if (health.ok) {
-        this.engine.load(this.urlFor(track), false, track.name);
+        this.loadTrack(track, this.urlFor(track), false);
       } else {
         diagLog("error", "лента: трек потерян", {
           track: track.name,
@@ -2026,6 +2044,8 @@ export class NotaApp {
       URL.revokeObjectURL(url);
     }
     this.urls.clear();
+    this.trackBytes.clear();
+    this.readingBytes.clear();
     this.tracks = [];
     this.currentIndex = 0;
     this.state.hasTracks = false;
@@ -2045,6 +2065,8 @@ export class NotaApp {
       URL.revokeObjectURL(url);
       this.urls.delete(track.id);
     }
+    this.trackBytes.delete(track.id);
+    this.readingBytes.delete(track.id);
     const removedIndex = this.tracks.findIndex((item) => item.id === track.id);
     this.tracks = await listTracks();
     this.state.hasTracks = this.tracks.length > 0;
@@ -2055,12 +2077,17 @@ export class NotaApp {
       this.engine.pause();
       this.engine.load("", false);
     } else {
+      const wasCurrent = removedIndex === this.currentIndex;
       if (removedIndex < this.currentIndex) {
         this.currentIndex -= 1;
-      } else if (removedIndex === this.currentIndex) {
+      } else if (wasCurrent) {
         this.currentIndex = Math.min(this.currentIndex, this.tracks.length - 1);
       }
-      this.engine.load(this.urlForCurrent(), this.isPlaying(), this.currentName());
+      // Если удалили играющий трек, новый открываем по свежей ссылке: его
+      // прежний blob-адрес WebKit уже мог «забыть».
+      const current = this.tracks[this.currentIndex];
+      const url = wasCurrent ? this.freshUrl(current) : this.urlForCurrent();
+      this.loadTrack(current, url, this.isPlaying());
     }
     this.renderTracks();
     this.refreshAll();
@@ -2084,13 +2111,16 @@ export class NotaApp {
     } catch {
       // необязательно
     }
-    const url = this.urlForCurrent();
+    const track = this.tracks[next];
+    // Каждый выбор трека — новая blob-ссылка: WebKit на iOS не открывает
+    // прежний адрес второй раз после смены src.
+    const url = this.freshUrl(track);
     if (url === "") {
       this.showToast(
         "Файл пуст — перезапустите плеер: данные могут вернуться из памяти",
       );
     }
-    this.engine.load(url, autoplay, this.tracks[next].name);
+    this.loadTrack(track, url, autoplay);
     this.updateMediaSession();
     this.syncPlaybackState();
     this.updatePlate();
@@ -2114,7 +2144,7 @@ export class NotaApp {
     }
     // Нажатие Play — новая попытка самолечения, если трек до этого не открылся.
     this.healing.delete(this.tracks[this.currentIndex].id);
-    this.engine.load(url, true, this.currentName());
+    this.loadCurrent(url, true);
     this.updateMediaSession();
     this.updatePlate();
   }
@@ -2189,10 +2219,11 @@ export class NotaApp {
   }
 
   private urlFor(track: TrackRecord): string {
+    const bytes = this.trackBytes.get(track.id);
     // После убийства приложения iOS в фоне blob в IndexedDB может вернуться
     // пустым (известный баг WebKit). Такой файл не проиграется: лучше
     // сказать прямо, чем рапортовать «формат не поддерживается».
-    if (track.blob.size === 0) {
+    if (!bytes && track.blob.size === 0) {
       diagLog("error", "лента: файл пуст", { track: track.name, id: track.id });
       return "";
     }
@@ -2200,9 +2231,31 @@ export class NotaApp {
     if (cached) {
       return cached;
     }
-    const url = URL.createObjectURL(track.blob);
+    // Blob из памяти: не зависит от того, отдаёт ли WebKit файл из IndexedDB.
+    const blob = bytes ? new Blob([bytes], { type: track.blob.type }) : track.blob;
+    const url = URL.createObjectURL(blob);
     this.urls.set(track.id, url);
     return url;
+  }
+
+  /**
+   * Свежая blob-ссылка на трек: старый адрес отзывается, новый собирается из
+   * байтов в памяти, если они уже прочитаны. WebKit на iOS открывает один и
+   * тот же blob-адрес в медиаэлементе только один раз — повторная загрузка
+   * после смены трека даёт MediaError 4 и «Load failed» у `fetch`.
+   */
+  private freshUrl(track: TrackRecord): string {
+    const previous = this.urls.get(track.id);
+    if (previous) {
+      URL.revokeObjectURL(previous);
+      this.urls.delete(track.id);
+    }
+    return this.urlFor(track);
+  }
+
+  private freshUrlForCurrent(): string {
+    const track = this.tracks[this.currentIndex];
+    return track ? this.freshUrl(track) : "";
   }
 
   private urlForCurrent(): string {
@@ -2210,8 +2263,92 @@ export class NotaApp {
     return track ? this.urlFor(track) : "";
   }
 
-  private currentName(): string {
-    return this.tracks[this.currentIndex]?.name ?? "";
+  /** Загружает трек в движок: байты из памяти (если уже прочитаны) уходят
+   * декодеру, а остальные подтягиваются в фоне. */
+  private loadTrack(track: TrackRecord, url: string, autoplay: boolean): void {
+    this.engine.load(
+      url,
+      autoplay,
+      track.name,
+      false,
+      this.trackBytes.get(track.id) ?? null,
+    );
+    this.prepareTrack(track);
+  }
+
+  private loadCurrent(url: string, autoplay: boolean): void {
+    const track = this.tracks[this.currentIndex];
+    if (!track) {
+      this.engine.load(url, autoplay);
+      return;
+    }
+    this.loadTrack(track, url, autoplay);
+  }
+
+  /**
+   * Читает байты трека в память и отдаёт их декодеру, если трек выбран
+   * сейчас. Ошибка чтения не фатальна: трек играет с blob-ссылки IndexedDB,
+   * а при сбое сработает обычное лечение.
+   */
+  private prepareTrack(track: TrackRecord): void {
+    const cached = this.trackBytes.get(track.id);
+    if (cached) {
+      this.deliverTrackBytes(track, cached);
+      return;
+    }
+    void this.rememberTrackBytes(track).then((data) => {
+      if (data) {
+        this.deliverTrackBytes(track, data);
+      }
+    });
+  }
+
+  /** Читает байты трека один раз; параллельные вызовы делят одно чтение. */
+  private rememberTrackBytes(track: TrackRecord): Promise<ArrayBuffer | null> {
+    const cached = this.trackBytes.get(track.id);
+    if (cached) {
+      return Promise.resolve(cached);
+    }
+    const running = this.readingBytes.get(track.id);
+    if (running) {
+      return running;
+    }
+    const pending = readTrackBytes(track)
+      .then((data) => {
+        if (data) {
+          this.cacheTrackBytes(track.id, data);
+        }
+        return data;
+      })
+      .finally(() => {
+        if (this.readingBytes.get(track.id) === pending) {
+          this.readingBytes.delete(track.id);
+        }
+      });
+    this.readingBytes.set(track.id, pending);
+    return pending;
+  }
+
+  private cacheTrackBytes(id: string, data: ArrayBuffer): void {
+    this.trackBytes.delete(id);
+    this.trackBytes.set(id, data);
+    const currentId = this.tracks[this.currentIndex]?.id;
+    for (const key of [...this.trackBytes.keys()]) {
+      if (this.trackBytes.size <= TRACK_BYTES_LIMIT) {
+        break;
+      }
+      if (key === id || key === currentId) {
+        continue;
+      }
+      this.trackBytes.delete(key);
+    }
+  }
+
+  private deliverTrackBytes(track: TrackRecord, data: ArrayBuffer): void {
+    const current = this.tracks[this.currentIndex];
+    if (current && current.id === track.id) {
+      this.engine.setTrackBytes(data);
+    }
   }
 
   private isPlaying(): boolean {
