@@ -733,7 +733,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                // Скретч «винила»: правая кнопка держит пластинку, и её
+                // Скретч «винила»: левая кнопка удерживает пластинку, и её
                 // движение ведёт диск и позицию звука. Жест важнее перетаскивания
                 // окна, ресайза и подсказок курсора — обрабатываем первыми.
                 if self.vinyl_scratch.is_some() {
@@ -826,15 +826,10 @@ impl ApplicationHandler<AppEvent> for App {
                                 self.open_vinyl_view(event_loop);
                                 return;
                             }
-                            // Правый клик по чёрной области с бороздками —
-                            // «диджейский» скретч: пластинка берётся рукой, и
-                            // угол диска с позицией звука следуют за курсором.
-                            // Остальное (этикетка, кант опорного диска) как
-                            // раньше открывает «Ноту-202».
+                            // Правый клик по опорному диску открывает «Ноту-202»,
+                            // как и раньше. Скретч переехал на удержание левой
+                            // кнопки по бороздкам и правый клик не перехватывает.
                             Some(WindowKind::Vinyl) => {
-                                if self.start_vinyl_scratch(window_id) {
-                                    return;
-                                }
                                 let on_platter = self.state_mut(window_id).is_some_and(|state| {
                                     state.renderer.vinyl_platter_at(state.cursor)
                                 });
@@ -884,10 +879,6 @@ impl ApplicationHandler<AppEvent> for App {
                         if let Some(state) = self.state_mut(window_id) {
                             state.window.request_redraw();
                         }
-                    } else if self.vinyl_scratch.is_some() {
-                        // Отпущена правая кнопка: пластинка возвращается мотору
-                        // (скретч). Позиция уже догнана тиком, досылаем последнюю.
-                        self.end_vinyl_scratch(true);
                     }
                     return;
                 }
@@ -895,6 +886,13 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 if button_state == ElementState::Pressed {
+                    // Скретч «винила»: удержание левой кнопки на кольце бороздок
+                    // берёт пластинку в руку — жест важнее перетаскивания окна и
+                    // обычных хит-тестов, поэтому проверяем его первым.
+                    if self.start_vinyl_scratch(window_id) {
+                        self.hold = None;
+                        return;
+                    }
                     // Двойной клик по видеополю разворачивает видео на весь
                     // экран (и не передаёт клик дальше как обычное нажатие).
                     if self.video_double_click(window_id) {
@@ -962,6 +960,12 @@ impl ApplicationHandler<AppEvent> for App {
                         self.begin_window_drag(window_id);
                     }
                 } else {
+                    // Отпущена левая кнопка, державшая пластинку: возвращаем её
+                    // мотору; позиция уже догнана тиком, досылаем последнюю.
+                    if self.vinyl_scratch.is_some() {
+                        self.end_vinyl_scratch(true);
+                        return;
+                    }
                     // Если автоповтор уже срабатывал, шаг от самого клика не
                     // нужен — иначе значение прыгало бы на лишнюю ступень.
                     let repeated = self.hold.take().is_some_and(|hold| hold.repeated);

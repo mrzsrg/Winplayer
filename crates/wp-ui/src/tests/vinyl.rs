@@ -433,10 +433,10 @@ fn vinyl_title_rect_fits_the_new_title_patch() {
 
 #[test]
 fn vinyl_scratch_zone_covers_the_grooves_but_not_the_label() {
-    // Кольцо бороздок — зона «диджейского» захвата: оно должно накрывать
-    // чёрную область между этикеткой и краем диска, но не этикетку и не
-    // пространство за пластинкой (там правый клик по-прежнему открывает
-    // «Ноту-202» через `vinyl_platter_hit`).
+    // Кольцо бороздок — зона «диджейского» захвата удержанием левой кнопки:
+    // оно должно накрывать чёрную область между этикеткой и краем диска, но
+    // не этикетку и не пространство за пластинкой (там правый клик по-прежнему
+    // открывает «Ноту-202» через `vinyl_platter_hit`).
     let pivot = vinyl_disk_pivot();
     let mid = (VINYL_SCRATCH_R_INNER + VINYL_SCRATCH_R_OUTER) * 0.5;
     for offset in [[mid, 0.0], [-mid, 0.0], [0.0, mid], [0.0, -mid]] {
@@ -455,7 +455,8 @@ fn vinyl_scratch_zone_covers_the_grooves_but_not_the_label() {
         pivot[0] + VINYL_SCRATCH_R_OUTER,
         pivot[1]
     ]));
-    // Этикетка — не бороздки: правый клик по ней открывает «Ноту-202».
+    // Этикетка — не бороздки: скретчем её не схватить (правый клик по ней
+    // открывает «Ноту-202»).
     assert!(!vinyl_scratch_hit(pivot));
     assert!(!vinyl_scratch_hit([pivot[0] + 100.0, pivot[1]]));
     // За пределами диска зоны тоже нет.
