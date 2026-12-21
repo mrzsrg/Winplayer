@@ -22,6 +22,7 @@ import {
   notaApply,
   notaCounterDigits,
   notaCounterOffset,
+  notaHasTape,
   notaKnobAngle,
   notaKnobDragLevel,
   notaMechanismLifted,
@@ -547,6 +548,29 @@ describe("катушки", () => {
     expect(state.recording).toBe(false);
     expect(notaAdvanceReels(state, 0.1)).toBe(true);
     expect(notaAdvanceReels(state, NOTA_WOBBLE_PERIOD)).toBe(false);
+  });
+
+  it("REC на пустом плейлисте сразу показывает катушки", () => {
+    const state = new NotaState();
+    state.hasTracks = false;
+    state.powerOn = true;
+    expect(notaHasTape(state)).toBe(false);
+
+    const record = notaApply(state, "record");
+    expect(record.status.record).toBe(true);
+    expect(notaHasTape(state), "REC сразу заправляет ленту").toBe(true);
+
+    expect(notaAdvanceReels(state, 0.1)).toBe(true);
+    expect(state.spinLeft, "подающая катушка идёт вперёд").toBeLessThan(0);
+    expect(state.spinRight, "принимающая катушка идёт вперёд").toBeLessThan(0);
+    near(Math.abs(state.spinRight), NOTA_REEL_SPEED_19 * 2);
+    expect(state.counter, "счётчик идёт вместе с лентой записи").toBeGreaterThan(
+      0,
+    );
+
+    // Stop снимает REC: на пустом плейлисте лента снова исчезает.
+    notaApply(state, "stop");
+    expect(notaHasTape(state)).toBe(false);
   });
 });
 

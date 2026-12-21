@@ -885,6 +885,31 @@ fn nota_without_tape_turns_only_the_driving_spindle() {
 }
 
 #[test]
+fn nota_recording_on_empty_playlist_shows_reels_immediately() {
+    // Пустой плейлист — магнитофон без катушек, но REC заправляет ленту:
+    // катушки и плёнка появляются сразу по нажатию «ЗАПИСЬ», обе катушки
+    // идут вперёд, а счётчик считает метраж записи.
+    let mut nota = NotaState::new();
+    nota.has_tracks = false;
+    nota.power_on = true;
+    assert!(!nota_has_tape(&nota));
+
+    let record = nota_apply(&mut nota, ButtonAction::NotaRecord);
+    assert!(record.status.record);
+    assert!(nota_has_tape(&nota), "REC должен сразу показать катушки");
+
+    assert!(nota_advance_reels(&mut nota, 0.1));
+    assert!(nota.spin_left < 0.0, "подающая катушка идёт вперёд");
+    assert!(nota.spin_right < 0.0, "принимающая катушка идёт вперёд");
+    assert!((nota.spin_right.abs() - NOTA_REEL_SPEED_19 * 2.0).abs() < 1e-6);
+    assert!(nota.counter > 0.0, "счётчик идёт вместе с лентой записи");
+
+    // Stop снимает REC: на пустом плейлисте лента снова исчезает.
+    nota_apply(&mut nota, ButtonAction::NotaStop);
+    assert!(!nota_has_tape(&nota));
+}
+
+#[test]
 fn nota_silhouette_drops_reels_without_tape() {
     // Полотно «Ноты» совпадает с design-пространством пиксель в пиксель,
     // поэтому силуэт проверяется на синтетическом корпусе: строка на

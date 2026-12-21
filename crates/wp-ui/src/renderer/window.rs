@@ -66,9 +66,10 @@ impl Renderer {
             return None;
         }
         // Без ленты катушки не рисуются, значит и в регион не входят: иначе у
-        // окна остались бы невидимые «уши» за кромкой корпуса.
+        // окна остались бы невидимые «уши» за кромкой корпуса. Во время записи
+        // лента заправлена, поэтому регион снова включает катушки.
         let mask = match self.shape_mask_plain.as_ref() {
-            Some(plain) if !self.nota_has_tracks() => plain,
+            Some(plain) if !self.nota_has_tape() => plain,
             _ => self.shape_mask.as_ref()?,
         };
         Some(shape_to_window(
@@ -79,11 +80,11 @@ impl Renderer {
         ))
     }
 
-    /// Заправлена ли лента: в плейлисте есть треки.
+    /// Заправлена ли лента: в плейлисте есть треки или идёт запись.
     ///
     /// У остальных окон (и если окно ещё не создано) — `true`: катушки есть
     /// только у «Ноты», и отсутствие ленты их не касается.
-    pub(crate) fn nota_has_tracks(&self) -> bool {
-        self.nota.as_ref().is_none_or(|nota| nota.has_tracks)
+    pub(crate) fn nota_has_tape(&self) -> bool {
+        self.nota.as_ref().is_none_or(|nota| nota_has_tape(nota))
     }
 }

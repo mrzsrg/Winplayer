@@ -25,6 +25,11 @@ impl App {
                     return;
                 }
                 let press = state.renderer.nota_press(action);
+                if press.changed {
+                    // REC на пустом плейлисте сразу заправляет ленту: силуэт
+                    // окна должен расшириться под катушки тем же нажатием.
+                    refresh_nota_shape(state);
+                }
                 self.play_nota_press_sounds(&press);
                 press
             }
@@ -95,6 +100,7 @@ impl App {
     pub(crate) fn clear_nota_record_latch(&mut self) {
         for state in &mut self.states {
             if state.kind == WindowKind::Nota && state.renderer.set_nota_recording(false) {
+                refresh_nota_shape(state);
                 state.window.request_redraw();
             }
         }
@@ -232,7 +238,13 @@ impl App {
             if state.kind != WindowKind::Nota {
                 return;
             }
-            state.renderer.nota_press(action)
+            let press = state.renderer.nota_press(action);
+            if press.changed {
+                // Защёлка REC могла заправить или убрать ленту на пустом
+                // плейлисте — силуэт окна меняется вместе с катушками.
+                refresh_nota_shape(state);
+            }
+            press
         };
         self.play_nota_press_sounds(&press);
         self.nota_pending_press = Some((action, press));
@@ -307,6 +319,9 @@ impl App {
         }
         for state in &mut self.states {
             if state.kind == WindowKind::Nota && state.renderer.set_nota_power(on) {
+                // Обесточивание снимает защёлку REC, а с ней на пустом
+                // плейлисте исчезает и лента — силуэт окна снова уже.
+                refresh_nota_shape(state);
                 state.window.request_redraw();
             }
         }

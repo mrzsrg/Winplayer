@@ -277,6 +277,13 @@ export function notaApply(state: NotaState, action: NotaAction): NotaPress {
   return press;
 }
 
+/** Заправлена ли лента: в плейлисте есть трек или идёт запись.
+ * REC сам заправляет ленту, поэтому катушки появляются сразу по нажатию
+ * «ЗАПИСЬ», даже на пустом плейлисте. */
+export function notaHasTape(state: NotaState): boolean {
+  return state.hasTracks || state.recording;
+}
+
 /**
  * Вращение катушек по защёлке транспорта.
  *
@@ -299,22 +306,21 @@ export function notaAdvanceReels(state: NotaState, dtSecs: number): boolean {
   // перемотка поверх записи не запускается — поэтому в REC всегда Play.
   const transport = state.recording ? "play" : state.transport;
   const paused = state.recording ? false : state.paused;
+  const hasTape = notaHasTape(state);
   let spin: [number, number] | null;
   switch (transport) {
     case "play":
       if (paused) {
         spin = null;
       } else {
-        spin = state.hasTracks
-          ? [-base * 0.5, -base * 2.0]
-          : [0, -base * 2.0];
+        spin = hasTape ? [-base * 0.5, -base * 2.0] : [0, -base * 2.0];
       }
       break;
     case "next":
-      spin = state.hasTracks ? [-base * 0.5, -base * 2.0] : [0, -base * 2.0];
+      spin = hasTape ? [-base * 0.5, -base * 2.0] : [0, -base * 2.0];
       break;
     case "prev":
-      spin = state.hasTracks ? [base, base * 0.5] : [base * 2.0, 0];
+      spin = hasTape ? [base, base * 0.5] : [base * 2.0, 0];
       break;
     default:
       spin = null;
@@ -334,7 +340,7 @@ export function notaAdvanceReels(state: NotaState, dtSecs: number): boolean {
   state.spinRight = right;
   state.angleLeft = (state.angleLeft + dtSecs * left) % TAU;
   state.angleRight = (state.angleRight + dtSecs * right) % TAU;
-  if (state.hasTracks) {
+  if (hasTape) {
     const delta = -(dtSecs * right) / TAU;
     state.counter = (state.counter + delta) % NOTA_COUNTER_MODULUS;
     if (state.counter < 0) {

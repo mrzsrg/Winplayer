@@ -412,8 +412,8 @@ impl Renderer {
                     // Плёнка лежит над корпусом и под катушками, поэтому её
                     // ветви рисуются здесь: после фона и до катушек. Плёнка
                     // намотана на катушки — на пустом магнитофоне нет ни того,
-                    // ни другого (см. [`NotaState::has_tracks`]).
-                    if nota.has_tracks {
+                    // ни другого (см. [`nota_has_tape`]).
+                    if nota_has_tape(nota) {
                         push_sprite_alpha(
                             &mut draws,
                             &mut vertices,

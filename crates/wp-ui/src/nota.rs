@@ -118,7 +118,9 @@ pub(crate) struct NotaState {
     ///
     /// Пустой магнитофон — это прибор без катушек и без плёнки: их спрайты не
     /// рисуются, мотору нечего крутить, а счётчик стоит. Состояние ведёт
-    /// приложение по плейлисту (см. `Renderer::set_nota_tracks`).
+    /// приложение по плейлисту (см. `Renderer::set_nota_tracks`). Исключение —
+    /// идущая запись: REC сразу заправляет ленту, даже если плейлист пуст
+    /// (см. [`nota_has_tape`]).
     pub(crate) has_tracks: bool,
     /// Локальное питание окна: лампа, шкалы и катушки.
     pub(crate) power_on: bool,
@@ -357,6 +359,15 @@ pub(crate) fn nota_panel_sprite(
     }
 }
 
+/// Заправлена ли лента на магнитофоне: катушки и плёнка на месте.
+///
+/// Обычно лента появляется вместе с первым треком плейлиста, но защёлка REC
+/// заправляет её сразу: запись идёт на плёнку, поэтому катушки и счётчик
+/// должны работать с первого же нажатия «ЗАПИСЬ», даже на пустом плейлисте.
+pub(crate) fn nota_has_tape(nota: &NotaState) -> bool {
+    nota.has_tracks || nota.recording
+}
+
 /// Вращение катушек по текущей защёлке транспорта.
 ///
 /// Положительный угол — по часовой стрелке (ось Y направлена вниз), значит
@@ -376,7 +387,9 @@ pub(crate) fn nota_panel_sprite(
 /// что у ведущей катушки с лентой: на Play — обороты приёмного узла, на
 /// перемотке — перемоточные. Подающая шайба стоит: её тянет плёнка, а не
 /// мотор, и без ленты ей нечего передавать. Счётчик тоже стоит: он считает
-/// метраж протянутой ленты, а не обороты вала.
+/// метраж протянутой ленты, а не обороты вала. Идущая запись — исключение:
+/// REC сам заправляет ленту (см. [`nota_has_tape`]), и обе катушки со
+/// счётчиком работают как при Play с лентой.
 pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     if !nota.power_on {
         // Обесточенный мотор не тянет ленту — кивок тоже замирает.
@@ -400,6 +413,7 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
         nota.transport
     };
     let paused = if nota.recording { false } else { nota.paused };
+    let has_tape = nota_has_tape(nota);
     // Знак общий для обеих катушек: лента не может наматываться на одну и
     // сматываться с другой при вращении в разные стороны. Без плёнки оси не
     // связаны, и мотор гонит только ведущий узел — принимающий: на прямом
@@ -407,7 +421,7 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     let spin = match transport {
         // Пауза останавливает только Play; перемотку она не трогает.
         NotaTransport::Play if paused => None,
-        NotaTransport::Play | NotaTransport::Next => Some(if nota.has_tracks {
+        NotaTransport::Play | NotaTransport::Next => Some(if has_tape {
             (-base * 0.5, -base * 2.0)
         } else {
             // Пустая правая шайба: обороты те же, что у принимающей катушки
@@ -415,7 +429,7 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
             // катушки с лентой (множитель перемотки добавится ниже).
             (0.0, -base * 2.0)
         }),
-        NotaTransport::Prev => Some(if nota.has_tracks {
+        NotaTransport::Prev => Some(if has_tape {
             (base, base * 0.5)
         } else {
             // Rewind без катушек: ленту тянет назад левый узел, он и
@@ -448,7 +462,7 @@ pub(crate) fn nota_advance_reels(nota: &mut NotaState, dt_secs: f32) -> bool {
     // Rewind — по часовой, поэтому `-right` даёт рост вперёд и спад назад.
     // Инерционный кивок после остановки в счётчик не попадает — он живёт в
     // `nota_settle_reels`. Без ленты счётчик не идёт: оси крутятся вхолостую.
-    if nota.has_tracks {
+    if has_tape {
         let delta = -(dt_secs * right) / TAU;
         nota.counter = (nota.counter + delta).rem_euclid(NOTA_COUNTER_MODULUS);
     }

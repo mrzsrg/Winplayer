@@ -40,6 +40,7 @@ import {
   notaAdvanceReels,
   notaApply,
   notaCounterOffset,
+  notaHasTape,
   notaKnobAngle,
   notaMechanismLifted,
   notaPanelSprite,
@@ -983,6 +984,7 @@ export class NotaApp {
     }
     this.state.recording = false;
     this.refreshButtons();
+    this.refreshPowerVisuals();
     this.updatePlate();
     this.kick();
   }
@@ -2506,7 +2508,9 @@ export class NotaApp {
     this.refs.light.style.display = powered ? "" : "none";
     this.refs.vuDialLeft.style.display = powered ? "" : "none";
     this.refs.vuDialRight.style.display = powered ? "" : "none";
-    const taped = this.state.hasTracks ? "" : "none";
+    // REC на пустом плейлисте сразу заправляет ленту: катушки появляются
+    // в том же кадре, что и нажатие «ЗАПИСЬ».
+    const taped = notaHasTape(this.state) ? "" : "none";
     this.refs.tapeLeft.style.display = taped;
     this.refs.tapeRight.style.display = taped;
     this.refs.reelLeft.style.display = taped;
