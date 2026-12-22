@@ -40,6 +40,19 @@ function showUpdateBanner(worker: ServiceWorker): void {
   document.body.append(banner);
 }
 
+/** Приложение запущено в нативной обёртке Capacitor (APK), а не как PWA. */
+function isNativeShell(): boolean {
+  const capacitor = (
+    window as unknown as {
+      Capacitor?: { isNativePlatform?: () => boolean };
+    }
+  ).Capacitor;
+  return (
+    typeof capacitor?.isNativePlatform === "function" &&
+    capacitor.isNativePlatform()
+  );
+}
+
 async function setupServiceWorker(): Promise<void> {
   if (!("serviceWorker" in navigator)) {
     return;
@@ -91,7 +104,9 @@ async function boot(): Promise<void> {
   // Регистрируем service worker сразу, не дожидаясь деки: иначе на первом
   // запуске пользователь может закрыть приложение раньше, чем весь кэш
   // скачается, и офлайн-версия останется неполной.
-  if (import.meta.env.PROD) {
+  // В APK Capacitor ассеты уже лежат внутри приложения: service worker не
+  // нужен и только рисковал бы отдавать старый кэш после обновления APK.
+  if (import.meta.env.PROD && !isNativeShell()) {
     if (document.readyState === "complete") {
       void setupServiceWorker();
     } else {

@@ -10,6 +10,12 @@ target/
 # Переносной дистрибутив, собранный tools/make_dist.ps1 (exe + assets)
 dist/
 
+# Android-сборки и ключи подписи (APK/AAB собирает tools/build_android.ps1)
+*.apk
+*.aab
+*.jks
+*.keystore
+
 # Runtime logs and captured console output
 *.log
 

@@ -98,6 +98,43 @@ npm test                       # 224 теста: механика, запись,
 `dist\` — готовый статический сайт. Все ссылки относительные
 (`base: "./"`), поэтому его можно положить и в корень домена, и в подпапку.
 
+## Android APK (Capacitor)
+
+Та же PWA упакована в нативное Android-приложение через Capacitor:
+`android/` — проект, `capacitor.config.ts` — `appId` `io.github.mrzsrg.nota203`,
+имя «Нота-203», `webDir: dist`. Внутри APK лежит собранный `dist`, поэтому
+интернет для запуска не нужен; service worker в нативной обёртке не
+регистрируется (обновления приходят с новым APK).
+
+Требования для сборки на Windows:
+
+- Node.js 24+;
+- JDK 21 (Temurin 21);
+- Android SDK: `platform-tools`, `platforms;android-37.0`,
+  `build-tools;37.0.0` (ставится через `sdkmanager`/`android sdk install`).
+
+Сборка debug-APK одной командой из корня репозитория:
+
+```powershell
+pwsh tools/build_android.ps1
+```
+
+Скрипт сам находит JDK 21 и Android SDK в `JAVA_HOME`/`ANDROID_HOME` или в
+`%LOCALAPPDATA%\Android\jdk-21` и `%LOCALAPPDATA%\Android\Sdk`, собирает PWA,
+синхронизирует её в `android/` и кладёт готовый APK в
+`dist\Nota203-0.1.0-debug.apk`. Установка на подключённый по USB Android
+(включена отладка по USB):
+
+```powershell
+pwsh tools/build_android.ps1 -Install
+# или вручную:
+adb install -r dist\Nota203-0.1.0-debug.apk
+```
+
+APK подписан отладочным ключом и предназначен для проверки на устройстве.
+Для Google Play понадобится release-сборка AAB с собственным ключом
+(Play App Signing) — это отдельный шаг перед публикацией.
+
 ## Деплой
 
 Любой статический хостинг с HTTPS. Два простых варианта:

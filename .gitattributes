@@ -30,6 +30,11 @@
 *.wmv binary
 *.exe binary
 *.dll binary
+*.jar binary
+*.apk binary
+*.aab binary
+*.jks binary
+*.keystore binary
 
 # Git LFS: тяжёлые бинарники — PSD-исходники скинов и mp3-эффекты клавиш
 # «Ноты». В репозитории лежат только указатели, сами файлы — в LFS.

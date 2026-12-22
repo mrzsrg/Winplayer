@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ### Нота-203
 
+- **Нота-203: Android APK (Capacitor) для проверки на телефоне.** Та же PWA
+  упакована в нативное Android-приложение (`mobile/nota/android/`,
+  `capacitor.config.ts`, `appId io.github.mrzsrg.nota203`): собранный `dist`
+  лежит внутри APK, поэтому интернет не нужен, а service worker в нативной
+  обёртке не регистрируется, чтобы не отдавать старый кэш после обновления
+  APK. В манифест добавлены `RECORD_AUDIO` и `MODIFY_AUDIO_SETTINGS` для
+  записи с микрофона; иконка и splash взяты из `nota.png`/иконки PWA.
+  Сборка на Windows — `pwsh tools/build_android.ps1` (нужны Node.js 24+,
+  JDK 21 и Android SDK: `platforms;android-37.0`, `build-tools;37.0.0`,
+  `platform-tools`), результат — `dist\Nota203-0.1.0-debug.apk` с отладочной
+  подписью для установки на устройство.
 - **Нота-203 (PWA на iPhone): в конце ленты Play отжимается со звуком
   `stop.mp3`.** Когда последний трек доигран и дека сама снимает защёлку
   Play, вместе с ней звучит тот же щелчок, что и у кнопки Stop.
