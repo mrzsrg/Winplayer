@@ -7,6 +7,7 @@
 import { unzip, zip, type Unzipped } from "fflate";
 
 import { diagLog } from "./diag";
+import { durationFromBytes } from "./duration";
 
 export interface TrackRecord {
   id: string;
@@ -233,7 +234,7 @@ async function importOne(
     // Web Audio. Читаем содержимое в память и кладём копию — и в ленту,
     // и на проверку длительности. Заодно это чинит известный баг iOS:
     // `File`, переживший перезапуск IndexedDB, может стать пустым.
-    const blob = await copyToFileBlob(file);
+    const { blob, bytes } = await copyToFileBlob(file);
     diagLog("info", "импорт: файл прочитан", {
       name: file.name,
       size: blob.size,
@@ -248,7 +249,14 @@ async function importOne(
       diagLog("warn", "импорт: файл пуст", { name: file.name });
       return { name: file.name, reason };
     }
-    const probe = await probeDuration(blob);
+    // Длительность из заголовка не ждёт медиаэлемент: на iOS часть MP3
+    // (ID3v2.4) не отдаёт метаданные до воспроизведения, и каждый такой
+    // файл висел до 4-секундного таймаута.
+    const fastDuration = bytes ? durationFromBytes(bytes) : null;
+    const probe: ProbeResult =
+      fastDuration !== null
+        ? { ok: true, duration: fastDuration, deferred: false, reason: "" }
+        : await probeDuration(blob);
     if (!probe.ok) {
       diagLog("warn", "импорт: формат не открылся", {
         name: file.name,
@@ -274,6 +282,7 @@ async function importOne(
       type: blob.type,
       duration: probe.duration,
       deferred: probe.deferred,
+      durationFromHeader: fastDuration !== null,
     });
     return track;
   } catch (error) {
@@ -614,18 +623,25 @@ function mimeFor(name: string): string {
   return MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
 }
 
-/** Полная копия содержимого файла как Blob; при сбое — исходный File. */
-async function copyToFileBlob(file: File): Promise<Blob> {
+/**
+ * Полная копия содержимого файла как Blob; при сбое — исходный File.
+ * Байты возвращаем отдельно, чтобы длительность можно было прочитать из
+ * заголовка, пока они ещё в памяти.
+ */
+async function copyToFileBlob(
+  file: File,
+): Promise<{ blob: Blob; bytes: ArrayBuffer | null }> {
   try {
     const buffer = await file.arrayBuffer();
-    return new Blob([buffer], {
+    const blob = new Blob([buffer], {
       type: file.type && file.type !== "application/octet-stream"
         ? file.type
         : mimeFor(file.name),
     });
+    return { blob, bytes: buffer };
   } catch (error) {
     console.warn("copy file", file.name, error);
-    return file;
+    return { blob: file, bytes: null };
   }
 }
 
@@ -821,7 +837,9 @@ function probeOnce(file: File | Blob): Promise<ProbeResult> {
         }),
       );
     }, PROBE_TIMEOUT_MS);
-    audio.preload = "auto";
+    // Только метаданные: для проверки длительности не нужно тянуть и
+    // декодировать весь трек, иначе импорт большой пачки упирается в память.
+    audio.preload = "metadata";
     audio.addEventListener("loadedmetadata", () => {
       const duration = knownDuration();
       if (duration > 0) {
