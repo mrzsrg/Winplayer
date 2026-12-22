@@ -158,10 +158,11 @@ describe("WindowCarousel", () => {
     // Лента ушла за первым пальцем.
     expect(offset(track)).toBeLessThan(0);
 
-    // Пришёл второй палец — это зум: лента возвращается на место.
+    // Пришёл второй палец — это зум: лента возвращается на место сразу,
+    // без анимации, чтобы не продолжать ехать под пальцами во время щипка.
     pointer(stage, "pointerdown", 2, 200);
     expect(offset(track)).toBe(0);
-    expect(track.classes.has("animated")).toBe(true);
+    expect(track.classes.has("animated")).toBe(false);
 
     // Первый палец продолжает ездить — окна стоят.
     pointer(stage, "pointermove", 1, 20);

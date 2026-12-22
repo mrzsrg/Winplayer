@@ -133,8 +133,10 @@ export class WindowCarousel {
       // Второй палец — это пинч-зум: свайп окон отменяется. Раньше здесь
       // сбрасывался только указатель перетаскивания, а сама карусель
       // продолжала слушать первый палец: щипок уезжал вместе с окнами и
-      // «переключал» их, хотя палец просто масштабировал деку.
-      this.abortDrag();
+      // «переключал» их, хотя палец просто масштабировал деку. Возвращаем
+      // ленту мгновенно, без CSS-анимации: иначе она продолжала бы ехать
+      // под пальцами уже во время щипка — картинка деки «прыгала».
+      this.abortDrag(false);
       return;
     }
     if (this.options.locked?.()) {
@@ -162,7 +164,7 @@ export class WindowCarousel {
     if (this.pointers.size > 1 || this.options.locked?.()) {
       // Два пальца — жест принадлежит зуму, окна не двигаются.
       if (this.dragging) {
-        this.abortDrag();
+        this.abortDrag(false);
       }
       return;
     }
@@ -216,13 +218,13 @@ export class WindowCarousel {
     }
   }
 
-  private abortDrag(): void {
+  private abortDrag(animate = true): void {
     const wasDragging = this.dragging;
     this.dragging = false;
     this.pointerId = null;
     if (wasDragging) {
       // Жест прерван (второй палец, отмена): лента возвращается на место.
-      this.apply(this.current, true);
+      this.apply(this.current, animate);
     }
   }
 

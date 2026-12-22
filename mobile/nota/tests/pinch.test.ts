@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  clampPanToViewport,
   clampZoomToViewport,
   PAN_THRESHOLD,
   panState,
@@ -177,6 +178,96 @@ describe("clampZoomToViewport", () => {
       viewport,
     );
     expect(state).toEqual({ scale: 1, x: 0, y: 0 });
+  });
+});
+
+describe("pinch without viewport clamp", () => {
+  // Регрессия: щипок раньше клампился к окну. На пороге «высота деки равна
+  // окну» кламп менял, к какому краю прижимать деку, и картинка дёргалась.
+  // Теперь точка под пальцами обязана оставаться на месте на любом масштабе.
+  it("держит точку под пальцами на всех масштабах, не прижимая деку к краям", () => {
+    const origin = { x: 0, y: 190 };
+    const startMid = { x: 195, y: 560 };
+    let previous: { scale: number; x: number; y: number } | null = null;
+    for (let scale = 1; scale <= ZOOM_MAX + 0.0001; scale += 0.02) {
+      const state = pinchState(
+        { scale: 1, x: 0, y: 0 },
+        origin,
+        startMid,
+        startMid,
+        scale,
+      );
+      // Мировая точка под стартовой серединой пальцев остаётся в startMid.
+      expect(
+        origin.x + state.x + (startMid.x - origin.x) * state.scale,
+      ).toBeCloseTo(startMid.x, 9);
+      expect(
+        origin.y + state.y + (startMid.y - origin.y) * state.scale,
+      ).toBeCloseTo(startMid.y, 9);
+      // Между соседними шагами нет скачка позиции.
+      if (previous) {
+        const step = 0.02;
+        const expected = (startMid.y - origin.y) * step;
+        expect(Math.abs(state.y - previous.y)).toBeCloseTo(expected, 6);
+      }
+      previous = state;
+    }
+  });
+});
+
+describe("clampPanToViewport", () => {
+  const origin = { x: 0, y: 190 };
+  const size = { width: 393, height: 404 };
+  const viewport = { width: 393, height: 844 };
+
+  it("внутри допуска не даёт утащить деку за край окна", () => {
+    // 1.7×: дека ниже окна (687 < 844) — целиком внутрь окна.
+    const start = { scale: 1.7, x: 0, y: -100 };
+    const next = clampPanToViewport(
+      start,
+      panState(start, { x: 0, y: -500 }),
+      origin,
+      size,
+      viewport,
+    );
+    expect(next.y).toBe(-190);
+  });
+
+  it("после щипка не прыгает к старому допуску, а едет только внутрь", () => {
+    // Щипок около низа оставил верх деки выше окна: y = -240 < -190.
+    const start = { scale: 1.7, x: 0, y: -240 };
+    // Дальше вверх (наружу) — стоит на месте, без рывка.
+    const outward = clampPanToViewport(
+      start,
+      panState(start, { x: 0, y: -10 }),
+      origin,
+      size,
+      viewport,
+    );
+    expect(outward.y).toBe(-240);
+    // Вниз (внутрь) — идёт за пальцем без скачка.
+    const inward = clampPanToViewport(
+      start,
+      panState(start, { x: 0, y: 10 }),
+      origin,
+      size,
+      viewport,
+    );
+    expect(inward.y).toBe(-230);
+  });
+
+  it("увеличенную деку не даёт утащить за край, оставив пустоту", () => {
+    // 2.5×: высота деки 1010 больше окна 844 — она обязана покрывать окно.
+    const start = { scale: 2.5, x: 0, y: -220 };
+    // Нижняя граница допуска «дека кроет окно»: y >= 844 - 190 - 1010 = -356.
+    const farUp = clampPanToViewport(
+      start,
+      panState(start, { x: 0, y: -1000 }),
+      origin,
+      size,
+      viewport,
+    );
+    expect(farUp.y).toBe(-356);
   });
 });
 

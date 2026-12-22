@@ -104,6 +104,61 @@ function clampAxis(
   return clamp(value, Math.min(near, far), Math.max(near, far)) + 0;
 }
 
+/**
+ * Пределы панорамы одним пальцем.
+ *
+ * Внутри допуска дека ведёт себя как раньше: если она меньше окна — лежит
+ * в нём целиком, если больше — закрывает без пустоты. Но щипок теперь не
+ * прижимает картинку к краям (иначе точка под пальцами уезжала и поза
+ * дёргалась на пороге «дека стала выше окна»), поэтому после щипка дека
+ * может оказаться за этим допуском. Из-за его границы панорама выпускает
+ * только обратно, внутрь: первый же сдвиг пальцем не делает рывка к
+ * старому допуску.
+ */
+export function clampPanToViewport(
+  start: ZoomState,
+  next: ZoomState,
+  origin: Point,
+  size: { width: number; height: number },
+  viewport: { width: number; height: number },
+): ZoomState {
+  return {
+    scale: next.scale,
+    x: clampAxisFrom(
+      start.x,
+      next.x,
+      origin.x,
+      size.width * next.scale,
+      viewport.width,
+    ),
+    y: clampAxisFrom(
+      start.y,
+      next.y,
+      origin.y,
+      size.height * next.scale,
+      viewport.height,
+    ),
+  };
+}
+
+function clampAxisFrom(
+  start: number,
+  value: number,
+  origin: number,
+  size: number,
+  viewport: number,
+): number {
+  const near = -origin;
+  const far = viewport - origin - size;
+  const low = Math.min(near, far);
+  const high = Math.max(near, far);
+  // Старт вне допуска (щипок оставил деку у края): не даём уйти ещё дальше,
+  // но и не тянем назад — двигаться можно только в сторону допуска.
+  const min = start < low ? start : low;
+  const max = start > high ? start : high;
+  return clamp(value, min, max) + 0;
+}
+
 export interface PinchZoom {
   readonly scale: number;
   reset(): void;
@@ -188,29 +243,48 @@ export function attachPinchZoom(
   let origin: Point = { x: 0, y: 0 };
   let size = { width: 0, height: 0 };
   let gesture: Gesture | null = null;
+  /** Поза, реально записанная в style: rAF может отставать от state. */
+  let applied: ZoomState = { scale: 1, x: 0, y: 0 };
 
   // Трансформ пишем не чаще кадра: на iPhone touchmove приходит быстрее,
   // и лишние записи в style вместе с пересчётом layout дают рывки.
   let frame = 0;
   let active = false;
 
+  // Плавный возврат к 1:1 после отпускания пальцев у нижней границы зума.
+  let settleFrame = 0;
+  let settleStart = 0;
+  let settleFrom: ZoomState = { scale: 1, x: 0, y: 0 };
+  const SETTLE_MS = 170;
+
   const enabled = () => options.enabled?.() ?? true;
 
+  const cancelSettle = (): void => {
+    if (settleFrame) {
+      cancelAnimationFrame(settleFrame);
+      settleFrame = 0;
+    }
+  };
+
   const apply = (): void => {
-    const next = state.scale > 1.0001;
+    const transformed =
+      state.scale > 1.0001 ||
+      Math.abs(state.x) > 0.01 ||
+      Math.abs(state.y) > 0.01;
     if (frame) {
       cancelAnimationFrame(frame);
       frame = 0;
     }
-    target.style.transform = next
+    applied = transformed ? { ...state } : { scale: 1, x: 0, y: 0 };
+    target.style.transform = transformed
       ? `translate(${state.x}px, ${state.y}px) scale(${state.scale})`
       : "";
-    if (next !== active) {
-      active = next;
-      host.classList.toggle("deck-zoomed", next);
+    if (transformed !== active) {
+      active = transformed;
+      host.classList.toggle("deck-zoomed", transformed);
       // Пока дека увеличена, страница не должна прокручиваться: панорамируем
       // её двумя пальцами, а не документом.
-      document.documentElement.classList.toggle("deck-zoomed", next);
+      document.documentElement.classList.toggle("deck-zoomed", transformed);
     }
   };
 
@@ -224,13 +298,71 @@ export function attachPinchZoom(
     });
   };
 
+  /** Досрочно применяет отложенный кадр, чтобы style совпал с state. */
+  const flush = (): void => {
+    if (frame) {
+      apply();
+    }
+  };
+
   const refreshBox = (): void => {
-    // `getBoundingClientRect` уже включает сдвиг: вычитаем его, чтобы получить
-    // место деки в раскладке. Масштаб на левый верхний угол не влияет —
-    // `transform-origin` в CSS выставлен в 0 0.
+    // Сначала догоняем отложенный кадр: `getBoundingClientRect` отражает
+    // реально записанный трансформ, а не state, который может быть на кадр
+    // впереди. Раньше вычитали именно state — и origin уезжал на разницу,
+    // отчего поза прыгала при смене числа пальцев.
+    flush();
     const rect = target.getBoundingClientRect();
-    origin = { x: rect.left - state.x, y: rect.top - state.y };
-    size = { width: target.clientWidth, height: target.clientHeight };
+    origin = { x: rect.left - applied.x, y: rect.top - applied.y };
+    // Ширина/высота из rect уже умножены на scale, а clientWidth округляет
+    // дробные пиксели — делим обратно, чтобы размер был точным.
+    const scale = applied.scale || 1;
+    size = { width: rect.width / scale, height: rect.height / scale };
+  };
+
+  /** Мгновенно завершает плавный возврат (новый жест важнее анимации). */
+  const finishSettle = (): void => {
+    if (!settleFrame) {
+      return;
+    }
+    cancelSettle();
+    state = { scale: 1, x: 0, y: 0 };
+    apply();
+  };
+
+  /** Плавно возвращает деку к 1:1. */
+  const settleToRest = (): void => {
+    cancelSettle();
+    flush();
+    const from = { ...state };
+    if (
+      Math.abs(from.scale - 1) < 0.0001 &&
+      Math.abs(from.x) < 0.01 &&
+      Math.abs(from.y) < 0.01
+    ) {
+      state = { scale: 1, x: 0, y: 0 };
+      apply();
+      return;
+    }
+    settleFrom = from;
+    settleStart = performance.now();
+    const step = (now: number): void => {
+      const t = clamp((now - settleStart) / SETTLE_MS, 0, 1);
+      const ease = 1 - (1 - t) * (1 - t) * (1 - t);
+      state = {
+        scale: settleFrom.scale + (1 - settleFrom.scale) * ease,
+        x: settleFrom.x * (1 - ease),
+        y: settleFrom.y * (1 - ease),
+      };
+      if (t >= 1) {
+        settleFrame = 0;
+        state = { scale: 1, x: 0, y: 0 };
+        apply();
+        return;
+      }
+      apply();
+      settleFrame = requestAnimationFrame(step);
+    };
+    settleFrame = requestAnimationFrame(step);
   };
 
   /**
@@ -241,6 +373,7 @@ export function attachPinchZoom(
    * становится панорамой (и наоборот), когда палец снимают или добавляют.
    */
   const arrange = (touches: TouchList): void => {
+    finishSettle();
     gesture = null;
     if (!enabled()) {
       return;
@@ -288,6 +421,7 @@ export function attachPinchZoom(
   };
 
   const reset = (): void => {
+    cancelSettle();
     gesture = null;
     state = { scale: 1, x: 0, y: 0 };
     apply();
@@ -301,18 +435,31 @@ export function attachPinchZoom(
     const firstPoint = touchPoint(first);
     const secondPoint = touchPoint(second);
     const ratio = distance(firstPoint, secondPoint) / gesture.distance;
-    state = clampZoomToViewport(
-      pinchState(
-        gesture.start,
-        origin,
-        gesture.startMid,
-        midpoint(firstPoint, secondPoint),
-        ratio,
-      ),
+    const next = pinchState(
+      gesture.start,
       origin,
-      size,
-      viewportBox(),
+      gesture.startMid,
+      midpoint(firstPoint, secondPoint),
+      ratio,
     );
+    // На 1:1 щипок ничего не двигает: иначе сведённые пальцы, съехавшие
+    // в сторону, таскали бы деку по экрану, а при отпускании она прыгала
+    // обратно. Из увеличенного состояния возврат к 1 продолжает держать
+    // точку под пальцами до самого отпускания — анимированный возврат
+    // в settleToRest() уже после.
+    if (
+      next.scale <= ZOOM_MIN + 1e-6 &&
+      gesture.start.scale <= ZOOM_MIN + 1e-6
+    ) {
+      state = { scale: 1, x: 0, y: 0 };
+    } else {
+      // Щипок намеренно не клампится к краям окна: жёсткий кламп тянул
+      // картинку из-под пальцев, а на пороге «дека выше окна» менял, к
+      // какому краю её прижимать, — из-за этого изображение дёргалось.
+      // Пока пальцы на экране, точка под их серединой остаётся на месте;
+      // границы применяются только к панораме одним пальцем.
+      state = next;
+    }
     scheduleApply();
   };
 
@@ -331,7 +478,8 @@ export function attachPinchZoom(
       return false;
     }
     gesture.moved = true;
-    state = clampZoomToViewport(
+    state = clampPanToViewport(
+      gesture.start,
       panState(gesture.start, delta),
       origin,
       size,
@@ -346,14 +494,16 @@ export function attachPinchZoom(
       return;
     }
     gesture = null;
+    // У нижней границы зума возвращаемся к 1:1 плавно, а не рывком.
     if (state.scale < 1.02) {
-      reset();
+      settleToRest();
       return;
     }
     apply();
   };
 
   const onTouchStart = (event: TouchEvent): void => {
+    finishSettle();
     // Один палец — только если окно уже увеличено; два пальца — всегда.
     if (event.touches.length >= 2 || state.scale > 1.0001) {
       arrange(event.touches);
@@ -401,7 +551,7 @@ export function attachPinchZoom(
     arrange(event.touches);
   };
 
-  const onGestureStart = (event: Event): void => {
+  const onGesture = (event: Event): void => {
     if (enabled()) {
       event.preventDefault();
     }
@@ -409,9 +559,13 @@ export function attachPinchZoom(
 
   const onResize = (): void => {
     // Координаты жеста относятся к прежним размерам окна — начинаем заново.
+    // Но если палец на экране (iOS шлёт resize при смене панелей браузера),
+    // не клампим и не дёргаем позу посреди жеста: только обновляем геометрию,
+    // следующий touchmove пересоберёт жест от текущей позы.
+    const gesturing = gesture !== null;
     gesture = null;
     refreshBox();
-    if (state.scale <= 1.0001) {
+    if (state.scale <= 1.0001 || gesturing) {
       return;
     }
     // Увеличенное окно остаётся увеличенным и после поворота: только
@@ -432,7 +586,11 @@ export function attachPinchZoom(
   host.addEventListener("touchmove", onTouchMove, { passive: false });
   host.addEventListener("touchend", onTouchEnd, { passive: true });
   host.addEventListener("touchcancel", onTouchEnd, { passive: true });
-  host.addEventListener("gesturestart", onGestureStart);
+  // Safari на iPhone шлёт gesture* для системного щипка страницы: гасим все
+  // три фазы, иначе вместе с нашей декой масштабируется и сам документ.
+  host.addEventListener("gesturestart", onGesture);
+  host.addEventListener("gesturechange", onGesture);
+  host.addEventListener("gestureend", onGesture);
   window.addEventListener("resize", onResize);
   window.addEventListener("orientationchange", onOrientation);
   reset();
@@ -443,11 +601,14 @@ export function attachPinchZoom(
     },
     reset,
     destroy(): void {
+      cancelSettle();
       host.removeEventListener("touchstart", onTouchStart);
       host.removeEventListener("touchmove", onTouchMove);
       host.removeEventListener("touchend", onTouchEnd);
       host.removeEventListener("touchcancel", onTouchEnd);
-      host.removeEventListener("gesturestart", onGestureStart);
+      host.removeEventListener("gesturestart", onGesture);
+      host.removeEventListener("gesturechange", onGesture);
+      host.removeEventListener("gestureend", onGesture);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", onOrientation);
       reset();
