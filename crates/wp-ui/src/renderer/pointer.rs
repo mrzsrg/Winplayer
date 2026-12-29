@@ -54,6 +54,14 @@ impl Renderer {
             ButtonAction::NotaSpeed9 => self.nota.as_ref().is_some_and(|nota| !nota.speed_19),
             ButtonAction::NotaSpeed19 => self.nota.as_ref().is_some_and(|nota| nota.speed_19),
             ButtonAction::NotaNoise => self.nota.as_ref().is_some_and(|nota| nota.noise_on),
+            ButtonAction::NotaKey(NotaKey::OneFour) => self
+                .nota
+                .as_ref()
+                .is_some_and(|nota| nota.stem == NotaStem::Vocals),
+            ButtonAction::NotaKey(NotaKey::ThreeTwo) => self
+                .nota
+                .as_ref()
+                .is_some_and(|nota| nota.stem == NotaStem::Instrumental),
             _ => false,
         }
     }

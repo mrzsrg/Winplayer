@@ -18,11 +18,13 @@ use winit::platform::windows::WindowAttributesExtWindows;
 
 use wp_audio::{
     AudioDriver, AudioPlaylist, PlaybackState as AudioPlaybackState, PlaylistEntry, RepeatMode,
+    StemMode,
 };
 use wp_core::WindowKind;
 use wp_ui::{
-    ButtonAction, GpuContext, NotaPress, NotaStatus, NotaTransport, PlaylistRow, PowerState,
-    RenderError, Renderer, VINYL_DISK_SPEED, VideoControlHit, VideoNotice, VideoSurface,
+    ButtonAction, GpuContext, NotaKey, NotaPress, NotaStem, NotaStatus, NotaTransport, PlaylistRow,
+    PowerState, RenderError, Renderer, VINYL_DISK_SPEED, VideoControlHit, VideoNotice,
+    VideoSurface,
 };
 use wp_video::VideoPlayer;
 

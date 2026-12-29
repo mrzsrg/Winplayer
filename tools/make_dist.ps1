@@ -18,6 +18,10 @@
 #     assets\sprites\vinyl_record_player\...
 #     assets\sprites\audio_nota_203\...      (mp3-эффекты клавиш «Ноты»)
 #     assets\sprites\audio_vinyl\...         (mp3-эффект кнопок «винила»)
+#     assets\ort\...                         (onnxruntime.dll + DirectML.dll
+#                                              для кнопок «1-4»/«3-2» — стемы)
+#     assets\models\...                      (UVR-MDX-NET-Voc_FT.onnx, ~64 МБ;
+#                                              если нет — плеер скачает сам)
 #
 # Этого достаточно: корень ресурсов ищется рядом с exe (см. `asset_root` в
 # `crates/wp-app/src/main.rs`), а CRT вшита в бинарник статически
@@ -104,6 +108,25 @@ foreach ($dir in $spriteDirs) {
             $target = Join-Path $dst $_.FullName.Substring($src.Length).TrimStart('\')
             New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
             Copy-Item -LiteralPath $_.FullName -Destination $target
+        }
+}
+
+# Стемы («1-4»/«3-2» на «Ноте»): runtime ONNX Runtime/DirectML и модель
+# UVR MDX-Net. Копируются, если лежат в проекте; отсутствующую модель
+# плеер скачает сам при первом использовании (см. crates/wp-audio/src/stem.rs).
+foreach ($dir in @('ort', 'models')) {
+    $src = Join-Path $root "assets\$dir"
+    if (-not (Test-Path -LiteralPath $src)) {
+        Write-Warning "пропущен отсутствующий $src (плеер скачает модель сам)"
+        continue
+    }
+    $dst = Join-Path $Destination "assets\$dir"
+    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    Get-ChildItem -LiteralPath $src -Recurse -File |
+        ForEach-Object {
+            $target = Join-Path $dst $_.FullName.Substring($src.Length).TrimStart('\')
+            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
         }
 }
 

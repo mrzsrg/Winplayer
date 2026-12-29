@@ -26,7 +26,7 @@ pub use graphics::state::PlaylistRow;
 pub(crate) use graphics::*;
 pub(crate) use kassette::*;
 pub(crate) use nota::*;
-pub use nota::{NotaKey, NotaPress, NotaStatus, NotaTransport};
+pub use nota::{NotaKey, NotaPress, NotaStem, NotaStatus, NotaTransport};
 pub use renderer::{Renderer, VideoNotice};
 // Скорость пластинки нужна приложению «винила»: скретч переводит поворот
 // диска в руке в секунды позиции по этой же скорости (паритет с PWA).

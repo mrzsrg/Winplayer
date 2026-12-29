@@ -10,6 +10,19 @@ pub struct AudioPlayer {
     pub(crate) state: Arc<AudioState>,
     stream: Option<OutputStream>,
     recorder: Option<recorder::RecorderHandle>,
+    /// Фоновый поток разделения на стемы (создаётся лениво).
+    worker: Option<stem::Worker>,
+    /// Готовые стемы текущего трека (из кэша или только что разделённые).
+    stem_paths: Option<stem::StemPaths>,
+    /// Текущая цепочка источника собрана из [`stem::StemSource`].
+    stem_on_source: bool,
+    /// Отмена и прогресс активной фоновой задачи разделения.
+    stem_cancel: Option<Arc<AtomicBool>>,
+    stem_progress: Option<Arc<AtomicU32>>,
+    /// Decile прогресса, о котором уже записан лог `Stem: preparing N%`.
+    stem_logged_decile: u32,
+    /// Поколение задачи: результаты отменённых задач отбрасываются.
+    stem_generation: u64,
 }
 
 impl std::ops::Deref for AudioPlayer {
@@ -36,6 +49,13 @@ impl AudioPlayer {
             state,
             stream: None,
             recorder: None,
+            worker: None,
+            stem_paths: None,
+            stem_on_source: false,
+            stem_cancel: None,
+            stem_progress: None,
+            stem_logged_decile: 0,
+            stem_generation: 0,
         }
     }
 
@@ -139,7 +159,7 @@ impl AudioPlayer {
     /// Остальные форматы идут проверенным путём rodio; если он не справился —
     /// пробуем Symphonia как запасной вариант (например, файл с неверным
     /// расширением), а затем Media Foundation.
-    fn open_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>> {
+    pub(crate) fn open_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>> {
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -220,7 +240,9 @@ impl AudioPlayer {
         // Новый трек: «конец» прошлого не должен догнать UI и переключить
         // плейлист ещё раз.
         self.state.track_ended.store(false, Ordering::Release);
-        self.install_source(path, Self::open_source(path)?, None)
+        self.reset_stems();
+        let source = self.open_playback_source(path)?;
+        self.install_source(path, source, None)
     }
 
     /// Открывает видео без звуковой дорожки как тишину нужной длительности.
@@ -240,6 +262,7 @@ impl AudioPlayer {
             // Новый трек: «конец» прошлого не должен догнать UI и переключить
             // плейлист ещё раз.
             self.state.track_ended.store(false, Ordering::Release);
+            self.reset_stems();
             self.install_source(
                 path,
                 Box::new(SilenceSource::new(duration_secs)),
@@ -441,7 +464,8 @@ impl AudioPlayer {
     /// и следующая команда `Play` (она всегда идёт сразу за `Open`) снова
     /// запускала бы его. Пользователь при этом видел бы, что переключение
     /// на «сломанный» трек не сработало.
-    pub(crate) fn mark_open_failed(&self, path: &Path) {
+    pub(crate) fn mark_open_failed(&mut self, path: &Path) {
+        self.reset_stems();
         *self.state.position_secs.lock_ok() = 0.0;
         *self.state.position_at_play_start.lock_ok() = 0.0;
         *self.state.play_start.lock_ok() = None;
@@ -516,14 +540,279 @@ impl AudioPlayer {
         }
     }
 
-    /// Открывает путь заново тем же способом, каким он был открыт в первый
-    /// раз: обычным декодером или тишиной для видео без звука.
+    /// Открывает путь заново для переоткрытия (смена темпа/вывода): тишина
+    /// для видео без звука, готовые стемы или обычный декодер. В отличие от
+    /// [`Self::open`], фоновую задачу разделения и готовые пути не сбрасывает.
     fn reopen_path(&mut self, path: &Path) -> Result<TrackInfo> {
         if self.state.silent.load(Ordering::Relaxed) {
             let duration = self.duration_secs();
-            self.open_silence(path, duration)
-        } else {
-            self.open(path)
+            return self.open_silence(path, duration);
+        }
+        let source = self.open_playback_source(path)?;
+        self.install_source(path, source, None)
+    }
+
+    /// Открывает источник трека с учётом выбранного режима стемов.
+    ///
+    /// Если выбран вокал/инструментал и стемы уже готовы (в `stem_paths`
+    /// или в кэше), источник собирается из двух синхронных WAV. Иначе
+    /// играет обычный микс, а при необходимости запускается фоновая задача
+    /// разделения (если для этого трека она ещё не идёт).
+    fn open_playback_source(
+        &mut self,
+        path: &Path,
+    ) -> Result<Box<dyn Source<Item = f32> + Send>> {
+        self.stem_on_source = false;
+        if self.state.stem_mode() == StemMode::Mix {
+            return Self::open_source(path);
+        }
+        if self.stem_paths.is_none() {
+            if let Some(paths) = stem::cache_paths(path) {
+                self.stem_paths = Some(paths);
+            }
+        }
+        if let Some(paths) = self.stem_paths.clone() {
+            match stem::StemSource::open(&paths, Arc::clone(&self.state.stem_mode)) {
+                Ok(source) => {
+                    info!("Stem: opened ready stems for {}", path.display());
+                    self.stem_on_source = true;
+                    self.state
+                        .stem_status
+                        .store(StemStatus::Ready.bits(), Ordering::Release);
+                    self.state
+                        .stem_progress
+                        .store(1.0f32.to_bits(), Ordering::Relaxed);
+                    return Ok(Box::new(source));
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Stem: cannot open stems for {}: {error:#}; using mix",
+                        path.display()
+                    );
+                    self.stem_paths = None;
+                }
+            }
+        }
+        // Стемов нет: играем микс, а разделение готовим в фоне. Если для
+        // этого же трека задача уже идёт (смена темпа/вывода), не запускаем
+        // её заново.
+        let source = Self::open_source(path)?;
+        let same_track = self.state.current_path.lock_ok().as_deref() == Some(path);
+        let already_preparing =
+            same_track && self.state.stem_status() == StemStatus::Preparing && self.stem_cancel.is_some();
+        if !already_preparing {
+            self.start_stem_job(path);
+        }
+        Ok(source)
+    }
+
+    // ─── Стемы: вокал / инструментал ──────────────────────────────────────
+
+    /// Сбрасывает состояние стемов (новый трек, остановка, выгрузка).
+    fn reset_stems(&mut self) {
+        self.cancel_stem_job();
+        self.stem_paths = None;
+        self.stem_on_source = false;
+        self.state
+            .stem_status
+            .store(StemStatus::Idle.bits(), Ordering::Release);
+        self.state
+            .stem_progress
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Отменяет активную задачу разделения и закрывает её поколение.
+    fn cancel_stem_job(&mut self) {
+        if let Some(cancel) = self.stem_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.stem_progress = None;
+        self.stem_generation = self.stem_generation.wrapping_add(1);
+    }
+
+    /// Ставит фоновую задачу разделения текущего трека.
+    fn start_stem_job(&mut self, path: &Path) {
+        self.cancel_stem_job();
+        self.stem_logged_decile = 0;
+        if self.worker.is_none() {
+            self.worker = Some(stem::Worker::spawn());
+        }
+        let generation = self.stem_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU32::new(0));
+        self.state
+            .stem_status
+            .store(StemStatus::Preparing.bits(), Ordering::Release);
+        self.state
+            .stem_progress
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        info!("Stem: preparing stems for {}", path.display());
+        let result = self.worker.as_ref().map(|worker| {
+            worker.submit(
+                generation,
+                path.to_path_buf(),
+                Arc::clone(&cancel),
+                Arc::clone(&progress),
+            )
+        });
+        match result {
+            Some(Ok(())) => {
+                self.stem_cancel = Some(cancel);
+                self.stem_progress = Some(progress);
+            }
+            Some(Err(error)) => {
+                log::warn!(
+                    "Stem: cannot start separation for {}: {error}; continuing with mix",
+                    path.display()
+                );
+                self.state
+                    .stem_status
+                    .store(StemStatus::Failed.bits(), Ordering::Release);
+            }
+            None => {
+                log::warn!("Stem: worker unavailable; continuing with mix");
+                self.state
+                    .stem_status
+                    .store(StemStatus::Failed.bits(), Ordering::Release);
+            }
+        }
+    }
+
+    /// Выбирает режим стемов: микс, только вокал или только инструментал.
+    ///
+    /// При готовых стемах переключение мгновенное — вес стемов плавно меняет
+    /// `StemSource` в потоке вывода. Если кэша ещё нет, запускается фоновое
+    /// разделение, а до его окончания играет полный микс.
+    ///
+    /// Возврат на «микс» **не отменяет** идущую задачу: пользователь мог
+    /// щёлкнуть клавишу дважды, а готовый кэш пригодится при следующем
+    /// нажатии. Отмена — только на Stop/смене трека/выгрузке (`reset_stems`).
+    pub fn set_stem_mode(&mut self, mode: StemMode) {
+        let previous = self.state.stem_mode();
+        if previous == mode {
+            return;
+        }
+        self.state.stem_mode.store(mode.bits(), Ordering::Release);
+        info!("Stem: mode {previous:?} -> {mode:?}");
+        match mode {
+            StemMode::Mix => {}
+            StemMode::Vocals | StemMode::Instrumental => self.activate_stems(),
+        }
+    }
+
+    /// Делает стемы доступными для выбранного режима текущего трека.
+    fn activate_stems(&mut self) {
+        if self.state.silent.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(path) = self.state.current_path.lock_ok().clone() else {
+            return;
+        };
+        if self.stem_paths.is_some() {
+            self.state
+                .stem_status
+                .store(StemStatus::Ready.bits(), Ordering::Release);
+            self.state
+                .stem_progress
+                .store(1.0f32.to_bits(), Ordering::Relaxed);
+            if !self.stem_on_source && self.state.loaded.load(Ordering::Relaxed) {
+                if self.reopen_keeping_position() {
+                    log::info!("Stem: switched to separated stems");
+                } else {
+                    log::warn!("Stem: cannot switch current output to stems; continuing with mix");
+                }
+            }
+            return;
+        }
+        if let Some(paths) = stem::cache_paths(&path) {
+            self.stem_paths = Some(paths);
+            self.state
+                .stem_status
+                .store(StemStatus::Ready.bits(), Ordering::Release);
+            self.state
+                .stem_progress
+                .store(1.0f32.to_bits(), Ordering::Relaxed);
+            info!("Stem: cached stems ready for {}", path.display());
+            if self.state.loaded.load(Ordering::Relaxed) {
+                if self.reopen_keeping_position() {
+                    log::info!("Stem: switched to separated stems");
+                } else {
+                    log::warn!("Stem: cannot switch current output to stems; continuing with mix");
+                }
+            }
+            return;
+        }
+        if self.state.stem_status() == StemStatus::Preparing && self.stem_cancel.is_some() {
+            return;
+        }
+        self.start_stem_job(&path);
+    }
+
+    /// Забирает результаты фоновой сепарации, обновляет прогресс и при
+    /// готовности переоткрывает источник на стемы с сохранением позиции.
+    pub(crate) fn poll_stems(&mut self) {
+        if let Some(progress) = &self.stem_progress {
+            let value = f32::from_bits(progress.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            self.state
+                .stem_progress
+                .store(value.to_bits(), Ordering::Relaxed);
+            // Каждые 10% — строка в журнал: во время долгой сепарации играет
+            // микс, и по логу видно, что задача жива и сколько осталось.
+            let decile = (value * 10.0) as u32;
+            if decile > 0 && decile < 10 && decile != self.stem_logged_decile {
+                self.stem_logged_decile = decile;
+                info!("Stem: preparing… {}%", decile * 10);
+            }
+        }
+        let mut results = Vec::new();
+        if let Some(worker) = &self.worker {
+            while let Some(result) = worker.try_recv() {
+                results.push(result);
+            }
+        }
+        for result in results {
+            if result.generation != self.stem_generation {
+                continue;
+            }
+            self.stem_cancel = None;
+            self.stem_progress = None;
+            match result.result {
+                Ok(paths) => {
+                    let current = self.state.current_path.lock_ok().clone();
+                    if current.as_deref() != Some(result.path.as_path()) {
+                        continue;
+                    }
+                    let mode = self.state.stem_mode();
+                    self.stem_paths = Some(paths);
+                    self.state
+                        .stem_status
+                        .store(StemStatus::Ready.bits(), Ordering::Release);
+                    self.state
+                        .stem_progress
+                        .store(1.0f32.to_bits(), Ordering::Relaxed);
+                    info!("Stem: stems ready for {}", result.path.display());
+                    if mode != StemMode::Mix
+                        && self.state.loaded.load(Ordering::Relaxed)
+                        && !self.state.silent.load(Ordering::Relaxed)
+                        && !self.stem_on_source
+                        && self.reopen_keeping_position()
+                    {
+                        log::info!("Stem: switched to separated stems");
+                    }
+                }
+                Err(error) => {
+                    if error == "cancelled" {
+                        continue;
+                    }
+                    log::warn!(
+                        "Stem: separation failed for {}: {error}; continuing with mix",
+                        result.path.display()
+                    );
+                    self.state
+                        .stem_status
+                        .store(StemStatus::Failed.bits(), Ordering::Release);
+                }
+            }
         }
     }
 
@@ -582,7 +871,10 @@ impl AudioPlayer {
     }
 
     /// Останавливает воспроизведение и сбрасывает позицию в начало.
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        // Фоновую сепарацию останавливаем сразу: остановленный трек не
+        // должен продолжать грузить GPU/CPU, а частичный результат не нужен.
+        self.reset_stems();
         // Останавливаем sink внутри фейда: `with_fade_out` возвращает
         // громкость только после действия. Если вынести `stop()` за его
         // пределы, поток рендера успел бы записать кусок трека на уже
@@ -844,7 +1136,7 @@ impl AudioPlayer {
     /// Используется, когда трек удалён из плейлиста: после этого
     /// `has_track()`/`current_path()` уже не возвращают удалённый файл, и UI
     /// не восстанавливает его название в бегущей строке.
-    pub fn unload(&self) {
+    pub fn unload(&mut self) {
         self.stop();
         *self.state.current_path.lock_ok() = None;
         *self.state.current_info.lock_ok() = None;
@@ -941,7 +1233,7 @@ impl AudioPlayer {
     /// трек, мёртвый поток, ошибка открытия/перемотки) — тогда вызывающий
     /// откатывается на полное переоткрытие.
     #[cfg(windows)]
-    fn try_swap_source_for_speed(&self, speed: f32) -> bool {
+    fn try_swap_source_for_speed(&mut self, speed: f32) -> bool {
         // Для тихих треков (видео без звука) менять нечего: источник — тишина,
         // а темп обрабатывает видео.
         if self.state.silent.load(Ordering::Relaxed) {
@@ -957,10 +1249,27 @@ impl AudioPlayer {
             return false;
         };
 
-        // Открываем новый декодер. Занимает несколько миллисекунд; аудиопоток
-        // это время продолжает играть старым источником, поэтому блокировку
-        // sink не держим.
-        let mut raw = match Self::open_source(&path) {
+        // Открываем новый источник (стемы, если они готовы, иначе декодер).
+        // Занимает несколько миллисекунд; аудиопоток это время продолжает
+        // играть старым источником, поэтому блокировку sink не держим.
+        let mut on_stems = false;
+        let opened: Result<Box<dyn Source<Item = f32> + Send>> = match self.stem_paths.clone() {
+            Some(paths) => match stem::StemSource::open(&paths, Arc::clone(&self.state.stem_mode)) {
+                Ok(source) => {
+                    on_stems = true;
+                    Ok(Box::new(source))
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Stem: speed swap cannot open stems for {}: {error:#}; using decoder",
+                        path.display()
+                    );
+                    Self::open_source(&path)
+                }
+            },
+            None => Self::open_source(&path),
+        };
+        let mut raw = match opened {
             Ok(source) => source,
             Err(error) => {
                 log::debug!("Speed swap: cannot open {}: {error:#}", path.display());
@@ -986,6 +1295,7 @@ impl AudioPlayer {
         };
         if replaced {
             *self.state.live_speed.lock_ok() = live;
+            self.stem_on_source = on_stems;
         }
         replaced
     }

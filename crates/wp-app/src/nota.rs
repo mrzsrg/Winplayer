@@ -56,6 +56,9 @@ impl App {
                 self.nota_apply_speed(press.status)
             }
             ButtonAction::NotaNoise => self.nota_apply_noise(window_id),
+            ButtonAction::NotaKey(NotaKey::OneFour | NotaKey::ThreeTwo) => {
+                self.nota_apply_stem(press.status)
+            }
             ButtonAction::NotaStop
             | ButtonAction::NotaPrev
             | ButtonAction::NotaPlay
@@ -195,6 +198,30 @@ impl App {
         log::info!(
             "Nota: noise reduction {} (level {level:.2})",
             if on { "on" } else { "off" }
+        );
+    }
+
+    /// Клавиши дорожек «1-4» (вокал) и «3-2» (инструментал): передаёт
+    /// выбранный стем в аудиодвижок.
+    ///
+    /// Если стемы ещё не готовы, движок продолжает играть полный микс и
+    /// запускает фоновое разделение; по готовности источник переключается
+    /// кроссфейдом. Лог `Nota: stem ...` — по нему e2e-скрипт проверяет,
+    /// что нажатие дошло.
+    pub(crate) fn nota_apply_stem(&mut self, status: NotaStatus) {
+        let mode = match status.stem {
+            NotaStem::Mix => StemMode::Mix,
+            NotaStem::Vocals => StemMode::Vocals,
+            NotaStem::Instrumental => StemMode::Instrumental,
+        };
+        self.audio.set_stem_mode(mode);
+        log::info!(
+            "Nota: stem {}",
+            match mode {
+                StemMode::Mix => "mix",
+                StemMode::Vocals => "vocals",
+                StemMode::Instrumental => "instrumental",
+            }
         );
     }
 

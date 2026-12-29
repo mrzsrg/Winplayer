@@ -44,6 +44,10 @@ pub enum AudioCmd {
     SetTone(f32, f32),
     /// Сбросить тембр в нейтраль (0 дБ).
     ToneResetFlat,
+    /// Выбрать режим стемов (микс/только вокал/только инструментал).
+    /// Для вокала/инструментала при отсутствии кэша запускается фоновая
+    /// подготовка, а воспроизведение до её конца идёт миксов.
+    SetStemMode(StemMode),
     /// Начать запись с микрофона в папку `dir`.
     StartRecording { dir: PathBuf },
     /// Остановить запись и сохранить файл.
@@ -268,6 +272,26 @@ impl AudioDriver {
     pub fn speed(&self) -> f32 {
         self.reader.speed()
     }
+
+    /// Выбрать режим стемов (микс/только вокал/только инструментал).
+    pub fn set_stem_mode(&self, mode: StemMode) {
+        self.send(AudioCmd::SetStemMode(mode));
+    }
+
+    /// Текущий режим стемов.
+    pub fn stem_mode(&self) -> StemMode {
+        self.reader.stem_mode()
+    }
+
+    /// Готовность стемов текущего трека.
+    pub fn stem_status(&self) -> StemStatus {
+        self.reader.stem_status()
+    }
+
+    /// Прогресс подготовки стемов (0.0..1.0).
+    pub fn stem_progress(&self) -> f32 {
+        self.reader.stem_progress()
+    }
     /// Установить усиление баса в дБ.
     pub fn set_bass(&self, db: f32) {
         self.reader.state.tone_params.set_bass(db);
@@ -388,6 +412,7 @@ fn handle_cmd(player: &mut AudioPlayer, cmd: AudioCmd) {
         AudioCmd::SetTreble(db) => player.set_treble(db),
         AudioCmd::SetTone(bass, treble) => player.state.tone_params.set_all(bass, treble),
         AudioCmd::ToneResetFlat => player.tone_reset_flat(),
+        AudioCmd::SetStemMode(mode) => player.set_stem_mode(mode),
         AudioCmd::StartRecording { dir } => player.start_recording(&dir),
         AudioCmd::StopRecording => player.stop_recording(),
         AudioCmd::Shutdown => {}
@@ -420,6 +445,9 @@ fn audio_thread(mut player: AudioPlayer, cmd_rx: mpsc::Receiver<AudioCmd>) {
                 // переключается на shared и обратно (см. метод).
                 player.sync_output_mode();
                 player.poll_recording();
+                // Готовая фоновая сепарация: переключаем источник на стемы
+                // с сохранением позиции (или фиксируем ошибку и остаёмся на миксе).
+                player.poll_stems();
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

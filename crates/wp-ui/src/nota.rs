@@ -17,13 +17,14 @@ pub enum NotaTransport {
 
 /// Маленькая клавиша «Ноты»: переключатели дорожек и каналов.
 ///
-/// У клавиш нет защёлки и собственной функции — они только щёлкают, как
-/// механика оригинала (`on_powered_btn.mp3`).
+/// «1-4» и «3-2» — взаимоисключающие защёлки выбора стема (вокал или
+/// инструментал), как переключатели дорожек на оригинальном магнитофоне.
+/// Остальные клавиши — чистая механика: только щёлкают (`on_powered_btn.mp3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotaKey {
-    /// «1-4» — дорожки 1–4.
+    /// «1-4» — дорожки 1–4: только вокал.
     OneFour,
-    /// «3-2» — дорожки 3–2.
+    /// «3-2» — дорожки 3–2: только инструментал.
     ThreeTwo,
     /// «00» (слой `oo`).
     ZeroZero,
@@ -37,6 +38,16 @@ pub enum NotaKey {
     Four,
 }
 
+/// Защёлка клавиш дорожек: только вокал («1-4»), только инструментал
+/// («3-2») или полный микс, когда обе клавиши отжаты.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotaStem {
+    #[default]
+    Mix,
+    Vocals,
+    Instrumental,
+}
+
 /// Снимок механических защёлок «Ноты» для приложения.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotaStatus {
@@ -47,6 +58,8 @@ pub struct NotaStatus {
     pub speed_19: bool,
     /// Защёлкнута клавиша СШП: шумопонижение включено.
     pub noise: bool,
+    /// Выбранная дорожка: микс, только вокал или только инструментал.
+    pub stem: NotaStem,
 }
 
 impl Default for NotaStatus {
@@ -58,6 +71,7 @@ impl Default for NotaStatus {
             paused: false,
             speed_19: true,
             noise: false,
+            stem: NotaStem::Mix,
         }
     }
 }
@@ -109,6 +123,8 @@ pub(crate) struct NotaState {
     /// Усиление входного сигнала микрофона до записи и VU-метра: ручки
     /// действуют в реальном времени, не трогая воспроизведение.
     pub(crate) record_levels: [f32; 2],
+    /// Выбранная дорожка: защёлка «1-4» (вокал) или «3-2» (инструментал).
+    pub(crate) stem: NotaStem,
     /// Клавиша СШП защёлкнута: шумопонижение включено.
     pub(crate) noise_on: bool,
     /// Глубина СШП по регулятору «СШП» (0..1). 1.0 — полная кривая декодера
@@ -152,6 +168,7 @@ impl NotaState {
             wobble_time: NOTA_WOBBLE_PERIOD,
             play_levels: [1.0, 1.0],
             record_levels: [1.0, 1.0],
+            stem: NotaStem::Mix,
             // СШП выключена: клавиша отжата, но регулятор уже стоит на полной
             // глубине, чтобы включение сразу давало стандартную кривую.
             noise_on: false,
@@ -181,6 +198,7 @@ impl NotaState {
             paused: self.paused,
             speed_19: self.speed_19,
             noise: self.noise_on,
+            stem: self.stem,
         }
     }
 
@@ -297,9 +315,28 @@ pub(crate) fn nota_apply(nota: &mut NotaState, action: ButtonAction) -> NotaPres
                     press.pressed = true;
                 }
             }
-            ButtonAction::NotaKey(_) => {
-                // Маленькие клавиши — чистая механика: щёлкают, но ничего не
-                // переключают, поэтому защёлки остаются прежними.
+            ButtonAction::NotaKey(key) => {
+                // «1-4» и «3-2» — взаимоисключающие защёлки выбора дорожки:
+                // нажатие активной клавиши отжимает её (возврат к миксу),
+                // нажатие другой перещёлкивает на неё. Остальные маленькие
+                // клавиши — чистая механика и только щёлкают.
+                match key {
+                    NotaKey::OneFour => {
+                        nota.stem = if nota.stem == NotaStem::Vocals {
+                            NotaStem::Mix
+                        } else {
+                            NotaStem::Vocals
+                        };
+                    }
+                    NotaKey::ThreeTwo => {
+                        nota.stem = if nota.stem == NotaStem::Instrumental {
+                            NotaStem::Mix
+                        } else {
+                            NotaStem::Instrumental
+                        };
+                    }
+                    _ => {}
+                }
                 press.on_powered = true;
             }
             ButtonAction::NotaCounterReset => {
@@ -637,7 +674,8 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
         action: ButtonAction::NotaSpeed19,
     },
     // Маленькие клавиши-переключатели: layout тот же, что у остальных кнопок
-    // (общее полотно нормального и нажатого слоёв), но без защёлки.
+    // (общее полотно нормального и нажатого слоёв); «1-4» и «3-2» — защёлки
+    // выбора стема (вокал/инструментал), остальные только щёлкают.
     ButtonSpec {
         rect: [259.0, 2075.0, 91.0, 89.0],
         normal: "nota_key_1_4",

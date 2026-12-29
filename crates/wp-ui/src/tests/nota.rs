@@ -283,8 +283,6 @@ fn nota_small_keys_only_click() {
     let before = nota.status();
 
     for key in [
-        NotaKey::OneFour,
-        NotaKey::ThreeTwo,
         NotaKey::ZeroZero,
         NotaKey::One,
         NotaKey::Two,
@@ -303,6 +301,39 @@ fn nota_small_keys_only_click() {
         assert!(!press.changed, "{key:?}: защёлки не должны меняться");
         assert_eq!(press.status, before, "{key:?}: состояние изменилось");
     }
+}
+
+#[test]
+fn nota_stem_keys_latch_mutually_exclusive() {
+    let mut nota = NotaState::new();
+    nota_apply(&mut nota, ButtonAction::NotaPlay);
+
+    // «1-4» защёлкивает вокал.
+    let vocals = nota_apply(&mut nota, ButtonAction::NotaKey(NotaKey::OneFour));
+    assert_eq!(vocals.status.stem, NotaStem::Vocals);
+    assert!(vocals.on_powered && !vocals.pressed && !vocals.stop && vocals.changed);
+
+    // «3-2» сразу перещёлкивает на инструментал.
+    let inst = nota_apply(&mut nota, ButtonAction::NotaKey(NotaKey::ThreeTwo));
+    assert_eq!(inst.status.stem, NotaStem::Instrumental);
+    assert!(inst.on_powered && inst.changed);
+
+    // Повторное нажатие активной клавиши отжимает её — возврат к миксу.
+    let mix = nota_apply(&mut nota, ButtonAction::NotaKey(NotaKey::ThreeTwo));
+    assert_eq!(mix.status.stem, NotaStem::Mix);
+    assert!(mix.on_powered && mix.changed);
+
+    // Свободная клавиша снова включает вокал, а чужая маленькая клавиша
+    // защёлку не трогает.
+    let back = nota_apply(&mut nota, ButtonAction::NotaKey(NotaKey::OneFour));
+    assert_eq!(back.status.stem, NotaStem::Vocals);
+    let other = nota_apply(&mut nota, ButtonAction::NotaKey(NotaKey::Two));
+    assert_eq!(other.status.stem, NotaStem::Vocals);
+    assert!(other.on_powered && !other.changed);
+
+    // Транспорт и питание защёлку стема не сбрасывают.
+    nota_apply(&mut nota, ButtonAction::NotaStop);
+    assert_eq!(nota.status().stem, NotaStem::Vocals);
 }
 
 #[test]

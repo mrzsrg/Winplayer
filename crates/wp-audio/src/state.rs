@@ -55,6 +55,15 @@ pub struct AudioState {
     /// снова упёрся бы в отсутствие звука.
     pub silent: AtomicBool,
 
+    /// Режим воспроизведения стемов (микс/вокал/инструментал). Тот же
+    /// атомик читает [`stem::StemSource`] на каждом кадре, поэтому смена
+    /// режима при готовых стемах идёт плавным кроссфейдом без переоткрытия.
+    pub(crate) stem_mode: Arc<AtomicU8>,
+    /// Готовность стемов текущего трека.
+    pub(crate) stem_status: AtomicU8,
+    /// Прогресс фонового разделения (f32-bits, 0..1).
+    pub(crate) stem_progress: AtomicU32,
+
     pub position_secs: Mutex<f64>,
     pub position_at_play_start: Mutex<f64>,
     pub play_start: Mutex<Option<Instant>>,
@@ -240,6 +249,21 @@ impl AudioState {
     /// Путь текущего трека.
     pub fn current_path(&self) -> Option<PathBuf> {
         self.current_path.lock_ok().clone()
+    }
+
+    /// Выбранный режим стемов: микс, только вокал или только инструментал.
+    pub fn stem_mode(&self) -> StemMode {
+        StemMode::from_bits(self.stem_mode.load(Ordering::Acquire))
+    }
+
+    /// Готовность стемов текущего трека.
+    pub fn stem_status(&self) -> StemStatus {
+        StemStatus::from_bits(self.stem_status.load(Ordering::Acquire))
+    }
+
+    /// Прогресс подготовки стемов (0.0..1.0).
+    pub fn stem_progress(&self) -> f32 {
+        f32::from_bits(self.stem_progress.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     /// Устанавливает баланс (-1.0 — левый, 0.0 — центр, +1.0 — правый).
@@ -533,6 +557,10 @@ impl AudioState {
             track_ended: AtomicBool::new(false),
             open_failed: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+
+            stem_mode: Arc::new(AtomicU8::new(StemMode::Mix.bits())),
+            stem_status: AtomicU8::new(StemStatus::Idle.bits()),
+            stem_progress: AtomicU32::new(0.0f32.to_bits()),
 
             position_secs: Mutex::new(0.0),
             position_at_play_start: Mutex::new(0.0),

@@ -43,6 +43,13 @@ dist/
 # локально — для tools/export_vinyl.py, по образцу nota_203.psd и kassettes.
 assets/sprites/vinyl_record_player/*.psd
 
+# Стемы (вокал/инструментал, UVR MDX-Net): модель (~64 МБ) и runtime
+# ONNX Runtime/DirectML (~35 МБ) лежат рядом с exe, но в git не кладутся —
+# хеши и URL модели проверяет код (crates/wp-audio/src/stem.rs), а при
+# отсутствии модель скачивается при первом нажатии «1-4»/«3-2».
+/assets/models/
+/assets/ort/
+
 # OS files
 .DS_Store
 Thumbs.db
