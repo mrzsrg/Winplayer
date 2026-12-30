@@ -2039,6 +2039,14 @@ html.deck-zoomed body {
     overflow: hidden;
   }
 
+  #app.sudoku-open {
+    --sk-h: calc(
+      100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) -
+        12px
+    );
+    height: 100dvh;
+  }
+
   #app.sudoku-open #stage,
   #app.cards-open #stage {
     /* Та же ширина, что даёт высота сцены: по ней считаются слоты винила,
@@ -2058,6 +2066,17 @@ html.deck-zoomed body {
     align-self: center;
   }
 
+  /* В судоку в альбомной ориентации игра важнее декора: сцена меньше,
+     доска крупная слева, а статус, инструменты и цифры — столбцом справа.
+     Иначе на невысоком экране iPhone доска сжималась под ширину 44dvh
+     и цифры вылезали из клеток. */
+  #app.sudoku-open #stage {
+    --stage-w: calc(min(calc(var(--sk-h) * 0.68), 320px) * 2564 / 2656);
+    width: var(--stage-w);
+    height: min(calc(var(--sk-h) * 0.68), 320px);
+    max-width: 100%;
+  }
+
   #app.sudoku-open #sudoku,
   #app.cards-open #cards {
     flex: 1 1 0;
@@ -2071,22 +2090,117 @@ html.deck-zoomed body {
   }
 
   #app.sudoku-open #sudoku {
-    gap: 6px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(124px, 19vw, 156px);
+    grid-template-rows: auto auto auto 1fr;
+    grid-template-areas:
+      "head head"
+      "mid status"
+      "mid toolbar"
+      "mid pad";
+    align-items: stretch;
+    justify-items: stretch;
+    gap: 4px 8px;
+    overflow: hidden;
+  }
+
+  #app.sudoku-open .sudoku-head {
+    grid-area: head;
+    width: auto;
+    max-width: none;
+  }
+
+  #app.sudoku-open .sudoku-mid {
+    grid-area: mid;
+    width: auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  #app.sudoku-open .sudoku-board-wrap {
+    width: min(100%, calc(var(--sk-h) - 44px));
+    max-width: 100%;
+    aspect-ratio: 1;
+  }
+
+  #app.sudoku-open .sudoku-board {
+    width: 100%;
+    height: 100%;
+  }
+
+  #app.sudoku-open .sudoku-status {
+    grid-area: status;
+    width: auto;
+    max-width: none;
+    padding: 0 2px;
+    font-size: 12px;
+  }
+
+  #app.sudoku-open .sudoku-toolbar {
+    grid-area: toolbar;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    gap: 4px;
+    width: auto;
+    max-width: none;
+  }
+
+  #app.sudoku-open .sudoku-pad {
+    grid-area: pad;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-self: start;
+    gap: 4px;
+    width: auto;
+    max-width: none;
+  }
+
+  #app.sudoku-open .pad-key {
+    height: 40px;
+  }
+
+  #app.sudoku-open .pad-digit {
+    font-size: 17px;
+  }
+
+  #app.sudoku-open .pad-left {
+    font-size: 9px;
+    min-height: 9px;
+  }
+
+  .sk-hbtn {
+    width: 32px;
+    height: 32px;
+    font-size: 14px;
   }
 
   .sk-tbtn {
-    padding: 6px 2px;
+    padding: 4px 2px;
+    font-size: 9px;
   }
 
-  .pad-key {
-    height: 46px;
+  .cell {
+    font-size: clamp(12px, 5.2dvh, 22px);
   }
 
-  .sudoku-pad,
-  .sudoku-toolbar,
-  .sudoku-head,
-  .sudoku-status {
-    max-width: 480px;
+  .cell-notes {
+    font-size: clamp(6px, 2.1dvh, 9px);
+  }
+
+  .sk-ov-box {
+    padding: 12px 14px;
+    gap: 8px;
+  }
+
+  .sk-ov-title {
+    font-size: 19px;
+  }
+
+  .sk-ov-btn {
+    min-width: 140px;
+    padding: 8px 14px;
+    font-size: 14px;
   }
 
   .cards-board {
