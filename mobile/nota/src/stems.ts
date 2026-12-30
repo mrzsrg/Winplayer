@@ -1,13 +1,15 @@
 //! Нейросетевое разделение трека на вокал и инструментал в PWA.
 //!
-//! Модель Open-Unmix UMX-HQ (17 МиБ, MIT) и ONNX Runtime Web загружаются
-//! один раз, проверяются по SHA-256 и кэшируются в Cache Storage; дальше
-//! разделение идёт на телефоне офлайн в Worker. Первый запуск скачивает
-//! модель и WASM-рантайм, последующие треки модель уже не тянут.
+//! Модель UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (66,8 МБ, MIT) и ONNX
+//! Runtime Web загружаются один раз, проверяются по SHA-256 и кэшируются в
+//! Cache Storage; дальше разделение идёт на телефоне офлайн в Worker'е.
+//! Инференс выполняется через WebGPU, если браузер его поддерживает; иначе
+//! остаётся медленный запасной путь на WASM. Первый запуск скачивает модель
+//! и рантайм, последующие треки модель уже не тянут.
 //!
-//! Сам DSP-пайплайн (STFT → модель → маска → iSTFT) и склейка кусков
-//! живут в `stem-core.ts`, инференс — в `stem-worker.ts`, а здесь —
-//! загрузка/кэш модели, связь с Worker и сборка WAV.
+//! Сам DSP-пайплайн (STFT → модель → iSTFT) и демукс живут в
+//! `stem-core.ts`, инференс — в `stem-worker.ts`, а здесь — загрузка/кэш
+//! модели, связь с Worker и сборка WAV.
 
 import {
   STEM_MODEL_BYTES,
@@ -20,22 +22,26 @@ import {
   type StemChunkProcessor,
   type StemPair,
   type StemProcessHooks,
-  type StemProcessOptions,
   type StemRenderHooks,
   type StereoAudioSource,
 } from "./stem-core";
 
 export {
-  STEM_BINS,
-  STEM_CHUNK_SECONDS,
+  STEM_CHUNK_SIZE,
+  STEM_COMPENSATE,
   STEM_FFT_SIZE,
+  STEM_FRAMES,
+  STEM_FREQ_BINS,
+  STEM_GEN_SIZE,
   STEM_HOP_SIZE,
   STEM_MAX_SECONDS,
   STEM_MODEL_BYTES,
   STEM_MODEL_FILE,
   STEM_MODEL_SHA256,
-  STEM_OVERLAP_SECONDS,
+  STEM_OVERLAP,
   STEM_SAMPLE_RATE,
+  STEM_STEP,
+  STEM_TRIM,
   StemCancelledError,
   separateChunk,
   separateTrack,
@@ -49,7 +55,6 @@ export type {
   StemPair,
   StemPcmSink,
   StemProcessHooks,
-  StemProcessOptions,
   StemRenderHooks,
   StemStage,
   StereoAudioSource,
@@ -58,11 +63,9 @@ export type {
 /** Версия `onnxruntime-web`; должна совпадать с package.json и Vite-плагином. */
 export const STEM_ORT_VERSION = "1.31.1";
 const STEM_ORT_DIR = `ort-${STEM_ORT_VERSION}`;
-const ORT_WASM_FILE = "ort-wasm-simd-threaded.wasm";
-const ORT_MJS_FILE = "ort-wasm-simd-threaded.mjs";
 
 /** Общий с service worker постоянный Cache Storage для модели и WASM. */
-export const STEM_MODEL_CACHE = "nota203-neural-v1";
+export const STEM_MODEL_CACHE = "nota203-neural-v2";
 
 /** Доля общего прогресса, отведённая загрузке/проверке модели. */
 const MODEL_SHARE = 0.15;
@@ -329,7 +332,7 @@ interface PendingChunk {
 }
 
 type WorkerReply =
-  | { type: "ready" }
+  | { type: "ready"; backend?: string }
   | { type: "init-error"; message: string }
   | { type: "chunk-progress"; id: number; fraction: number }
   | {
@@ -343,6 +346,7 @@ type WorkerReply =
 
 let stemWorker: Worker | null = null;
 let workerReady = false;
+let workerBackend: string | null = null;
 let workerInitPromise: Promise<void> | null = null;
 let initSettled: { resolve: () => void; reject: (error: unknown) => void } | null =
   null;
@@ -353,6 +357,7 @@ function terminateWorker(error: unknown): void {
   const active = stemWorker;
   stemWorker = null;
   workerReady = false;
+  workerBackend = null;
   workerInitPromise = null;
   const settle = initSettled;
   initSettled = null;
@@ -376,6 +381,12 @@ function handleWorkerMessage(event: MessageEvent): void {
   }
   if (message.type === "ready") {
     workerReady = true;
+    workerBackend = message.backend ?? null;
+    if (message.backend && message.backend !== "webgpu") {
+      console.warn(
+        "stems: WebGPU недоступен, разделение идёт на медленном WASM",
+      );
+    }
     const settle = initSettled;
     initSettled = null;
     settle?.resolve();
@@ -476,6 +487,8 @@ async function ensureNeuralWorker(
         ),
       );
     };
+    // Файлы рантайма (WebGPU+WASM) лежат в dist/ort-<версия>/.
+    // `wasmBase` — абсолютный URL этой папки.
     const wasmBase = resolveAsset(`${STEM_ORT_DIR}/`);
     // Модель копируется в Worker структурным клонированием (без transfer):
     // байты остаются в основном потоке, чтобы после отмены не скачивать
@@ -585,45 +598,39 @@ export async function renderStemsWith(
   source: StereoAudioSource,
   processor: StemChunkProcessor,
   hooks: StemProcessHooks = {},
-  options: StemProcessOptions = {},
 ): Promise<StemPair> {
   const vocalsParts: Blob[] = [];
   const instrumentalParts: Blob[] = [];
   let dataBytes = 0;
-  const result = await separateTrack(
-    source,
-    processor,
-    {
-      onProgress: hooks.onProgress,
-      isCancelled: hooks.isCancelled,
-      onPcm: (vocals, instrumental, frames) => {
-        if (frames <= 0) {
-          return;
-        }
-        const bytes = frames * 2 * Int16Array.BYTES_PER_ELEMENT;
-        dataBytes += bytes;
-        vocalsParts.push(
-          new Blob([
-            new Uint8Array(
-              vocals.buffer as ArrayBuffer,
-              vocals.byteOffset,
-              bytes,
-            ),
-          ]),
-        );
-        instrumentalParts.push(
-          new Blob([
-            new Uint8Array(
-              instrumental.buffer as ArrayBuffer,
-              instrumental.byteOffset,
-              bytes,
-            ),
-          ]),
-        );
-      },
+  const result = await separateTrack(source, processor, {
+    onProgress: hooks.onProgress,
+    isCancelled: hooks.isCancelled,
+    onPcm: (vocals, instrumental, frames) => {
+      if (frames <= 0) {
+        return;
+      }
+      const bytes = frames * 2 * Int16Array.BYTES_PER_ELEMENT;
+      dataBytes += bytes;
+      vocalsParts.push(
+        new Blob([
+          new Uint8Array(
+            vocals.buffer as ArrayBuffer,
+            vocals.byteOffset,
+            bytes,
+          ),
+        ]),
+      );
+      instrumentalParts.push(
+        new Blob([
+          new Uint8Array(
+            instrumental.buffer as ArrayBuffer,
+            instrumental.byteOffset,
+            bytes,
+          ),
+        ]),
+      );
     },
-    options,
-  );
+  });
   return {
     vocals: encodeWavPcm16(vocalsParts, dataBytes, STEM_SAMPLE_RATE),
     instrumental: encodeWavPcm16(
@@ -653,6 +660,9 @@ export async function renderStems(
   let worker: Worker;
   if (readyNow) {
     worker = stemWorker!;
+    if (workerBackend) {
+      hooks.onBackend?.(workerBackend);
+    }
     hooks.onProgress?.(0, "separate", 0);
   } else {
     const needsDownload = cachedModelBytes === null;
@@ -674,6 +684,9 @@ export async function renderStems(
     }
     hooks.onProgress?.(base, "init", 0);
     worker = await ensureNeuralWorker(bytes, hooks);
+    if (workerBackend) {
+      hooks.onBackend?.(workerBackend);
+    }
     hooks.onProgress?.(base, "separate", 0);
   }
   const processor = createWorkerProcessor(hooks, worker);

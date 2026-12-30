@@ -1,42 +1,66 @@
 //! Ядро нейросетевого разделения трека на вокал и инструментал.
 //!
-//! Модель — Open-Unmix UMX-HQ (только вокальная ветвь, MIT): она принимает
-//! амплитудный спектр стерео-микса `[1, 2, 2049, frames]` и возвращает
-//! оценку амплитудного спектра вокала. STFT/iSTFT и применение маски
-//! (отношение оценки к исходной амплитуде, с зажимом в 0…1) живут здесь,
-//! а сам инференс подключается снаружи: в PWA это ONNX Runtime Web в
-//! Worker, в тестах — подставная функция.
+//! Модель — UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (MIT, 66,8 МБ): она
+//! принимает комплексный спектр стерео-микса `[1, 4, 3072, 256]`
+//! (real/imag левого и правого каналов) и возвращает комплексный спектр
+//! вокала той же формы. Пайплайн повторяет `wp-audio/src/stem.rs`:
+//! STFT 7680 с шагом 1024 (периодическое окно Ханна, центрирование
+//! отражением внутри куска), модель видит первые 3072 бина из 3841 и 256
+//! кадров, iSTFT собирает кусок длиной 261120 отсчётов, а демукс режет
+//! трек на куски с перекрытием 25 % и склеивает их симметричным окном
+//! Ханна. Инструментал — точная разность исходного микса и вокала.
 //!
-//! Параметры сигнала: 44,1 кГц, стерео, окно 4096, шаг 1024, периодическое
-//! окно Ханна, центрирование отражением (`reflect`) на `n_fft / 2`.
-//! Трек режется на перекрывающиеся куски (по умолчанию 20 с с перекрытием
-//! 4 с), чтобы модель не держала в памяти спектрограмму всего трека, а
-//! интерфейс получал прогресс между кусками. На стыках куски склеиваются
-//! плавным кроссфейдом; инструментал — точная разность исходного микса и
-//! вокала.
+//! Сам инференс подключается снаружи: в PWA это ONNX Runtime Web в
+//! Worker'е, в тестах — подставная функция.
+
+import { FFT_7680 } from "./stem-fft";
 
 export const STEM_MAX_SECONDS = 10 * 60;
 
 /** Частота, с которой работает модель. */
 export const STEM_SAMPLE_RATE = 44100;
 /** Размер окна STFT модели. */
-export const STEM_FFT_SIZE = 4096;
+export const STEM_FFT_SIZE = 7680;
 /** Шаг STFT модели. */
 export const STEM_HOP_SIZE = 1024;
-/** Число бинов амплитудного спектра: `n_fft / 2 + 1`. */
-export const STEM_BINS = STEM_FFT_SIZE / 2 + 1;
-/** Длительность одного куска и перекрытие соседних кусков, секунды. */
-export const STEM_CHUNK_SECONDS = 20;
-export const STEM_OVERLAP_SECONDS = 4;
+/** Число бинов, которое видит модель (`DIM_F` в `stem.rs`). */
+export const STEM_FREQ_BINS = 3072;
+/** Число кадров одного инференса (`DIM_T` в `stem.rs`). */
+export const STEM_FRAMES = 256;
+/** Длина куска сигнала для одного инференса: `hop · (frames − 1)`. */
+export const STEM_CHUNK_SIZE = STEM_HOP_SIZE * (STEM_FRAMES - 1);
+/** Полуокно STFT: обрезка по краям куска. */
+export const STEM_TRIM = STEM_FFT_SIZE / 2;
+/** Полезная часть куска без краёв. */
+export const STEM_GEN_SIZE = STEM_CHUNK_SIZE - 2 * STEM_TRIM;
+/** Доля перекрытия соседних кусков при демуксе. */
+export const STEM_OVERLAP = 0.25;
+/** Шаг соседних кусков: `floor((1 − overlap) · chunk)`. */
+export const STEM_STEP = Math.floor((1 - STEM_OVERLAP) * STEM_CHUNK_SIZE);
+/** Компенсация громкости вокала (как в эталонном `stem.rs`). */
+export const STEM_COMPENSATE = 1.021;
 
 /** Файл модели в `dist/models` (и в `assets/models` исходников). */
-export const STEM_MODEL_FILE = "umx-hq-vocals.onnx";
-export const STEM_MODEL_BYTES = 17_820_856;
-/** SHA-256 файла `umx-hq-vocals.onnx` (edgetools/umx-hq, MIT). */
+export const STEM_MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
+export const STEM_MODEL_BYTES = 66_762_490;
+/** SHA-256 файла `UVR-MDX-NET-Voc_FT.onnx` (aaatmy/uvr-mdx-net-onnx, MIT). */
 export const STEM_MODEL_SHA256 =
-  "3d05709ff7197bbd4a33aee759e4e82002acb491f41c94770227ab57507b6ccb";
+  "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
 
 const TAU = Math.PI * 2;
+const N_FFT = STEM_FFT_SIZE;
+const HOP = STEM_HOP_SIZE;
+const DIM_F = STEM_FREQ_BINS;
+const DIM_T = STEM_FRAMES;
+const CHUNK_SIZE = STEM_CHUNK_SIZE;
+const TRIM = STEM_TRIM;
+const GEN_SIZE = STEM_GEN_SIZE;
+const STEP = STEM_STEP;
+const COMPENSATE = STEM_COMPENSATE;
+/** Длина кадра iSTFT до обрезки краёв: `(DIM_T−1)·HOP + N_FFT`. */
+const ISTFT_LEN = (DIM_T - 1) * HOP + N_FFT;
+/** Размер входного/выходного тензора модели: `[1, 4, 3072, 256]`. */
+const SPECTRUM_SIZE = 4 * DIM_F * DIM_T;
 
 export interface StereoAudioSource {
   sampleRate: number;
@@ -64,6 +88,8 @@ export interface StemRenderHooks {
     stage?: StemStage,
     stageFraction?: number,
   ) => void;
+  /** Исполнитель инференса, когда Worker готов: `"webgpu"` или `"wasm"`. */
+  onBackend?: (backend: string) => void;
   isCancelled?: () => boolean;
 }
 
@@ -87,21 +113,18 @@ export function stemExportBaseName(name: string): string {
 }
 
 /**
- * Инференс модели: на вход амплитудный спектр `[1, 2, bins, frames]`
- * (сначала все бины левого канала, затем правого, внутри бина — кадры),
- * на выход — оценка амплитудного спектра вокала той же формы.
+ * Инференс модели: на вход комплексный спектр `[4, 3072, 256]`
+ * (real/imag левого канала, затем real/imag правого; внутри бина — кадры),
+ * на выход — комплексный спектр вокала той же формы.
  */
-export type StemInference = (
-  magnitudes: Float32Array,
-  frames: number,
-) => Promise<Float32Array>;
+export type StemInference = (spectrum: Float32Array) => Promise<Float32Array>;
 
 export interface StemChunkHooks {
   onProgress?: (fraction: number) => void;
   isCancelled?: () => boolean;
 }
 
-/** Обработка одного куска: STFT → модель → маска → iSTFT. */
+/** Обработка одного куска: STFT → модель → iSTFT. */
 export type StemChunkProcessor = (
   left: Float32Array,
   right: Float32Array,
@@ -120,12 +143,6 @@ export interface StemProcessHooks {
   onProgress?: (fraction: number) => void;
   onPcm?: StemPcmSink;
   isCancelled?: () => boolean;
-}
-
-export interface StemProcessOptions {
-  /** Для тестов: длительность куска и перекрытия в секундах. */
-  chunkSeconds?: number;
-  overlapSeconds?: number;
 }
 
 /** Проверяет исходник до загрузки модели и возвращает его длительность. */
@@ -154,101 +171,37 @@ export function validateStereoSource(source: StereoAudioSource): {
   return { duration, frames: length };
 }
 
-interface FftTable {
-  rev: Uint32Array;
-  cos: Float64Array;
-  sin: Float64Array;
-}
-
-function makeFftTable(n: number): FftTable {
-  const levels = Math.log2(n);
-  if (!Number.isInteger(levels) || levels <= 0) {
-    throw new Error(`размер FFT должен быть степенью двойки: ${n}`);
-  }
-  const rev = new Uint32Array(n);
-  for (let i = 0; i < n; i += 1) {
-    let x = i;
-    let r = 0;
-    for (let j = 0; j < levels; j += 1) {
-      r = (r << 1) | (x & 1);
-      x >>= 1;
-    }
-    rev[i] = r;
-  }
-  const half = n >> 1;
-  const cos = new Float64Array(half);
-  const sin = new Float64Array(half);
-  for (let i = 0; i < half; i += 1) {
-    const angle = (TAU * i) / n;
-    cos[i] = Math.cos(angle);
-    sin[i] = Math.sin(angle);
-  }
-  return { rev, cos, sin };
-}
-
-/** Комплексное БПФ на месте; для обратного преобразования — с делением на N. */
-function fft(
-  re: Float64Array,
-  im: Float64Array,
-  inverse: boolean,
-  table: FftTable,
-): void {
-  const n = re.length;
-  const { rev, cos, sin } = table;
-  for (let i = 0; i < n; i += 1) {
-    const j = rev[i];
-    if (j > i) {
-      const tr = re[i];
-      re[i] = re[j];
-      re[j] = tr;
-      const ti = im[i];
-      im[i] = im[j];
-      im[j] = ti;
-    }
-  }
-  for (let size = 2; size <= n; size <<= 1) {
-    const half = size >> 1;
-    const step = n / size;
-    for (let start = 0; start < n; start += size) {
-      for (let j = 0; j < half; j += 1) {
-        const k = j * step;
-        const wr = cos[k];
-        const wi = inverse ? sin[k] : -sin[k];
-        const a = start + j;
-        const b = a + half;
-        const tr = re[b] * wr - im[b] * wi;
-        const ti = re[b] * wi + im[b] * wr;
-        re[b] = re[a] - tr;
-        im[b] = im[a] - ti;
-        re[a] += tr;
-        im[a] += ti;
-      }
-    }
-  }
-  if (inverse) {
-    const scale = 1 / n;
-    for (let i = 0; i < n; i += 1) {
-      re[i] *= scale;
-      im[i] *= scale;
-    }
-  }
-}
-
-const FFT_TABLE = makeFftTable(STEM_FFT_SIZE);
-const PAD = STEM_FFT_SIZE >> 1;
-const HALF = STEM_FFT_SIZE >> 1;
-
 /** Периодическое окно Ханна — как `torch.hann_window(n_fft, periodic=True)`. */
-const WINDOW = (() => {
-  const w = new Float64Array(STEM_FFT_SIZE);
-  for (let i = 0; i < STEM_FFT_SIZE; i += 1) {
-    w[i] = 0.5 - 0.5 * Math.cos((TAU * i) / STEM_FFT_SIZE);
+const STFT_WINDOW = (() => {
+  const w = new Float32Array(N_FFT);
+  for (let i = 0; i < N_FFT; i += 1) {
+    w[i] = 0.5 - 0.5 * Math.cos((TAU * i) / N_FFT);
   }
   return w;
 })();
 
-function clamp(value: number, lo: number, hi: number): number {
-  return value < lo ? lo : value > hi ? hi : value;
+/**
+ * Сумма квадратов окна по всем кадрам iSTFT — делитель при сборке кадра.
+ * Считается один раз при загрузке модуля.
+ */
+const ISTFT_DIVIDER = (() => {
+  const divider = new Float64Array(ISTFT_LEN);
+  const wsq = new Float64Array(N_FFT);
+  for (let i = 0; i < N_FFT; i += 1) {
+    const w = STFT_WINDOW[i];
+    wsq[i] = w * w;
+  }
+  for (let t = 0; t < DIM_T; t += 1) {
+    const start = t * HOP;
+    for (let i = 0; i < N_FFT; i += 1) {
+      divider[start + i] += wsq[i];
+    }
+  }
+  return divider;
+})();
+
+function clamp(fraction: number, lo: number, hi: number): number {
+  return fraction < lo ? lo : fraction > hi ? hi : fraction;
 }
 
 function clampSample(value: number): number {
@@ -261,43 +214,160 @@ function toPcm16(value: number): number {
   return scaled < -32768 ? -32768 : scaled > 32767 ? 32767 : scaled | 0;
 }
 
-/** Отражённый индекс для `np.pad(..., mode="reflect")` любой длины. */
-function reflectIndex(index: number, length: number): number {
+/** Симметричное окно Ханна по реальной длине куска (для склейки демукса). */
+function symmetricHann(length: number): Float32Array {
+  const w = new Float32Array(length);
   if (length <= 1) {
-    return 0;
+    w.fill(1);
+    return w;
   }
-  const period = 2 * (length - 1);
-  let m = index % period;
-  if (m < 0) {
-    m += period;
+  const denom = length - 1;
+  for (let i = 0; i < length; i += 1) {
+    w[i] = 0.5 - 0.5 * Math.cos((TAU * i) / denom);
   }
-  return m < length ? m : period - m;
-}
-
-/** Копия канала с отражёнными полями по краям (центрированный STFT). */
-function reflectPad(
-  source: Float32Array,
-  offset: number,
-  length: number,
-): Float32Array {
-  const padded = new Float32Array(length + 2 * PAD);
-  if (length === 1) {
-    padded.fill(source[offset]);
-    return padded;
-  }
-  padded.set(source.subarray(offset, offset + length), PAD);
-  for (let p = 0; p < PAD; p += 1) {
-    padded[p] = source[offset + reflectIndex(p - PAD, length)];
-    padded[PAD + length + p] = source[
-      offset + reflectIndex(length + p, length)
-    ];
-  }
-  return padded;
+  return w;
 }
 
 /**
- * Обрабатывает один кусок: прямой STFT → инференс → маска на фазу микса →
- * обратный STFT. `left`/`right` — ровно отсчёты этого куска.
+ * Дополняет кусок отражёнными полями по краям (`reflect`, как в `stem.rs`) и
+ * считает прямой STFT в раскладке модели `[4, 3072, 256]`.
+ */
+function forwardSpectrum(
+  left: Float32Array,
+  right: Float32Array,
+  spectrum: Float32Array,
+  paddedLeft: Float32Array,
+  paddedRight: Float32Array,
+  reportFrame: (frame: number) => void,
+): void {
+  paddedLeft.set(left, TRIM);
+  paddedRight.set(right, TRIM);
+  // Отражение относительно краёв куска: слева источник идёт от TRIM к 1,
+  // справа — от CHUNK_SIZE−2 вниз.
+  for (let p = 0; p < TRIM; p += 1) {
+    const srcLeft = TRIM - p;
+    paddedLeft[p] = left[srcLeft];
+    paddedRight[p] = right[srcLeft];
+    const srcRight = CHUNK_SIZE - 2 - p;
+    paddedLeft[TRIM + CHUNK_SIZE + p] = left[srcRight];
+    paddedRight[TRIM + CHUNK_SIZE + p] = right[srcRight];
+  }
+
+  const re = new Float64Array(N_FFT);
+  const im = new Float64Array(N_FFT);
+  const fft = FFT_7680;
+  const window = STFT_WINDOW;
+  const ch0 = 0;
+  const ch1 = DIM_F * DIM_T;
+  const ch2 = 2 * DIM_F * DIM_T;
+  const ch3 = 3 * DIM_F * DIM_T;
+
+  for (let t = 0; t < DIM_T; t += 1) {
+    reportFrame(t);
+    const base = t * HOP;
+    for (let i = 0; i < N_FFT; i += 1) {
+      const w = window[i];
+      re[i] = paddedLeft[base + i] * w;
+      im[i] = paddedRight[base + i] * w;
+    }
+    fft.transform(re, im, false);
+    for (let k = 0; k < DIM_F; k += 1) {
+      const nk = N_FFT - k;
+      const zr = re[k];
+      const zi = im[k];
+      const mr = re[nk];
+      const mi = im[nk];
+      // L = (Z[k] + conj(Z[N−k])) / 2; R = (Z[k] − conj(Z[N−k])) / (2i).
+      const lr = 0.5 * (zr + mr);
+      const li = 0.5 * (zi - mi);
+      const rr = 0.5 * (zi + mi);
+      const ri = 0.5 * (mr - zr);
+      const offset = k * DIM_T + t;
+      spectrum[ch0 + offset] = lr;
+      spectrum[ch1 + offset] = li;
+      spectrum[ch2 + offset] = rr;
+      spectrum[ch3 + offset] = ri;
+    }
+  }
+  // Первые три бина (DC и две НЧ-составляющие) моделью не используются.
+  for (let channel = 0; channel < 4; channel += 1) {
+    const base = channel * DIM_F * DIM_T;
+    for (let k = 0; k < 3; k += 1) {
+      spectrum.fill(0, base + k * DIM_T, base + (k + 1) * DIM_T);
+    }
+  }
+}
+
+/**
+ * Обратный STFT спектра модели: действительный iFFT с нулями в бинах
+ * 3072…3840, окно Ханна и деление на сумму квадратов окна. Возвращает
+ * вокал длиной `CHUNK_SIZE` (первые 3072 бина, как в `stem.rs`).
+ */
+function inverseSpectrum(
+  spectrum: Float32Array,
+  reportFrame: (frame: number) => void,
+): { left: Float32Array; right: Float32Array } {
+  const accL = new Float64Array(ISTFT_LEN);
+  const accR = new Float64Array(ISTFT_LEN);
+  const zRe = new Float64Array(N_FFT);
+  const zIm = new Float64Array(N_FFT);
+  const fft = FFT_7680;
+  const window = STFT_WINDOW;
+  const divider = ISTFT_DIVIDER;
+  const ch0 = 0;
+  const ch1 = DIM_F * DIM_T;
+  const ch2 = 2 * DIM_F * DIM_T;
+  const ch3 = 3 * DIM_F * DIM_T;
+
+  for (let t = 0; t < DIM_T; t += 1) {
+    reportFrame(t);
+    // Бины 3072…3840 и их зеркала остаются нулевыми всегда.
+    // Упаковываем два действительных канала в один комплексный спектр:
+    // Z[k] = V_L[k] + i·V_R[k]; зеркало Z[N−k] = conj(V_L[k]) + i·conj(V_R[k]).
+    const lr0 = spectrum[ch0 + t];
+    const rr0 = spectrum[ch2 + t];
+    zRe[0] = lr0;
+    zIm[0] = rr0;
+    for (let k = 1; k < DIM_F; k += 1) {
+      const offset = k * DIM_T + t;
+      const lr = spectrum[ch0 + offset];
+      const li = spectrum[ch1 + offset];
+      const rr = spectrum[ch2 + offset];
+      const ri = spectrum[ch3 + offset];
+      zRe[k] = lr - ri;
+      zIm[k] = li + rr;
+      const nk = N_FFT - k;
+      zRe[nk] = lr + ri;
+      zIm[nk] = rr - li;
+    }
+    fft.transform(zRe, zIm, true);
+    const start = t * HOP;
+    for (let i = 0; i < N_FFT; i += 1) {
+      const w = window[i];
+      accL[start + i] += zRe[i] * w;
+      accR[start + i] += zIm[i] * w;
+    }
+  }
+
+  const outLeft = new Float32Array(CHUNK_SIZE);
+  const outRight = new Float32Array(CHUNK_SIZE);
+  for (let i = 0; i < CHUNK_SIZE; i += 1) {
+    const index = TRIM + i;
+    const total = divider[index];
+    if (total > 1e-12) {
+      const l = accL[index] / total;
+      const r = accR[index] / total;
+      outLeft[i] = Number.isFinite(l) ? l : 0;
+      outRight[i] = Number.isFinite(r) ? r : 0;
+    }
+  }
+  return { left: outLeft, right: outRight };
+}
+
+/**
+ * Обрабатывает один кусок длиной `STEM_CHUNK_SIZE`: прямой STFT →
+ * инференс → обратный STFT. Без окна склейки и компенсации — их применяет
+ * `separateTrack` при демуксе.
  */
 export async function separateChunk(
   left: Float32Array,
@@ -305,16 +375,14 @@ export async function separateChunk(
   infer: StemInference,
   hooks: StemChunkHooks = {},
 ): Promise<{ left: Float32Array; right: Float32Array }> {
-  const length = left.length;
-  if (length <= 0 || right.length !== length) {
-    throw new Error("пустой или несовпадающий кусок сигнала");
+  if (
+    left.length !== CHUNK_SIZE ||
+    right.length !== CHUNK_SIZE
+  ) {
+    throw new Error(
+      `кусок сигнала должен быть длиной ${CHUNK_SIZE} отсчётов`,
+    );
   }
-  const n = STEM_FFT_SIZE;
-  const hop = STEM_HOP_SIZE;
-  const bins = STEM_BINS;
-  const frames = Math.floor(length / hop) + 1;
-  const paddedLeft = reflectPad(left, 0, length);
-  const paddedRight = reflectPad(right, 0, length);
   const report = (fraction: number): void => {
     hooks.onProgress?.(clamp(fraction, 0, 1));
   };
@@ -324,160 +392,49 @@ export async function separateChunk(
     }
   };
 
-  // Амплитудный спектр в раскладке модели: [2][bins][frames].
-  const magnitudes = new Float32Array(2 * bins * frames);
-  // Комплексный спектр микса для применения маски после инференса.
-  const specLRe = new Float32Array(bins * frames);
-  const specLIm = new Float32Array(bins * frames);
-  const specRRe = new Float32Array(bins * frames);
-  const specRIm = new Float32Array(bins * frames);
-
-  const re = new Float64Array(n);
-  const im = new Float64Array(n);
-  const table = FFT_TABLE;
-  const window = WINDOW;
-  const rightBase = bins * frames;
-  const STFT_END = 0.35;
-  const INFER_END = 0.65;
-
   report(0);
-  for (let t = 0; t < frames; t += 1) {
-    if ((t & 31) === 0) {
+  const spectrum = new Float32Array(SPECTRUM_SIZE);
+  const paddedLeft = new Float32Array(ISTFT_LEN);
+  const paddedRight = new Float32Array(ISTFT_LEN);
+  const STFT_END = 0.1;
+  const INFER_END = 0.75;
+  let lastCancelFrame = -1;
+  const stftFrame = (t: number): void => {
+    if ((t & 15) === 0) {
       checkCancel();
-      report((t / frames) * STFT_END);
+      lastCancelFrame = t;
+      report((t / DIM_T) * STFT_END);
     }
-    const base = t * hop;
-    for (let i = 0; i < n; i += 1) {
-      const w = window[i];
-      re[i] = paddedLeft[base + i] * w;
-      im[i] = paddedRight[base + i] * w;
-    }
-    fft(re, im, false, table);
-    for (let k = 0; k <= HALF; k += 1) {
-      const nk = (n - k) & (n - 1);
-      const zaR = re[k];
-      const zaI = im[k];
-      const zbR = re[nk];
-      const zbI = im[nk];
-      // L[k] = (Z[k] + conj(Z[N-k])) / 2
-      const lR = 0.5 * (zaR + zbR);
-      const lI = 0.5 * (zaI - zbI);
-      // R[k] = (Z[k] - conj(Z[N-k])) / (2i)
-      const rR = 0.5 * (zaI + zbI);
-      const rI = 0.5 * (zbR - zaR);
-      const idx = k * frames + t;
-      specLRe[idx] = lR;
-      specLIm[idx] = lI;
-      specRRe[idx] = rR;
-      specRIm[idx] = rI;
-      magnitudes[idx] = Math.sqrt(lR * lR + lI * lI);
-      magnitudes[rightBase + idx] = Math.sqrt(rR * rR + rI * rI);
-    }
+  };
+  forwardSpectrum(
+    left,
+    right,
+    spectrum,
+    paddedLeft,
+    paddedRight,
+    stftFrame,
+  );
+  if (lastCancelFrame < 0) {
+    lastCancelFrame = 0;
   }
   report(STFT_END);
   checkCancel();
 
-  const estimate = await infer(magnitudes, frames);
-  if (estimate.length !== magnitudes.length) {
+  const estimate = await infer(spectrum);
+  if (estimate.length !== SPECTRUM_SIZE) {
     throw new Error("модель вернула спектр неожиданного размера");
   }
   checkCancel();
   report(INFER_END);
 
-  const outLength = length;
-  const vocL = new Float32Array(outLength);
-  const vocR = new Float32Array(outLength);
-  const accL = new Float64Array(n);
-  const accR = new Float64Array(n);
-  const norm = new Float64Array(n);
-  const zRe = new Float64Array(n);
-  const zIm = new Float64Array(n);
-
-  for (let t = 0; t < frames; t += 1) {
-    if ((t & 31) === 0) {
+  const result = inverseSpectrum(estimate, (t) => {
+    if ((t & 15) === 0) {
       checkCancel();
-      report(INFER_END + (t / frames) * (1 - INFER_END));
+      report(INFER_END + (t / DIM_T) * (1 - INFER_END));
     }
-    for (let k = 0; k <= HALF; k += 1) {
-      const idx = k * frames + t;
-      const magL = magnitudes[idx];
-      const magR = magnitudes[rightBase + idx];
-      const maskL = clamp(estimate[idx] / (magL + 1e-8), 0, 1);
-      const maskR = clamp(
-        estimate[rightBase + idx] / (magR + 1e-8),
-        0,
-        1,
-      );
-      const a = specLRe[idx] * maskL;
-      const b = specLIm[idx] * maskL;
-      const c = specRRe[idx] * maskR;
-      const d = specRIm[idx] * maskR;
-      if (k === 0) {
-        // DC: оба спектра вещественны; Z[0] = V_L[0] + i·V_R[0].
-        zRe[0] = a;
-        zIm[0] = c;
-      } else if (k === HALF) {
-        // Найквист: индекс N/2 совпадает с зеркальным.
-        zRe[HALF] = a - d;
-        zIm[HALF] = b + c;
-      } else {
-        // Прячем оба вещественных сигнала в один комплексный спектр:
-        // Z[k] = V_L[k] + i·V_R[k], зеркало — сопряжённые слагаемые.
-        zRe[k] = a - d;
-        zIm[k] = b + c;
-        const nk = n - k;
-        zRe[nk] = a + d;
-        zIm[nk] = c - b;
-      }
-    }
-
-    fft(zRe, zIm, true, table);
-    for (let i = 0; i < n; i += 1) {
-      const w = window[i];
-      accL[i] += zRe[i] * w;
-      accR[i] += zIm[i] * w;
-      norm[i] += w * w;
-    }
-
-    // Первые `hop` отсчётов накопителя уже собраны полностью.
-    const virtualStart = t * hop - PAD;
-    for (let i = 0; i < hop; i += 1) {
-      const index = virtualStart + i;
-      if (index < 0 || index >= outLength) {
-        continue;
-      }
-      const total = norm[i];
-      if (total > 1e-9) {
-        vocL[index] = accL[i] / total;
-        vocR[index] = accR[i] / total;
-      }
-    }
-
-    accL.copyWithin(0, hop);
-    accL.fill(0, n - hop);
-    accR.copyWithin(0, hop);
-    accR.fill(0, n - hop);
-    norm.copyWithin(0, hop);
-    norm.fill(0, n - hop);
-  }
-
-  // Хвост последнего кадра после сдвига накопителя.
-  const flushStart = frames * hop - PAD;
-  const flushCount = Math.min(n - hop, outLength - flushStart);
-  for (let j = 0; j < flushCount; j += 1) {
-    const index = flushStart + j;
-    if (index < 0 || index >= outLength) {
-      continue;
-    }
-    const total = norm[j];
-    if (total > 1e-9) {
-      vocL[index] = accL[j] / total;
-      vocR[index] = accR[j] / total;
-    }
-  }
+  });
   report(1);
-
-  return { left: vocL, right: vocR };
+  return result;
 }
 
 function normalizeRate(
@@ -520,15 +477,21 @@ function normalizeRate(
  * Разделяет стерео-буфер на вокал и инструментал, отдавая готовые PCM16-
  * сегменты через `hooks.onPcm` (в порядке следования по треку).
  *
- * `processor` получает очередной кусок сигнала на 44,1 кГц и возвращает
- * вокал той же длины (в PWA это Worker с ONNX Runtime, в тестах — прямой
- * вызов `separateChunk`). Результат всегда на 44,1 кГц.
+ * Демукс повторяет `demix` из `stem.rs`: `pad = GEN_SIZE + TRIM − (n mod
+ * GEN_SIZE)`, длина микса `mixture_len = TRIM + n + pad`, куски по
+ * `CHUNK_SIZE` с шагом `STEP`, окно Ханна по реальной длине куска и
+ * накопление `result / divider`. Готовые отсчёты фиксируются после каждого
+ * куска (следующий кусок начинается позже), поэтому весь трек в памяти не
+ * держится: хранится только «хвост» перекрытия размером меньше `STEP`.
+ *
+ * `processor` получает очередной кусок длиной `CHUNK_SIZE` на 44,1 кГц
+ * (с нулями до/после трека) и возвращает вокал той же длины. В PWA это
+ * Worker с ONNX Runtime, в тестах — прямой вызов `separateChunk`.
  */
 export async function separateTrack(
   source: StereoAudioSource,
   processor: StemChunkProcessor,
   hooks: StemProcessHooks = {},
-  options: StemProcessOptions = {},
 ): Promise<{ duration: number; frames: number }> {
   const { duration } = validateStereoSource(source);
   const leftIn = source.getChannelData(0);
@@ -539,36 +502,39 @@ export async function separateTrack(
   const right = normalized.right;
   const n = normalized.length;
 
-  const chunkSeconds = options.chunkSeconds ?? STEM_CHUNK_SECONDS;
-  const overlapSeconds = options.overlapSeconds ?? STEM_OVERLAP_SECONDS;
-  const chunkFrames = Math.max(
-    STEM_HOP_SIZE * 2,
-    Math.round(chunkSeconds * STEM_SAMPLE_RATE),
-  );
-  const overlapFrames = Math.min(
-    Math.max(0, Math.round(overlapSeconds * STEM_SAMPLE_RATE)),
-    chunkFrames - STEM_HOP_SIZE,
-  );
-  const step = Math.max(STEM_HOP_SIZE, chunkFrames - overlapFrames);
-  const totalChunks =
-    n <= chunkFrames ? 1 : Math.ceil((n - chunkFrames) / step) + 1;
+  const pad = GEN_SIZE + TRIM - (n % GEN_SIZE);
+  const mixtureLen = TRIM + n + pad;
+  const totalChunks = Math.max(1, Math.ceil(mixtureLen / STEP));
+
+  // «Хвост» перекрытия прошлого куска: уже взвешенные суммы и делитель
+  // для индексов [i, i + carryLen), где i — начало текущего куска.
+  let carryResL = new Float64Array(0);
+  let carryResR = new Float64Array(0);
+  let carryDiv = new Float64Array(0);
+  let carryLen = 0;
 
   let emitted = 0;
-  const emit = (
+  const emitRange = (
     globalStart: number,
     vocL: Float32Array,
     vocR: Float32Array,
-    count: number,
+    from: number,
+    to: number,
   ): void => {
+    const count = to - from;
+    if (count <= 0) {
+      return;
+    }
     const vocals = new Int16Array(count * 2);
     const instrumental = new Int16Array(count * 2);
-    for (let i = 0; i < count; i += 1) {
-      const global = globalStart + i;
-      const mixL = left[global];
-      const mixR = right[global];
-      const vL = vocL[i];
-      const vR = vocR[i];
-      const offset = i * 2;
+    for (let j = from; j < to; j += 1) {
+      const trackIndex = globalStart + j - TRIM;
+      const outIndex = j - from;
+      const offset = outIndex * 2;
+      const vL = vocL[outIndex];
+      const vR = vocR[outIndex];
+      const mixL = left[trackIndex];
+      const mixR = right[trackIndex];
       vocals[offset] = toPcm16(vL);
       vocals[offset + 1] = toPcm16(vR);
       instrumental[offset] = toPcm16(mixL - vL);
@@ -578,90 +544,101 @@ export async function separateTrack(
     hooks.onPcm?.(vocals, instrumental, count);
   };
 
-  let previousTailL: Float32Array | null = null;
-  let previousTailR: Float32Array | null = null;
-  let start = 0;
   let processedChunks = 0;
   hooks.onProgress?.(0);
+  const windowCache = new Map<number, Float32Array>();
+  const getWindow = (length: number): Float32Array => {
+    let w = windowCache.get(length);
+    if (!w) {
+      w = symmetricHann(length);
+      // В кэше держим только окно полного куска и последнего (их два).
+      if (windowCache.size >= 2) {
+        windowCache.clear();
+      }
+      windowCache.set(length, w);
+    }
+    return w;
+  };
 
-  while (start < n) {
+  let i = 0;
+  while (i < mixtureLen) {
     if (hooks.isCancelled?.()) {
       throw new StemCancelledError();
     }
     hooks.onProgress?.(processedChunks / totalChunks);
-    const end = Math.min(n, start + chunkFrames);
-    const lengthInChunk = end - start;
-    const chunk = await processor(
-      left.subarray(start, end),
-      right.subarray(start, end),
-      {
-        onProgress: (fraction) => {
-          hooks.onProgress?.(
-            (processedChunks + clamp(fraction, 0, 1)) / totalChunks,
-          );
-        },
-        isCancelled: hooks.isCancelled,
+    const actual = Math.min(CHUNK_SIZE, mixtureLen - i);
+    const partL = new Float32Array(CHUNK_SIZE);
+    const partR = new Float32Array(CHUNK_SIZE);
+    const lo = Math.max(i, TRIM);
+    const hi = Math.min(i + actual, TRIM + n);
+    if (lo < hi) {
+      partL.set(left.subarray(lo - TRIM, hi - TRIM), lo - i);
+      partR.set(right.subarray(lo - TRIM, hi - TRIM), lo - i);
+    }
+    const chunk = await processor(partL, partR, {
+      onProgress: (fraction) => {
+        hooks.onProgress?.(
+          (processedChunks + clamp(fraction, 0, 1)) / totalChunks,
+        );
       },
-    );
+      isCancelled: hooks.isCancelled,
+    });
     if (hooks.isCancelled?.()) {
       throw new StemCancelledError();
     }
     if (
-      chunk.left.length !== lengthInChunk ||
-      chunk.right.length !== lengthInChunk
+      chunk.left.length !== CHUNK_SIZE ||
+      chunk.right.length !== CHUNK_SIZE
     ) {
       throw new Error("процессор вернул кусок неожиданной длины");
     }
 
-    const isFirst = processedChunks === 0;
-    const isLast = end === n;
-    if (isFirst && isLast) {
-      emit(start, chunk.left, chunk.right, lengthInChunk);
-    } else if (isFirst) {
-      // Первый кусок: его начало уже окончательное, хвост ждёт кроссфейда.
-      emit(0, chunk.left, chunk.right, step);
-      previousTailL = chunk.left.slice(step);
-      previousTailR = chunk.right.slice(step);
-    } else if (!isLast) {
-      // Середина: голова кроссфейдится с хвостом прошлого куска, остальное
-      // (до границы следующего шага) уже окончательное.
-      const overlap = previousTailL!.length;
-      const segmentL = new Float32Array(step);
-      const segmentR = new Float32Array(step);
-      for (let j = 0; j < overlap; j += 1) {
-        const fade = 0.5 - 0.5 * Math.cos((Math.PI * (j + 0.5)) / overlap);
-        segmentL[j] = previousTailL![j] * (1 - fade) + chunk.left[j] * fade;
-        segmentR[j] = previousTailR![j] * (1 - fade) + chunk.right[j] * fade;
+    const w = getWindow(actual);
+    const finLen = Math.min(actual, STEP);
+    // Готовые отсчёты текущего куска: [0, finLen). Следующий кусок
+    // начинается ровно с i + STEP, поэтому дальше эти значения не изменятся.
+    const from = Math.max(0, TRIM - i);
+    const to = Math.min(finLen, TRIM + n - i);
+    if (to > from) {
+      const count = to - from;
+      const vocL = new Float32Array(count);
+      const vocR = new Float32Array(count);
+      for (let j = from; j < to; j += 1) {
+        const wj = w[j];
+        const prevL = j < carryLen ? carryResL[j] : 0;
+        const prevR = j < carryLen ? carryResR[j] : 0;
+        const prevD = j < carryLen ? carryDiv[j] : 0;
+        const total = prevD + wj;
+        if (total > 1e-8) {
+          vocL[j - from] =
+            ((prevL + chunk.left[j] * wj) / total) * COMPENSATE;
+          vocR[j - from] =
+            ((prevR + chunk.right[j] * wj) / total) * COMPENSATE;
+        }
       }
-      segmentL.set(chunk.left.subarray(overlap, step), overlap);
-      segmentR.set(chunk.right.subarray(overlap, step), overlap);
-      emit(start, segmentL, segmentR, step);
-      previousTailL = chunk.left.slice(step);
-      previousTailR = chunk.right.slice(step);
-    } else {
-      // Последний кусок: кроссфейд головы с хвостом прошлого и остаток.
-      const overlap = Math.min(previousTailL!.length, lengthInChunk);
-      const segmentL = new Float32Array(lengthInChunk);
-      const segmentR = new Float32Array(lengthInChunk);
-      for (let j = 0; j < overlap; j += 1) {
-        const fade =
-          0.5 - 0.5 * Math.cos((Math.PI * (j + 0.5)) / overlap);
-        segmentL[j] =
-          previousTailL![j] * (1 - fade) + chunk.left[j] * fade;
-        segmentR[j] =
-          previousTailR![j] * (1 - fade) + chunk.right[j] * fade;
-      }
-      segmentL.set(chunk.left.subarray(overlap), overlap);
-      segmentR.set(chunk.right.subarray(overlap), overlap);
-      emit(start, segmentL, segmentR, lengthInChunk);
+      emitRange(i, vocL, vocR, from, to);
     }
+
+    // Хвост текущего куска [finLen, actual) ждёт следующего куска.
+    const nextCarryLen = actual - finLen;
+    const nextResL = new Float64Array(nextCarryLen);
+    const nextResR = new Float64Array(nextCarryLen);
+    const nextDiv = new Float64Array(nextCarryLen);
+    for (let j = finLen; j < actual; j += 1) {
+      const wj = w[j];
+      const k = j - finLen;
+      nextResL[k] = chunk.left[j] * wj;
+      nextResR[k] = chunk.right[j] * wj;
+      nextDiv[k] = wj;
+    }
+    carryResL = nextResL;
+    carryResR = nextResR;
+    carryDiv = nextDiv;
+    carryLen = nextCarryLen;
 
     processedChunks += 1;
     hooks.onProgress?.(processedChunks / totalChunks);
-    if (isLast) {
-      break;
-    }
-    start += step;
+    i += STEP;
   }
 
   if (emitted !== n) {

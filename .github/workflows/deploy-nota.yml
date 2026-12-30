@@ -48,16 +48,16 @@ jobs:
           cache: npm
           cache-dependency-path: mobile/nota/package-lock.json
 
-      # Модель UMX-HQ (17 МиБ) не хранится в Git: тянем её из Hugging Face
-      # и сверяем SHA-256 перед сборкой (тот же файл, что проверяет
-      # Vite-плагин neuralAssets в mobile/nota/vite.config.ts).
+      # Модель UVR MDX-Net UVR-MDX-NET-Voc_FT (63,7 МиБ) не хранится в Git:
+      # тянем её из Hugging Face и сверяем SHA-256 перед сборкой (тот же файл,
+      # что проверяет Vite-плагин neuralAssets в mobile/nota/vite.config.ts).
       - name: Модель разделения стемов
         run: |
           mkdir -p assets/models
           curl -fsSL --retry 3 --retry-delay 2 \
-            -o assets/models/umx-hq-vocals.onnx \
-            https://huggingface.co/edgetools/umx-hq/resolve/main/vocals.onnx
-          echo "3d05709ff7197bbd4a33aee759e4e82002acb491f41c94770227ab57507b6ccb  assets/models/umx-hq-vocals.onnx" | sha256sum -c -
+            -o assets/models/UVR-MDX-NET-Voc_FT.onnx \
+            https://huggingface.co/aaatmy/uvr-mdx-net-onnx/resolve/main/UVR-MDX-NET-Voc_FT.onnx
+          echo "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111  assets/models/UVR-MDX-NET-Voc_FT.onnx" | sha256sum -c -
 
       - name: Сборка
         working-directory: mobile/nota

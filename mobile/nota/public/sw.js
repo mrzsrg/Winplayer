@@ -9,9 +9,9 @@
 // получают полный файл из кэша, иначе iOS не проиграет звук офлайн.
 
 const CACHE = "nota203-__CACHE_VERSION__";
-// Модель и WASM ONNX Runtime переживают обновление приложения: это ~30 МиБ,
+// Модель и рантайм ONNX Runtime переживают обновление приложения: это ~92 МиБ,
 // которые не хочется качать заново после каждого деплоя.
-const NEURAL_CACHE = "nota203-neural-v1";
+const NEURAL_CACHE = "nota203-neural-v2";
 const PRECACHE = /*__PRECACHE__*/["./"];
 
 self.addEventListener("install", (event) => {
@@ -71,7 +71,7 @@ self.addEventListener("fetch", (event) => {
 
   // Модель разделения стемов приложение качает само: со стримом прогресса,
   // проверкой SHA-256 и записью в NEURAL_CACHE. Здесь только пропускаем
-  // запрос в сеть, чтобы не хранить 17 МиБ дважды.
+  // запрос в сеть, чтобы не хранить 64 МиБ дважды.
   if (url.pathname.includes("/models/")) {
     return;
   }

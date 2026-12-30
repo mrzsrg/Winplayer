@@ -17,21 +17,21 @@ import { join, relative, resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
-/** Модель UMX-HQ лежит в assets/models (не хранится в Git LFS/репозитории). */
-const MODEL_FILE = "umx-hq-vocals.onnx";
-const MODEL_BYTES = 17_820_856;
+/** Модель UVR MDX-Net лежит в assets/models (не хранится в Git). */
+const MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
+const MODEL_BYTES = 66_762_490;
 const MODEL_SHA256 =
-  "3d05709ff7197bbd4a33aee759e4e82002acb491f41c94770227ab57507b6ccb";
+  "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
 
 /**
- * Файлы ONNX Runtime Web для сборки `onnxruntime-web/wasm`. JS-обвязка
- * попадает в бандл Worker'а из node_modules, а WASM и его загрузчик
- * копируются в `dist/ort-<версия>/` и раздаются тем же origin, чтобы
- * приложение работало офлайн без CDN.
+ * Файлы ONNX Runtime Web для сборки `onnxruntime-web/all` (WebGPU+WASM).
+ * JS-обвязка попадает в бандл Worker'а из node_modules, а WASM и его
+ * загрузчик копируются в `dist/ort-<версия>/` и раздаются тем же origin,
+ * чтобы приложение работало офлайн без CDN.
  */
 const ORT_FILES: Record<string, string> = {
-  "ort-wasm-simd-threaded.wasm": "application/wasm",
-  "ort-wasm-simd-threaded.mjs": "text/javascript; charset=utf-8",
+  "ort-wasm-simd-threaded.jsep.wasm": "application/wasm",
+  "ort-wasm-simd-threaded.jsep.mjs": "text/javascript; charset=utf-8",
 };
 
 /**
@@ -150,7 +150,7 @@ function neuralAssets(): Plugin {
  * полный список, а версия кэша считается по содержимому файлов: изменился
  * любой спрайт — старый кэш заменяется.
  *
- * Модель и WASM ONNX Runtime в этот список не входят: это ~30 МиБ,
+ * Модель и рантайм ONNX Runtime в этот список не входят: это ~92 МиБ,
  * которые нельзя тянуть при установке PWA. Они кэшируются отдельно и
  * только при первом запуске разделения на стемы.
  */
@@ -228,10 +228,10 @@ export default defineConfig({
     alias: {
       // Внешняя сборка ONNX Runtime Web (без вшитого загрузчика WASM):
       // иначе Vite видит статический `new URL("ort-wasm-*.wasm")` внутри
-      // bundle-варианта и кладёт вторую копию 15-МиБ WASM в assets/.
-      "onnxruntime-web/wasm": resolve(
+      // bundle-варианта и кладёт вторую копию ~30-МиБ WASM в assets/.
+      "onnxruntime-web/all": resolve(
         process.cwd(),
-        "node_modules/onnxruntime-web/dist/ort.wasm.min.mjs",
+        "node_modules/onnxruntime-web/dist/ort.all.min.mjs",
       ),
     },
   },

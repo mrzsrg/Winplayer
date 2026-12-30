@@ -751,13 +751,13 @@ export class NotaApp {
       [
         "nexttrack",
         () => {
-          this.select(this.currentIndex + 1, this.isPlaying());
+          this.select(this.currentIndex + 1, this.wantsPlayback());
         },
       ],
       [
         "previoustrack",
         () => {
-          this.select(this.currentIndex - 1, this.isPlaying());
+          this.select(this.currentIndex - 1, this.wantsPlayback());
         },
       ],
     ];
@@ -852,6 +852,33 @@ export class NotaApp {
   private onAction(action: NotaAction, playSound = true): void {
     this.engine.unlock();
     const press = notaApply(this.state, action);
+    // Пока нейросеть делит трек, дека стоит: Play/Пауза не должны её
+    // будить, а Stop/выключение питания снимают намерение «продолжить
+    // после готовности» (сама обработка дойдёт в фоне и попадёт в кэш).
+    if (this.stemPausedDeck || this.stemProcessingActive()) {
+      if (action === "play" || action === "pause") {
+        this.state.paused = true;
+        press.status.paused = true;
+      }
+      // Включение питания при защёлкнутом Play, пока идёт разделение:
+      // катушки не должны крутиться, пока стемы готовятся.
+      if (
+        action === "power" &&
+        this.state.powerOn &&
+        this.stemProcessingActive() &&
+        this.state.transport === "play" &&
+        !this.state.recording
+      ) {
+        this.state.paused = true;
+        press.status.paused = true;
+      }
+      if (this.stemPausedDeck) {
+        if (action === "stop" || (action === "power" && !this.state.powerOn)) {
+          this.dropStemHold();
+          press.status.paused = false;
+        }
+      }
+    }
     // Звуки нажатий — механика деки «Ноты»; кнопки «винила» молчат.
     if (playSound) {
       this.playPressSounds(press);
@@ -904,14 +931,19 @@ export class NotaApp {
     return this.stemCache !== null && this.stemCache.trackId === track.id;
   }
 
-  /** Отменяет идущее разделение (если есть) и сбрасывает паузу ради него. */
+  /** Отменяет идущее разделение (если есть) и снимает удержание деки. */
   private cancelStemTask(): void {
     this.stemGeneration += 1;
     if (this.stemTask) {
       this.stemTask.cancelled = true;
       this.stemTask = null;
     }
-    this.stemPausedDeck = false;
+    if (this.stemPausedDeck) {
+      this.stemPausedDeck = false;
+      // Удержание само ставило state.paused; возвращаем исходное намерение
+      // «играть», не запуская звук здесь — это сделает вызывающий код.
+      this.state.paused = false;
+    }
   }
 
   /** Полный сброс стемов текущего трека: защёлки, кэш и blob-ссылки. */
@@ -974,13 +1006,67 @@ export class NotaApp {
     this.kick();
   }
 
-  /** Пауза на время разделения: как `stem_holds_playback` в wp-app. */
+  /**
+   * Пауза на время разделения: как `stem_holds_playback` в wp-app.
+   * `engine.pause()` сам по себе не останавливает катушки и `isPlaying()`
+   * (они смотрят на `state.paused`), поэтому ставим и механическую паузу.
+   */
   private holdDeckForStems(): void {
     if (this.stemPausedDeck || !this.isPlaying()) {
       return;
     }
     this.stemPausedDeck = true;
+    this.state.paused = true;
     this.engine.pause();
+    this.syncPlaybackState();
+  }
+
+  /**
+   * Снимает удержание деки без возобновления звука (Stop, выключение
+   * питания): задача разделения продолжается в фоне и попадёт в кэш.
+   */
+  private dropStemHold(): void {
+    if (!this.stemPausedDeck) {
+      return;
+    }
+    this.stemPausedDeck = false;
+    this.state.paused = false;
+  }
+
+  /**
+   * Снимает удержание деки: возвращает `state.paused = false` и, если звук
+   * должен играть (транспорт Play, питание есть), запускает его. В пути
+   * успешного завершения разделения `resume = false`: звук запустит
+   * `switchStemSource` уже на готовом стеме, без короткого возврата микса.
+   */
+  private releaseStemHold(resume = true): boolean {
+    if (!this.stemPausedDeck) {
+      return false;
+    }
+    this.stemPausedDeck = false;
+    this.state.paused = false;
+    if (resume && this.isPlaying()) {
+      this.engine.play();
+    }
+    return true;
+  }
+
+  /** Идёт разделение под активной защёлкой стемов: пока оно не готово,
+   * дека не должна играть (даже если её пытаются запустить Play/Паузой). */
+  private stemProcessingActive(): boolean {
+    return this.stemTask !== null && this.state.stem !== "mix";
+  }
+
+  /** Было ли намерение играть до паузы ради стемов: выбор трека и
+   * переключение на соседний должны продолжить звук, а не оставить паузу. */
+  private wantsPlayback(): boolean {
+    return (
+      this.isPlaying() ||
+      (this.stemPausedDeck &&
+        this.state.powerOn &&
+        this.state.transport === "play" &&
+        !this.state.recording)
+    );
   }
 
   /** Переключает источник текущего трека с сохранением позиции и намерения
@@ -1091,6 +1177,13 @@ export class NotaApp {
           }
           this.updateStemProgress();
         },
+        onBackend: (backend) => {
+          if (backend !== "webgpu" && !this.isStemTaskStale(task)) {
+            this.showToast(
+              "WebGPU недоступен: разделение на этом устройстве идёт очень медленно",
+            );
+          }
+        },
         isCancelled: () => this.isStemTaskStale(task),
       });
       if (this.isStemTaskStale(task)) {
@@ -1110,8 +1203,10 @@ export class NotaApp {
       return null;
     }
     this.stemTask = null;
-    const wasHolding = this.stemPausedDeck;
-    this.stemPausedDeck = false;
+    // Снимаем удержание до переключения источника: `switchStemSource`
+    // смотрит на `isPlaying()`, чтобы понять, играть ли дальше. При ошибке
+    // источник остаётся миксом, поэтому там звук возобновляется сразу.
+    this.releaseStemHold(pair === null);
     if (pair === null) {
       // Ошибка: откатываем защёлку на микс (если она была на стеме) и
       // возвращаем звук, если дека стояла на паузе ради обработки.
@@ -1119,9 +1214,6 @@ export class NotaApp {
         this.state.stem = "mix";
         this.stemSource = "mix";
         this.refreshButtons();
-      }
-      if (wasHolding && this.isPlaying()) {
-        this.engine.play();
       }
       this.updatePlate();
       this.showToast(errorMessage ?? "Не удалось разделить трек на стемы");
@@ -1138,8 +1230,6 @@ export class NotaApp {
     };
     if (this.state.stem !== "mix") {
       this.switchStemSource(this.state.stem);
-    } else if (wasHolding && this.isPlaying()) {
-      this.engine.play();
     }
     this.syncPlaybackState();
     this.refreshButtons();
@@ -1161,12 +1251,12 @@ export class NotaApp {
   private async applyStemMode(): Promise<void> {
     const mode = this.state.stem;
     if (mode === "mix") {
-      const holding = this.stemPausedDeck;
-      this.cancelStemTask();
+      // Возврат на микс: удержание снимаем и продолжаем играть, а само
+      // разделение (как в Rust) не отменяем — оно дойдёт в фоне и результат
+      // останется в кэше трека.
+      this.releaseStemHold();
       if (this.stemSource !== "mix") {
         this.switchStemSource("mix");
-      } else if (holding && this.isPlaying()) {
-        this.engine.play();
       }
       this.syncPlaybackState();
       this.refreshButtons();
@@ -1618,6 +1708,11 @@ export class NotaApp {
         this.onAction("stop", false);
         break;
       case "play": {
+        if (this.stemPausedDeck || this.stemProcessingActive()) {
+          // Пауза ради стемов: не будим деку до готовности.
+          this.onAction("play", false);
+          return;
+        }
         if (this.isPlaying()) {
           this.onAction("pause", false);
           return;
@@ -1712,7 +1807,7 @@ export class NotaApp {
     }
     this.settleVinylTap();
     if (this.currentIndex + 1 < this.tracks.length) {
-      this.select(this.currentIndex + 1, this.isPlaying());
+      this.select(this.currentIndex + 1, this.wantsPlayback());
       return;
     }
     this.onAction("stop", false);
@@ -1734,7 +1829,7 @@ export class NotaApp {
       this.kick();
       return;
     }
-    this.select(this.currentIndex - 1, this.isPlaying());
+    this.select(this.currentIndex - 1, this.wantsPlayback());
   }
 
   /** Удержание NEXT/PREV на «виниле»: лента едет, пока кнопка нажата
@@ -2603,11 +2698,7 @@ export class NotaApp {
     }
     // Дека на паузе ради разделения стемов: не запускаем микс поверх
     // обработки — готовый стем сам продолжит с сохранённой позиции.
-    if (
-      this.stemPausedDeck &&
-      this.stemTask !== null &&
-      this.state.stem !== "mix"
-    ) {
+    if (this.stemPausedDeck || this.stemProcessingActive()) {
       return;
     }
     const url = this.urlForCurrent();
@@ -3362,7 +3453,7 @@ export class NotaApp {
       time.textContent = formatTime(track.duration);
       play.append(number, name, time);
       play.addEventListener("click", () => {
-        const autoplay = this.isPlaying();
+        const autoplay = this.wantsPlayback();
         this.select(index, autoplay);
       });
       const save = track.recorded

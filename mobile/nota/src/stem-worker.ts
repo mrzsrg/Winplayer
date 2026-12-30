@@ -1,20 +1,22 @@
 //! Worker нейросетевого разделения стемов.
 //!
-//! Внутри — ONNX Runtime Web (сборка только WASM, без WebGL/WebGPU) и
-//! модель Open-Unmix UMX-HQ. Поток UI не блокируется: STFT, инференс и
-//! iSTFT идут здесь, а готовый вокал куска возвращается в основной поток,
-//! где склеивается и превращается в WAV.
+//! Внутри — ONNX Runtime Web (сборка `all`: WebGPU + WASM) и модель UVR
+//! MDX-Net `UVR-MDX-NET-Voc_FT.onnx`. Поток UI не блокируется: STFT,
+//! инференс и iSTFT идут здесь, а готовый вокал куска возвращается в
+//! основной поток, где склеивается и превращается в WAV.
 //!
-//! Сборка `onnxruntime-web/wasm` компактнее общей (нужен один WASM-файл
-//! `ort-wasm-simd-threaded.wasm`); путь к нему передаёт основной поток,
-//! потому что сайт живёт в подпапке GitHub Pages. Потоки отключены
-//! (`numThreads = 1`): для SharedArrayBuffer нужны заголовки COOP/COEP,
-//! которых на GitHub Pages нет.
+//! Инференс MDX-Net тяжёлый, поэтому по умолчанию используется WebGPU
+//! (если браузер и Worker его поддерживают). На WASM в один поток
+//! (SharedArrayBuffer на GitHub Pages недоступен) модель считает один кусок
+//! минутами — это только запасной путь. Путь к файлам рантайма передаёт
+//! основной поток, потому что сайт живёт в подпапке GitHub Pages.
 
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web/all";
 
 import {
-  STEM_BINS,
+  STEM_CHUNK_SIZE,
+  STEM_FRAMES,
+  STEM_FREQ_BINS,
   StemCancelledError,
   separateChunk,
   type StemInference,
@@ -41,8 +43,8 @@ interface WorkerScope {
 const scope = self as unknown as WorkerScope;
 
 let session: ort.InferenceSession | null = null;
-let inputName = "mag";
-let outputName = "estimate";
+let inputName = "input";
+let outputName = "output";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -51,33 +53,53 @@ function errorMessage(error: unknown): string {
 async function initSession(
   model: Uint8Array,
   wasmBase: string,
-): Promise<void> {
+): Promise<string> {
   ort.env.logLevel = "error";
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
   ort.env.wasm.wasmPaths = {
-    wasm: new URL("ort-wasm-simd-threaded.wasm", wasmBase).href,
-    mjs: new URL("ort-wasm-simd-threaded.mjs", wasmBase).href,
+    wasm: new URL("ort-wasm-simd-threaded.jsep.wasm", wasmBase).href,
+    mjs: new URL("ort-wasm-simd-threaded.jsep.mjs", wasmBase).href,
   };
-  const created = await ort.InferenceSession.create(model, {
-    executionProviders: ["wasm"],
-    graphOptimizationLevel: "all",
-  });
+  const hasWebGpu =
+    typeof navigator !== "undefined" &&
+    "gpu" in navigator &&
+    Boolean((navigator as unknown as { gpu?: unknown }).gpu);
+  let created: ort.InferenceSession | null = null;
+  let backend = "wasm";
+  if (hasWebGpu) {
+    try {
+      created = await ort.InferenceSession.create(model, {
+        executionProviders: ["webgpu"],
+        graphOptimizationLevel: "all",
+      });
+      backend = "webgpu";
+    } catch (error) {
+      console.warn("stems worker: WebGPU недоступен, запасной WASM", error);
+    }
+  }
+  if (!created) {
+    created = await ort.InferenceSession.create(model, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+  }
   session = created;
   inputName = created.inputNames[0] ?? inputName;
   outputName = created.outputNames[0] ?? outputName;
+  return backend;
 }
 
-const infer: StemInference = async (magnitudes, frames) => {
+const infer: StemInference = async (spectrum) => {
   const active = session;
   if (!active) {
     throw new Error("модель разделения ещё не загружена");
   }
-  const tensor = new ort.Tensor("float32", magnitudes, [
+  const tensor = new ort.Tensor("float32", spectrum, [
     1,
-    2,
-    STEM_BINS,
-    frames,
+    4,
+    STEM_FREQ_BINS,
+    STEM_FRAMES,
   ]);
   const outputs = await active.run({ [inputName]: tensor });
   const estimate = outputs[outputName];
@@ -95,8 +117,8 @@ scope.onmessage = (event: MessageEvent) => {
   if (message.type === "init") {
     void (async () => {
       try {
-        await initSession(message.model, message.wasmBase);
-        scope.postMessage({ type: "ready" });
+        const backend = await initSession(message.model, message.wasmBase);
+        scope.postMessage({ type: "ready", backend });
       } catch (error) {
         console.error("stems worker init", error);
         scope.postMessage({ type: "init-error", message: errorMessage(error) });
@@ -106,6 +128,17 @@ scope.onmessage = (event: MessageEvent) => {
   }
   if (message.type === "chunk") {
     const { id } = message;
+    if (
+      message.left.length !== STEM_CHUNK_SIZE ||
+      message.right.length !== STEM_CHUNK_SIZE
+    ) {
+      scope.postMessage({
+        type: "chunk-error",
+        id,
+        message: "кусок неожиданной длины",
+      });
+      return;
+    }
     void (async () => {
       try {
         const result = await separateChunk(message.left, message.right, infer, {
