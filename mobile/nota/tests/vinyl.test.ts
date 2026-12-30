@@ -11,9 +11,12 @@
 
 import { describe, expect, it } from "vitest";
 import layout from "../src/generated/vinyl-layout.json";
+import djLayout from "../src/generated/vinyl-dj-layout.json";
 import { TAU } from "../src/nota";
 import {
   VINYL_DISK_SPEED,
+  VINYL_DJ_SCRATCH_R_INNER,
+  VINYL_DJ_SCRATCH_R_OUTER,
   VINYL_FIXATOR_OPEN_DELAY,
   VINYL_HOLD_DELAY_MS,
   VINYL_PREV_RESTART_SECS,
@@ -29,8 +32,10 @@ import {
   VINYL_SPIN_UP_RATE,
   VINYL_TONEARM_ON_ANGLE,
   VINYL_VOLUME_THUMB,
+  VinylDjMechanics,
   VinylMechanics,
   vinylButtonLit,
+  vinylDjRateStep,
   vinylPitchAngle,
   vinylPitchDragLevel,
   vinylPitchFactor,
@@ -593,5 +598,141 @@ describe("скретч «винила» («диджейский» режим)", 
 
     // Нулевой dt (два кадра с одной меткой) скорость не портит.
     expect(vinylScratchRateStep(1.5, 10, 0, 0)).toBe(1.5);
+  });
+});
+
+describe("DJ-вертушка", () => {
+  const djPivot = djLayout.pivots.disk as [number, number];
+
+  it("раскладка DJ содержит все слои и свои радиусы скретча", () => {
+    expect(djLayout.design).toEqual(layout.design);
+    expect(djLayout.scratch).toEqual({
+      inner: VINYL_DJ_SCRATCH_R_INNER,
+      outer: VINYL_DJ_SCRATCH_R_OUTER,
+    });
+    expect(djLayout.buttons.map((button) => button.action)).toEqual(
+      layout.buttons.map((button) => button.action),
+    );
+    // Кнопки и регуляторы те же, поэтому их координаты не должны разъехаться
+    // с основным винилом (общий PSD-слой панели).
+    expect(djLayout.rects.strobeKnob).toEqual(layout.rects.strobeKnob);
+    expect(djLayout.rects.volumeZone).toEqual(layout.rects.volumeZone);
+    for (const name of Object.keys(layout.sprites)) {
+      const sprite = djLayout.sprites[name as keyof typeof djLayout.sprites];
+      expect(sprite, `в DJ-раскладке нет спрайта ${name}`).toBeDefined();
+      expect(sprite.x).toBeGreaterThanOrEqual(0);
+      expect(sprite.y).toBeGreaterThanOrEqual(0);
+      expect(sprite.w).toBeGreaterThan(0);
+      expect(sprite.h).toBeGreaterThan(0);
+    }
+    expect(djLayout.sprites.vinyl_tonarm_on).toBeDefined();
+  });
+
+  it("кольцо скретча DJ считается по радиусам DJ-пластинки", () => {
+    const hit = (dx: number): boolean =>
+      vinylScratchHit(
+        [djPivot[0] + dx, djPivot[1]],
+        djPivot,
+        VINYL_DJ_SCRATCH_R_INNER,
+        VINYL_DJ_SCRATCH_R_OUTER,
+      );
+    expect(hit(VINYL_DJ_SCRATCH_R_INNER - 1)).toBe(false);
+    expect(hit(VINYL_DJ_SCRATCH_R_INNER)).toBe(true);
+    expect(hit(VINYL_DJ_SCRATCH_R_OUTER)).toBe(true);
+    expect(hit(VINYL_DJ_SCRATCH_R_OUTER + 1)).toBe(false);
+    // Без явных радиусов функция берёт радиусы основного винила, поэтому
+    // общий радиус 251…700 для DJ должен задаваться раскладкой.
+    expect(
+      vinylScratchHit(
+        [djPivot[0] + 701, djPivot[1]],
+        djPivot,
+        VINYL_DJ_SCRATCH_R_INNER,
+        VINYL_DJ_SCRATCH_R_OUTER,
+      ),
+    ).toBe(false);
+  });
+
+  it("скорость DJ-«вжуха»: обороты диска, сглаживание, знак и предел", () => {
+    const dt = 0.016;
+    const oneTurn = VINYL_DISK_SPEED * dt;
+    // Один оборот в секунду (штатные 33⅓ об/мин) — скорость 1×.
+    let rate = 0;
+    for (let step = 0; step < 60; step += 1) {
+      rate = vinylDjRateStep(rate, oneTurn, dt);
+    }
+    expect(rate).toBeCloseTo(1, 2);
+    expect(rate).toBeLessThanOrEqual(VINYL_SCRATCH_RATE_MAX);
+
+    // Два оборота в секунду — 2×.
+    let fast = 0;
+    for (let step = 0; step < 60; step += 1) {
+      fast = vinylDjRateStep(fast, oneTurn * 2, dt);
+    }
+    expect(fast).toBeCloseTo(2, 1);
+
+    // Назад — отрицательная скорость.
+    let reverse = 0;
+    for (let step = 0; step < 60; step += 1) {
+      reverse = vinylDjRateStep(reverse, -oneTurn, dt);
+    }
+    expect(reverse).toBeCloseTo(-1, 1);
+
+    // Замершая рука: скорость плавно гаснет до нуля.
+    for (let step = 0; step < 40; step += 1) {
+      fast = vinylDjRateStep(fast, 0, dt);
+    }
+    expect(fast).toBe(0);
+
+    // Рывок упирается в общий предел ±8×.
+    const jerk = vinylDjRateStep(0, VINYL_DISK_SPEED * 100 * dt, dt);
+    expect(jerk).toBeGreaterThan(0);
+    expect(jerk).toBeLessThanOrEqual(VINYL_SCRATCH_RATE_MAX);
+    // Нулевой/нечисловой dt не портит скорость и не даёт NaN.
+    expect(vinylDjRateStep(1.5, 10, 0)).toBe(1.5);
+    expect(vinylDjRateStep(1.5, 10, Number.NaN)).toBe(1.5);
+  });
+
+  it("DJ-механика: тонарм и защёлка следуют питанию мгновенно, диск ведёт рука", () => {
+    const mech = new VinylDjMechanics();
+    expect(mech.powerOn).toBe(false);
+    expect(mech.armAngle).toBe(0);
+    expect(mech.fixatorOpen).toBe(false);
+    expect(mech.tonearmOnRecord()).toBe(false);
+
+    // Питание включает тонарм и открывает защёлку без плавного хода.
+    expect(mech.setPower(true)).toBe(true);
+    expect(mech.powerOn).toBe(true);
+    expect(mech.armAngle).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+    expect(mech.fixatorOpen).toBe(true);
+    expect(mech.tonearmOnRecord()).toBe(true);
+    expect(mech.setPower(true)).toBe(false);
+    expect(mech.advance()).toBe(false);
+
+    // Захват и ручной угол: нормализация в [0, TAU), мотор угол не трогает.
+    expect(mech.scratchBegin()).toBe(true);
+    expect(mech.scratchBegin()).toBe(false);
+    expect(mech.scratchSet(0.5)).toBe(true);
+    expect(mech.angle).toBeCloseTo(0.5, 10);
+    mech.scratchSet(-0.25);
+    expect(mech.angle).toBeCloseTo(TAU - 0.25, 10);
+    const held = mech.angle;
+    expect(mech.advance()).toBe(false);
+    expect(mech.angle).toBe(held);
+    expect(mech.scratchEnd()).toBe(true);
+    expect(mech.scratchEnd()).toBe(false);
+    expect(mech.scratchSet(1)).toBe(false);
+
+    // Выключение питания возвращает тонарм и закрывает защёлку сразу.
+    expect(mech.setPower(false)).toBe(true);
+    expect(mech.armAngle).toBe(0);
+    expect(mech.fixatorOpen).toBe(false);
+    expect(mech.tonearmOnRecord()).toBe(false);
+
+    // snap() ставит позы по текущему питанию (вход в окно).
+    mech.powerOn = true;
+    mech.snap();
+    expect(mech.armAngle).toBeCloseTo(VINYL_TONEARM_ON_ANGLE, 10);
+    expect(mech.fixatorOpen).toBe(true);
+    expect(mech.fixatorDelay).toBe(0);
   });
 });

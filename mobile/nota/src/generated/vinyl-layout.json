@@ -3,6 +3,74 @@
     2338.0,
     1940.0
   ],
+  "buttons": [
+    {
+      "rect": [
+        62.0,
+        1638.0,
+        135.0,
+        135.0
+      ],
+      "normal": "vinyl_btn_power",
+      "pressed": "vinyl_btn_power_pressed",
+      "action": "power",
+      "label": "Сеть"
+    },
+    {
+      "rect": [
+        1538.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_prew",
+      "pressed": "vinyl_btn_prew_pressed",
+      "action": "prev",
+      "label": "Предыдущий трек"
+    },
+    {
+      "rect": [
+        1732.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_play_pause",
+      "pressed": "vinyl_btn_play_pause_pressed",
+      "action": "play",
+      "label": "Воспроизведение/пауза"
+    },
+    {
+      "rect": [
+        1926.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_next",
+      "pressed": "vinyl_btn_next_pressed",
+      "action": "next",
+      "label": "Следующий трек"
+    },
+    {
+      "rect": [
+        2120.0,
+        1801.0,
+        130.0,
+        47.0
+      ],
+      "normal": "vinyl_btn_stop",
+      "pressed": "vinyl_btn_stop_pressed",
+      "action": "stop",
+      "label": "Стоп"
+    }
+  ],
+  "backlightSize": 30.0,
+  "tonearmOnAngle": 25.35,
+  "volumeTrack": {
+    "top": 1200.0,
+    "bottom": 1635.0
+  },
   "sprites": {
     "backlighting_on": {
       "src": "./sprites/backlighting_on.webp",
@@ -302,68 +370,6 @@
       ]
     }
   },
-  "buttons": [
-    {
-      "rect": [
-        62.0,
-        1638.0,
-        135.0,
-        135.0
-      ],
-      "normal": "vinyl_btn_power",
-      "pressed": "vinyl_btn_power_pressed",
-      "action": "power",
-      "label": "Сеть"
-    },
-    {
-      "rect": [
-        1538.0,
-        1801.0,
-        130.0,
-        47.0
-      ],
-      "normal": "vinyl_btn_prew",
-      "pressed": "vinyl_btn_prew_pressed",
-      "action": "prev",
-      "label": "Предыдущий трек"
-    },
-    {
-      "rect": [
-        1732.0,
-        1801.0,
-        130.0,
-        47.0
-      ],
-      "normal": "vinyl_btn_play_pause",
-      "pressed": "vinyl_btn_play_pause_pressed",
-      "action": "play",
-      "label": "Воспроизведение/пауза"
-    },
-    {
-      "rect": [
-        1926.0,
-        1801.0,
-        130.0,
-        47.0
-      ],
-      "normal": "vinyl_btn_next",
-      "pressed": "vinyl_btn_next_pressed",
-      "action": "next",
-      "label": "Следующий трек"
-    },
-    {
-      "rect": [
-        2120.0,
-        1801.0,
-        130.0,
-        47.0
-      ],
-      "normal": "vinyl_btn_stop",
-      "pressed": "vinyl_btn_stop_pressed",
-      "action": "stop",
-      "label": "Стоп"
-    }
-  ],
   "pivots": {
     "disk": [
       953.0,
@@ -476,10 +482,8 @@
       560.0
     ]
   },
-  "backlightSize": 30.0,
-  "tonearmOnAngle": 25.35,
-  "volumeTrack": {
-    "top": 1200.0,
-    "bottom": 1635.0
+  "scratch": {
+    "inner": 254.0,
+    "outer": 712.0
   }
 }

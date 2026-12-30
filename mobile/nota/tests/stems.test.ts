@@ -56,7 +56,7 @@ function makeTones(
 
 /**
  * Подставная модель MDX-Net: копирует из комплексного спектра микса
- * `[4, 3072, 256]` заданные бины (real/imag обоих каналов) в вокал.
+ * `[4, 3072, 64]` заданные бины (real/imag обоих каналов) в вокал.
  */
 function bandInference(select: (bin: number) => boolean): StemInference {
   const plane = STEM_FREQ_BINS * STEM_FRAMES;
@@ -122,7 +122,7 @@ function rmsFloat(values: Float32Array, from = 0, to = values.length): number {
 }
 
 describe("нейросетевое разделение на стемы (MDX-Net)", () => {
-  it("раскладка спектра [4, 3072, 256]: L/R real/imag, первые 3 бина нули, iSTFT возвращает сигнал", async () => {
+  it("раскладка спектра [4, 3072, 64]: L/R real/imag, первые 3 бина нули, iSTFT возвращает сигнал", async () => {
     const left = new Float32Array(STEM_CHUNK_SIZE);
     const right = new Float32Array(STEM_CHUNK_SIZE);
     const binLeft = 100;
@@ -159,7 +159,7 @@ describe("нейросетевое разделение на стемы (MDX-Net
     // Косинус с окном Ханна на точном бине: пик A · N / 4.
     const expectedLeft = (ampLeft * STEM_FFT_SIZE) / 4;
     const expectedRight = (ampRight * STEM_FFT_SIZE) / 4;
-    for (const frame of [0, 128]) {
+    for (const frame of [0, STEM_FRAMES / 2]) {
       const idxLeft = binLeft * STEM_FRAMES + frame;
       const idxRight = binRight * STEM_FRAMES + frame;
       const magLeft = Math.hypot(spectrum[idxLeft], spectrum[plane + idxLeft]);

@@ -3,21 +3,29 @@
 //! У исходной `UVR-MDX-NET-Voc_FT.onnx` размер батча задан символической
 //! размерностью `batch_size` (`[batch_size, 4, 3072, 256]`) у входа и выхода.
 //! ONNX Runtime строит план переиспользования буферов по статическим формам:
-//! при одинаковых символах у всех промежуточных тензоров он считает их
-//! совместимыми по размеру и «сцепляет» одним буфером через весь граф. На
-//! WebGPU EP это держит почти все активации живыми до конца `run`: пик
-//! GPU-буферов ~1,35 ГБ вместо ~0,65 ГБ (и ~1,74 ГБ с режимом кэша по
-//! умолчанию), чего iPhone не выдерживает.
+//! при статическом батче он держит почти все активации живыми до конца
+//! `run` (пик GPU-буферов на WebGPU EP ~1,35 ГБ), а с именованной
+//! размерностью `batch_size` — ~0,65 ГБ. iPhone не выдерживает и этого:
+//! вкладка/ PWA убивается jetsam'ом на первом же инференсе.
 //!
-//! Если убрать у размерности батча имя (`dim_param`), ONNX Runtime не может
-//! доказать равенство форм промежуточных тензоров на этапе загрузки сессии и
-//! выделяет/освобождает буферы по мере выполнения графа. Реальный размер
-//! батча по-прежнему приходит из формы входного тензора `[1, 4, 3072, 256]`,
-//! поэтому результат модели не меняется — батч в пайплайне всегда равен 1.
+//! Здесь модель правится в двух местах:
+//! 1. У размерности батча убирается имя (`dim_param`), чтобы ONNX Runtime
+//!    не мог доказать равенство форм промежуточных тензоров и освобождал
+//!    буферы по мере выполнения графа. Реальный батч по-прежнему приходит из
+//!    формы входа `[1, 4, 3072, 64]` — он всегда равен 1.
+//! 2. Время-кадровое измерение входа и выхода уменьшается с 256 до 64 кадров
+//!    (модель полностью свёрточная по этому измерению: пять stride-2
+//!    downsampling'ов требуют кратности 32, так что 64 — минимальный удобный
+//!    размер). Активации и пик GPU-памяти падают ещё в 4 раза: на стенде
+//!    Edge/WebGPU с `storageBufferCacheMode/defaultBufferCacheMode: "disabled"`
+//!    пик буферов ~0,17 ГБ вместо ~0,65 ГБ при почти той же суммарной
+//!    скорости (кусков больше, но каждый короче). Пайплайн STFT/iSTFT в
+//!    `stem-core.ts` использует то же число кадров `STEM_FRAMES = 64`.
 //!
 //! Файл правится без сторонних зависимостей: обходим protobuf-поля
 //! ModelProto → GraphProto → input/output → TypeProto → Tensor → Shape →
-//! Dimension и удаляем у нужной размерности поле `dim_param`.
+//! Dimension, удаляем у батча `dim_param` и заменяем `dim_value` у
+//! последней размерности формы.
 
 const WIRE_VARINT = 0;
 const WIRE_FIXED64 = 1;
@@ -31,7 +39,13 @@ const FIELD_VALUE_INFO_TYPE = 2;
 const FIELD_TYPE_TENSOR = 1;
 const FIELD_TENSOR_SHAPE = 2;
 const FIELD_SHAPE_DIM = 1;
+const FIELD_DIM_DIM_VALUE = 1;
 const FIELD_DIM_DIM_PARAM = 2;
+
+/** Номер размерности формы, отвечающей за время (кадры), — последний. */
+const FRAMES_DIM_INDEX = 3;
+/** Пять stride-2 downsampling'ов в модели: время кратно 32. */
+const FRAMES_MULTIPLE = 32;
 
 // "batch_size" в байтах UTF-8.
 const BATCH_DIM_PARAM = [98, 97, 116, 99, 104, 95, 115, 105, 122, 101];
@@ -147,6 +161,12 @@ function encodeLenField(number: number, payload: Uint8Array): Uint8Array {
   );
 }
 
+function encodeVarintField(number: number, value: number): Uint8Array {
+  const key = encodeVarint(number * 8 + WIRE_VARINT);
+  const payload = encodeVarint(value);
+  return concatParts([key, payload], key.length + payload.length);
+}
+
 type Transform = (field: PbField) => Uint8Array | null;
 
 /**
@@ -193,7 +213,7 @@ function isBatchDimParam(bytes: Uint8Array, start: number, end: number): boolean
   return true;
 }
 
-function rewriteDimension(
+function rewriteBatchDimension(
   bytes: Uint8Array,
   start: number,
   end: number,
@@ -218,26 +238,83 @@ function rewriteDimension(
   return changed ? concatParts(parts, total) : null;
 }
 
+function rewriteFramesDimension(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  frames: number,
+): Uint8Array {
+  const fields = scanFields(bytes, start, end);
+  const valueField = encodeVarintField(FIELD_DIM_DIM_VALUE, frames);
+  const parts: Uint8Array[] = [valueField];
+  let total = valueField.length;
+  for (const field of fields) {
+    if (
+      field.number === FIELD_DIM_DIM_VALUE ||
+      field.number === FIELD_DIM_DIM_PARAM
+    ) {
+      continue;
+    }
+    const raw = bytes.subarray(field.start, field.end);
+    parts.push(raw);
+    total += raw.length;
+  }
+  return concatParts(parts, total);
+}
+
 function rewriteShape(
   bytes: Uint8Array,
   start: number,
   end: number,
+  frames: number,
 ): Uint8Array | null {
-  return rewriteMessage(bytes, start, end, (field) =>
-    field.number === FIELD_SHAPE_DIM && field.wire === WIRE_LEN
-      ? rewriteDimension(bytes, field.payloadStart, field.payloadEnd)
-      : null,
-  );
+  const fields = scanFields(bytes, start, end);
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  let changed = false;
+  let dimIndex = 0;
+  for (const field of fields) {
+    let replacement: Uint8Array | null = null;
+    if (field.number === FIELD_SHAPE_DIM && field.wire === WIRE_LEN) {
+      if (dimIndex === 0) {
+        replacement = rewriteBatchDimension(
+          bytes,
+          field.payloadStart,
+          field.payloadEnd,
+        );
+      } else if (dimIndex === FRAMES_DIM_INDEX) {
+        replacement = rewriteFramesDimension(
+          bytes,
+          field.payloadStart,
+          field.payloadEnd,
+          frames,
+        );
+      }
+      dimIndex += 1;
+    }
+    if (replacement === null) {
+      const raw = bytes.subarray(field.start, field.end);
+      parts.push(raw);
+      total += raw.length;
+    } else {
+      changed = true;
+      const encoded = encodeLenField(field.number, replacement);
+      parts.push(encoded);
+      total += encoded.length;
+    }
+  }
+  return changed ? concatParts(parts, total) : null;
 }
 
 function rewriteTensor(
   bytes: Uint8Array,
   start: number,
   end: number,
+  frames: number,
 ): Uint8Array | null {
   return rewriteMessage(bytes, start, end, (field) =>
     field.number === FIELD_TENSOR_SHAPE && field.wire === WIRE_LEN
-      ? rewriteShape(bytes, field.payloadStart, field.payloadEnd)
+      ? rewriteShape(bytes, field.payloadStart, field.payloadEnd, frames)
       : null,
   );
 }
@@ -246,10 +323,11 @@ function rewriteType(
   bytes: Uint8Array,
   start: number,
   end: number,
+  frames: number,
 ): Uint8Array | null {
   return rewriteMessage(bytes, start, end, (field) =>
     field.number === FIELD_TYPE_TENSOR && field.wire === WIRE_LEN
-      ? rewriteTensor(bytes, field.payloadStart, field.payloadEnd)
+      ? rewriteTensor(bytes, field.payloadStart, field.payloadEnd, frames)
       : null,
   );
 }
@@ -258,10 +336,11 @@ function rewriteValueInfo(
   bytes: Uint8Array,
   start: number,
   end: number,
+  frames: number,
 ): Uint8Array | null {
   return rewriteMessage(bytes, start, end, (field) =>
     field.number === FIELD_VALUE_INFO_TYPE && field.wire === WIRE_LEN
-      ? rewriteType(bytes, field.payloadStart, field.payloadEnd)
+      ? rewriteType(bytes, field.payloadStart, field.payloadEnd, frames)
       : null,
   );
 }
@@ -270,24 +349,32 @@ function rewriteGraph(
   bytes: Uint8Array,
   start: number,
   end: number,
+  frames: number,
 ): Uint8Array | null {
   return rewriteMessage(bytes, start, end, (field) =>
     (field.number === FIELD_GRAPH_INPUT ||
       field.number === FIELD_GRAPH_OUTPUT) &&
     field.wire === WIRE_LEN
-      ? rewriteValueInfo(bytes, field.payloadStart, field.payloadEnd)
+      ? rewriteValueInfo(bytes, field.payloadStart, field.payloadEnd, frames)
       : null,
   );
 }
 
 /**
- * Убирает имя `batch_size` у размерности батча входа и выхода ONNX-модели.
- * Возвращает новый буфер (или исходный, если менять нечего).
+ * Готовит вход и выход модели к пайплайну стемов: убирает имя `batch_size`
+ * у размерности батча и выставляет `frames` кадров (кратно 32) у последней
+ * размерности формы. Возвращает новый буфер (или исходный, если менять
+ * нечего).
  */
-export function undefineModelBatchDimension(bytes: Uint8Array): Uint8Array {
+export function patchStemModel(bytes: Uint8Array, frames: number): Uint8Array {
+  if (!Number.isInteger(frames) || frames <= 0 || frames % FRAMES_MULTIPLE !== 0) {
+    throw new RangeError(
+      `число кадров модели должно быть положительным и кратным ${FRAMES_MULTIPLE}`,
+    );
+  }
   const rewritten = rewriteMessage(bytes, 0, bytes.length, (field) =>
     field.number === FIELD_MODEL_GRAPH && field.wire === WIRE_LEN
-      ? rewriteGraph(bytes, field.payloadStart, field.payloadEnd)
+      ? rewriteGraph(bytes, field.payloadStart, field.payloadEnd, frames)
       : null,
   );
   return rewritten ?? bytes;

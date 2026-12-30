@@ -125,6 +125,16 @@ const SCRATCH_EDGE_HORIZON = 0.03;
  * отпускания, с. Если рука ушла дальше, источник перезапускается точно. */
 const SCRATCH_RELEASE_GLUE_SECONDS = 0.25;
 
+/** DJ-«вжух»: зацикленный сэмпл трения пластинки, отдельный от голоса
+ * скретча основного «винила». Сглаживание скорости и громкости — как у
+ * `WhooshVoice` в `crates/wp-audio/src/effects.rs`. */
+const DJ_SCRATCH_URL = "./sfx/vinyl_dj_scratch.wav";
+const DJ_RATE_SMOOTHING = 0.012;
+const DJ_GAIN_RAMP_SEC = 0.003;
+const DJ_VOLUME_DEFAULT = 0.7;
+/** Сколько секунд держим затухающий «вжух» после отпускания пластинки. */
+const DJ_RELEASE_TAIL_SEC = 0.05;
+
 /** iPhone/iPad (включая iPadOS в режиме настольного UA). */
 function isIosWebKit(): boolean {
   if (typeof navigator === "undefined") {
@@ -233,6 +243,21 @@ export class AudioEngine {
    * игнорирует (особенно после `createMediaElementSource`), поэтому уровень
    * бегунка применяется отдельным GainNode перед выходом. */
   private masterGain: GainNode | null = null;
+  /** Громкость DJ-«вжуха»: отдельная от общей громкости плеера (0..1). */
+  private djVolumeValue = DJ_VOLUME_DEFAULT;
+  /** Голос DJ-«вжуха»: GainNode идёт напрямую в `destination`, мимо
+   * `masterGain`, поэтому бегунок основного винила его не глушит. */
+  private djGain: GainNode | null = null;
+  private djScratchBuffer: AudioBuffer | null = null;
+  private djScratchLoading = false;
+  private djScratchSource: AudioBufferSourceNode | null = null;
+  /** Затухающий хвост прошлого «вжуха»: доживает до stop() и отключается. */
+  private djScratchTail: AudioBufferSourceNode | null = null;
+  private djScratchActive = false;
+  private djScratchReleasing = false;
+  /** Целевая знаковая скорость «вжуха» (доли 1×, ±8) и уровень его gain. */
+  private djScratchRate = 0;
+  private djScratchGain = 0;
   private gains: [GainNode, GainNode] | null = null;
   private analysers: [AnalyserNode, AnalyserNode] | null = null;
   private buffers: [Float32Array<ArrayBuffer>, Float32Array<ArrayBuffer>] | null =
@@ -503,6 +528,9 @@ export class AudioEngine {
         const right = context.createGain();
         const master = context.createGain();
         master.gain.value = this.masterVolume;
+        const dj = context.createGain();
+        dj.gain.value = 0;
+        dj.connect(context.destination);
         const analyserLeft = context.createAnalyser();
         const analyserRight = context.createAnalyser();
         analyserLeft.fftSize = 2048;
@@ -520,6 +548,7 @@ export class AudioEngine {
         this.context = context;
         this.filter = filter;
         this.masterGain = master;
+        this.djGain = dj;
         this.gains = [left, right];
         this.analysers = [analyserLeft, analyserRight];
         this.buffers = [
@@ -529,6 +558,10 @@ export class AudioEngine {
         this.applyGains();
         this.applyNoise();
         this.applyRate();
+        if (this.djScratchActive) {
+          this.ensureDjScratchBuffer();
+          this.startDjScratchVoice();
+        }
         if (
           this.iosPitchSafe &&
           this.currentUrl !== null &&
@@ -1000,6 +1033,7 @@ export class AudioEngine {
     }
     this.scratchDriven = false;
     this.scratchRelease = false;
+    this.haltDjScratch();
     this.backgroundActive = true;
     this.foregroundPending = null;
     this.backgroundRetries = 0;
@@ -1046,6 +1080,7 @@ export class AudioEngine {
     if (!background.paused) {
       background.pause();
     }
+    this.haltDjScratch();
     this.backgroundActive = false;
     this.backgroundPending = null;
     this.backgroundRetries = 0;
@@ -1095,6 +1130,7 @@ export class AudioEngine {
     }
     this.scratchDriven = false;
     this.scratchRelease = false;
+    this.haltDjScratch();
     this.element.pause();
     // Отложенный запуск фона не должен «выстрелить» после паузы.
     if (this.backgroundPending) {
@@ -1266,6 +1302,250 @@ export class AudioEngine {
     this.element.volume = value;
     this.background.volume = value;
     this.applyMasterVolume();
+  }
+
+  /** Громкость DJ-«вжуха» (0..1), независимая от общей громкости трека. */
+  get djVolume(): number {
+    return this.djVolumeValue;
+  }
+
+  setDjVolume(volume: number): void {
+    const value = Number.isFinite(volume)
+      ? Math.min(1, Math.max(0, volume))
+      : 0;
+    this.djVolumeValue = value;
+    this.applyDjGain(this.djScratchGain);
+  }
+
+  /** Палец на DJ-пластинке: включает или отпускает отдельный голос «вжуха».
+   * Сэмпл декодируется при первом захвате и остаётся в кэше. */
+  setDjScratch(active: boolean): void {
+    if (active) {
+      this.djScratchActive = true;
+      this.djScratchReleasing = false;
+      this.djScratchRate = 0;
+      this.djScratchGain = 0;
+      this.ensureDjScratchBuffer();
+      this.startDjScratchVoice();
+      return;
+    }
+    if (!this.djScratchActive && !this.djScratchReleasing) {
+      return;
+    }
+    this.djScratchActive = false;
+    this.djScratchReleasing = true;
+    this.djScratchRate = 0;
+    this.djScratchGain = 0;
+    const source = this.djScratchSource;
+    const context = this.context;
+    this.djScratchSource = null;
+    this.applyDjGain(0);
+    if (!source) {
+      this.djScratchReleasing = false;
+      return;
+    }
+    this.setAudioParamTarget(source.playbackRate, 0, DJ_RATE_SMOOTHING);
+    this.djScratchTail = source;
+    source.onended = () => {
+      if (this.djScratchTail === source) {
+        this.djScratchTail = null;
+      }
+      if (!this.djScratchActive) {
+        this.djScratchReleasing = false;
+      }
+      try {
+        source.disconnect();
+      } catch {
+        // Уже отключён.
+      }
+    };
+    try {
+      if (context) {
+        source.stop(context.currentTime + DJ_RELEASE_TAIL_SEC);
+      } else {
+        source.stop();
+      }
+    } catch {
+      // Источник уже остановлен.
+    }
+  }
+
+  /** Скорость руки на DJ-пластинке (доли 1×, знак — направление, ±8).
+   * Громкость «вжуха» пропорциональна скорости: замершая пластинка молчит. */
+  setDjScratchRate(rate: number): void {
+    if (!this.djScratchActive) {
+      return;
+    }
+    const value = this.clampScratchRate(rate);
+    this.djScratchRate = value;
+    const source = this.djScratchSource;
+    // Как и у скретча основного «винила»: старые сборки WebKit не читают
+    // буфер назад — там «вжух» на развороте замирает, а не молчит вперёд.
+    const effective =
+      value < 0 && source && !this.canPlayBufferReverse(source) ? 0 : value;
+    if (source) {
+      this.setAudioParamTarget(
+        source.playbackRate,
+        effective,
+        DJ_RATE_SMOOTHING,
+      );
+    }
+    this.applyDjGain(Math.min(1, Math.abs(effective)));
+  }
+
+  private applyDjGain(speedGain: number): void {
+    this.djScratchGain = Number.isFinite(speedGain)
+      ? Math.min(1, Math.max(0, speedGain))
+      : 0;
+    const volume = Math.min(1, Math.max(0, this.djVolumeValue));
+    const context = this.context;
+    const gain = this.djGain;
+    if (!gain || !context) {
+      return;
+    }
+    const target = this.djScratchGain * volume;
+    this.setAudioParamTarget(gain.gain, target, DJ_GAIN_RAMP_SEC);
+  }
+
+  private resetDjGain(): void {
+    const context = this.context;
+    const gain = this.djGain;
+    if (!gain || !context) {
+      return;
+    }
+    const param = gain.gain;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(context.currentTime);
+    }
+    param.value = 0;
+  }
+
+  private setAudioParamTarget(
+    param: AudioParam | null | undefined,
+    value: number,
+    smoothing: number,
+  ): void {
+    if (!param) {
+      return;
+    }
+    const now = this.context?.currentTime ?? 0;
+    if (typeof param.cancelScheduledValues === "function") {
+      param.cancelScheduledValues(now);
+    }
+    if (typeof param.setTargetAtTime === "function") {
+      param.setTargetAtTime(value, now, smoothing);
+    } else {
+      param.value = value;
+    }
+  }
+
+  private stopDjSource(source: AudioBufferSourceNode | null): void {
+    if (!source) {
+      return;
+    }
+    source.onended = null;
+    try {
+      source.stop();
+    } catch {
+      // Источник уже остановлен.
+    }
+    try {
+      source.disconnect();
+    } catch {
+      // Не был подключён.
+    }
+  }
+
+  private stopDjTail(): void {
+    const tail = this.djScratchTail;
+    this.djScratchTail = null;
+    this.stopDjSource(tail);
+  }
+
+  private startDjScratchVoice(): void {
+    const context = this.context;
+    const buffer = this.djScratchBuffer;
+    const gain = this.djGain;
+    if (!context || !buffer || !gain) {
+      return;
+    }
+    this.stopDjTail();
+    this.stopDjSource(this.djScratchSource);
+    this.djScratchSource = null;
+    this.resetDjGain();
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    const initial =
+      this.djScratchRate < 0 && !this.canPlayBufferReverse(source)
+        ? 0
+        : this.djScratchRate;
+    source.playbackRate.value = initial;
+    source.connect(gain);
+    this.djScratchSource = source;
+    try {
+      source.start(0, 0);
+    } catch {
+      // Запуск не удался — голос останется без источника.
+    }
+    this.applyDjGain(Math.min(1, Math.abs(initial)));
+  }
+
+  private ensureDjScratchBuffer(): void {
+    const context = this.context;
+    if (!context || this.djScratchBuffer || this.djScratchLoading) {
+      return;
+    }
+    this.djScratchLoading = true;
+    void (async () => {
+      let lastError: unknown = null;
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const response = await fetch(DJ_SCRATCH_URL);
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+            const data = await response.arrayBuffer();
+            const current = this.context;
+            if (!current) {
+              return;
+            }
+            const buffer = await current.decodeAudioData(data);
+            if (this.context !== current) {
+              return;
+            }
+            if (!Number.isFinite(buffer.duration) || buffer.duration <= 0) {
+              throw new Error("пустой буфер «вжуха»");
+            }
+            this.djScratchBuffer = buffer;
+            if (this.djScratchActive && !this.djScratchSource) {
+              this.startDjScratchVoice();
+            }
+            return;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        diagLog("warn", "звук: не удалось загрузить DJ-«вжух»", {
+          ...describeError(lastError),
+        });
+      } finally {
+        this.djScratchLoading = false;
+      }
+    })();
+  }
+
+  private haltDjScratch(): void {
+    this.djScratchActive = false;
+    this.djScratchReleasing = false;
+    this.djScratchRate = 0;
+    this.djScratchGain = 0;
+    const source = this.djScratchSource;
+    this.djScratchSource = null;
+    this.stopDjSource(source);
+    this.stopDjTail();
+    this.resetDjGain();
   }
 
   setChannelLevels(levels: [number, number]): void {
@@ -2301,6 +2581,7 @@ export class AudioEngine {
   private resetBufferState(): void {
     // При смене источника прежние флаги «не декодировать» и «не удалось»
     // относятся к старому URL и мешать новому не должны.
+    this.haltDjScratch();
     this.decodeFailed = null;
     this.decodeSkipped = null;
     this.haltBufferSource();

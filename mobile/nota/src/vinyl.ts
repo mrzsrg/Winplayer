@@ -18,10 +18,9 @@
 //! у настоящей вертушки.
 //!
 //! Второе — оценка скорости руки для скретча (`vinylScratchRateStep` и
-//! `VINYL_SCRATCH_RATE_*`): на iPhone звук скретча ведётся переменным
-//! `playbackRate` буферного источника, поэтому скорость руки считается
-//! производной позиции по времени. Windows-версия по-прежнему шлёт только
-//! позицию шагами seek.
+//! `VINYL_SCRATCH_RATE_*`): скорость руки считается производной позиции по
+//! времени и ведёт переменный голос скретча (буферный источник на iPhone,
+//! `ScratchVoice` в Windows).
 
 import { TAU } from "./nota";
 
@@ -218,19 +217,28 @@ export function vinylPitchDragLevel(startLevel: number, dy: number): number {
 export const VINYL_SCRATCH_R_INNER = 254.0;
 export const VINYL_SCRATCH_R_OUTER = 712.0;
 
-/** Попадает ли точка в кольцо бороздок. Ось передаётся аргументом (в Rust
- * она зашита в `VINYL_DISK_PIVOT` — то же значение, что `pivots.disk`
- * раскладки). Паритет: `vinyl_scratch_hit` в `crates/wp-ui/src/vinyl.rs`. */
+/** Радиусы кольца бороздок DJ-пластинки (полотно 1402×1402): кромка
+ * этикетки ≈ 251 px, край диска ≈ 700 px. Паритет: `DJ_SCRATCH_R_*` в
+ * `crates/wp-ui/src/vinyl.rs`. */
+export const VINYL_DJ_SCRATCH_R_INNER = 251.0;
+export const VINYL_DJ_SCRATCH_R_OUTER = 700.0;
+
+/** Попадает ли точка в кольцо бороздок. Ось и радиусы передаются
+ * аргументами (в Rust они берутся из констант окна — те же значения, что
+ * `pivots.disk` и `scratch` раскладки). Паритет: `vinyl_scratch_hit_for` в
+ * `crates/wp-ui/src/vinyl.rs`. */
 export function vinylScratchHit(
   point: [number, number],
   pivot: [number, number],
+  inner: number = VINYL_SCRATCH_R_INNER,
+  outer: number = VINYL_SCRATCH_R_OUTER,
 ): boolean {
   const dx = point[0] - pivot[0];
   const dy = point[1] - pivot[1];
   const dist2 = dx * dx + dy * dy;
   return (
-    dist2 >= VINYL_SCRATCH_R_INNER * VINYL_SCRATCH_R_INNER &&
-    dist2 <= VINYL_SCRATCH_R_OUTER * VINYL_SCRATCH_R_OUTER
+    dist2 >= inner * inner &&
+    dist2 <= outer * outer
   );
 }
 
@@ -262,15 +270,15 @@ export const VINYL_SCRATCH_RATE_EPS = 0.02;
  * скорость, `position` и `previousPosition` — позиция звука (с) на текущем
  * и прошлом кадре, `dt` — время между кадрами (с). Возвращает новую скорость
  * (секунд трека за секунду, знак — направление). Мобильное развитие: на iOS
- * звук ведётся переменным `playbackRate` буфера, Rust-версия шлёт только
- * позицию. */
+ * звук ведётся переменным `playbackRate` буфера; Rust-версия считает её так
+ * же (`crates/wp-app/src/vinyl.rs`). */
 export function vinylScratchRateStep(
   rate: number,
   position: number,
   previousPosition: number,
   dt: number,
 ): number {
-  if (!(dt > 0.0005)) {
+  if (!Number.isFinite(dt) || dt <= 0.0005) {
     return rate;
   }
   const raw = Math.min(
@@ -278,6 +286,40 @@ export function vinylScratchRateStep(
     Math.max(
       -VINYL_SCRATCH_RATE_MAX,
       (position - previousPosition) / dt,
+    ),
+  );
+  const blend = 1.0 - Math.exp(-dt / VINYL_SCRATCH_RATE_TAU);
+  let next = rate + (raw - rate) * blend;
+  if (
+    Math.abs(raw) < VINYL_SCRATCH_RATE_EPS &&
+    Math.abs(next) < VINYL_SCRATCH_RATE_EPS
+  ) {
+    next = 0.0;
+  }
+  return Math.min(
+    VINYL_SCRATCH_RATE_MAX,
+    Math.max(-VINYL_SCRATCH_RATE_MAX, next),
+  );
+}
+
+/** Шаг оценки скорости руки для DJ-«вжуха»: `rate` — прошлая сглаженная
+ * скорость (в долях 1×, ±[`VINYL_SCRATCH_RATE_MAX`]), `deltaAngle` — поворот
+ * руки за кадр (рад), `dt` — время между кадрами (с). Угол переводится в
+ * обороты пластинки через [`VINYL_DISK_SPEED`], как в Windows. Паритет:
+ * `vinyl_dj_rate_step` в `crates/wp-app/src/vinyl.rs`. */
+export function vinylDjRateStep(
+  rate: number,
+  deltaAngle: number,
+  dt: number,
+): number {
+  if (!Number.isFinite(dt) || dt <= 0.0005) {
+    return rate;
+  }
+  const raw = Math.min(
+    VINYL_SCRATCH_RATE_MAX,
+    Math.max(
+      -VINYL_SCRATCH_RATE_MAX,
+      deltaAngle / dt / VINYL_DISK_SPEED,
     ),
   );
   const blend = 1.0 - Math.exp(-dt / VINYL_SCRATCH_RATE_TAU);
@@ -586,6 +628,115 @@ export class VinylMechanics {
       moved = true;
     }
     return moved;
+  }
+}
+
+/** Механика DJ-вертушки: у неё нет своего мотора и позиции трека — угол
+ * диска задаёт только рука (скретч), а тонарм и защёлка следуют питанию
+ * мгновенно (готовый слой `tonarm_on`). Паритет: ветка `WindowKind::VinylDj`
+ * в `advance_vinyl`, `vinyl_snap_mechanics` и `set_vinyl_power` из
+ * `crates/wp-ui/src/renderer/vinyl.rs`. */
+export class VinylDjMechanics {
+  /** Угол поворота диска (рад), нормализованный в [0, TAU). */
+  angle = 0.0;
+  /** Поворот тонарма: 0 — штатное место, на пластинке —
+   * [`VINYL_TONEARM_ON_ANGLE`]. */
+  armAngle = 0.0;
+  /** Защёлка открыта ровно тогда, когда подано питание. */
+  fixatorOpen = false;
+  fixatorDelay = 0.0;
+  /** Положение ручки строуба (0..1): 0.5 — нейтраль. */
+  pitchLevel = VINYL_PITCH_NEUTRAL;
+  /** Диск на шпинделе есть: в ленте хотя бы один трек. */
+  hasTracks = false;
+  /** Питание прибора (общее с «Нотой»). */
+  powerOn = false;
+  /** Диск в руке (палец на бороздках). */
+  scratchHeld = false;
+
+  pitchFactor(): number {
+    return vinylPitchFactor(this.pitchLevel);
+  }
+
+  pitchAngle(): number {
+    return vinylPitchAngle(this.pitchLevel);
+  }
+
+  tonearmOnRecord(): boolean {
+    return (
+      this.powerOn &&
+      Math.abs(this.armAngle - VINYL_TONEARM_ON_ANGLE) <= VINYL_TONEARM_EPS
+    );
+  }
+
+  /** Питание изменилось: тонарм и защёлка встают на место мгновенно
+   * (`set_vinyl_power` для `WindowKind::VinylDj`). Возвращает `true`, если
+   * что-то изменилось. */
+  setPower(on: boolean): boolean {
+    if (this.powerOn === on) {
+      return false;
+    }
+    this.powerOn = on;
+    this.armAngle = on ? VINYL_TONEARM_ON_ANGLE : 0.0;
+    this.fixatorOpen = on;
+    this.fixatorDelay = 0.0;
+    return true;
+  }
+
+  /** Ставит тонарм и защёлку по питанию мгновенно (вход в окно). */
+  snap(): void {
+    this.armAngle = this.powerOn ? VINYL_TONEARM_ON_ANGLE : 0.0;
+    this.fixatorOpen = this.powerOn;
+    this.fixatorDelay = 0.0;
+  }
+
+  /** Продвигает DJ-механику на кадр: угол диска мотор не трогает, а
+   * тонарм и защёлка приводятся к питанию (как `advance_vinyl` для DJ).
+   * Возвращает `true`, если что-то изменилось. */
+  advance(): boolean {
+    let dirty = false;
+    const target = this.powerOn ? VINYL_TONEARM_ON_ANGLE : 0.0;
+    if (Math.abs(this.armAngle - target) > Number.EPSILON) {
+      this.armAngle = target;
+      dirty = true;
+    }
+    if (this.fixatorOpen !== this.powerOn) {
+      this.fixatorOpen = this.powerOn;
+      dirty = true;
+    }
+    if (this.fixatorDelay !== 0.0) {
+      this.fixatorDelay = 0.0;
+      dirty = true;
+    }
+    return dirty;
+  }
+
+  scratchBegin(): boolean {
+    if (this.scratchHeld) {
+      return false;
+    }
+    this.scratchHeld = true;
+    return true;
+  }
+
+  scratchSet(angle: number): boolean {
+    if (!this.scratchHeld) {
+      return false;
+    }
+    let next = angle % TAU;
+    if (next < 0.0) {
+      next += TAU;
+    }
+    this.angle = next;
+    return true;
+  }
+
+  scratchEnd(): boolean {
+    if (!this.scratchHeld) {
+      return false;
+    }
+    this.scratchHeld = false;
+    return true;
   }
 }
 

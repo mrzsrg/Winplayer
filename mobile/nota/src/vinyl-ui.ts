@@ -10,8 +10,10 @@
 //! бегунок громкости и кнопки с лампочками подсветки.
 
 import layoutJson from "./generated/vinyl-layout.json";
+import djLayoutJson from "./generated/vinyl-dj-layout.json";
 import {
   VINYL_HOLD_DELAY_MS,
+  VINYL_SCRATCH_R_INNER,
   VINYL_SCRATCH_R_OUTER,
   vinylButtonLit,
   vinylPitchAngle,
@@ -26,7 +28,7 @@ import {
 /** Действия кнопок панели «винила» (как VINYL_BUTTONS в vinyl.rs). */
 export type VinylAction = "power" | "prev" | "play" | "next" | "stop";
 
-interface SpriteGeometry {
+export interface SpriteGeometry {
   src: string;
   x: number;
   y: number;
@@ -35,7 +37,7 @@ interface SpriteGeometry {
   canvas: [number, number];
 }
 
-interface ButtonSpec {
+export interface ButtonSpec {
   rect: [number, number, number, number];
   normal: string;
   pressed: string;
@@ -45,7 +47,7 @@ interface ButtonSpec {
 
 type Rect = [number, number, number, number];
 
-interface VinylLayout {
+export interface VinylLayout {
   design: [number, number];
   sprites: Record<string, SpriteGeometry>;
   buttons: ButtonSpec[];
@@ -57,12 +59,15 @@ interface VinylLayout {
   rects: Record<string, Rect>;
   backlightSize: number;
   volumeTrack: { top: number; bottom: number };
+  scratch?: { inner: number; outer: number };
+  tonearmOnAngle?: number;
 }
 
 export const vinylLayout = layoutJson as unknown as VinylLayout;
+export const vinylDjLayout = djLayoutJson as unknown as VinylLayout;
 
-const W = vinylLayout.design[0];
-const H = vinylLayout.design[1];
+/** Тип вертушки: основной «винил» или второе DJ-окно. */
+export type VinylKind = "main" | "dj";
 
 /** Увеличение хода пальца для ручки строуба: полный ход — 400 design-единиц,
  * на экране это около 60 px, поэтому движение растягивается (как у регуляторов
@@ -83,16 +88,29 @@ export interface VinylState {
   hasTracks: boolean;
 }
 
+/** Видимая механика для отрисовки: общий набор полей основного винила и
+ * DJ-вертушки. */
+export interface VinylPaintState {
+  angle: number;
+  armAngle: number;
+  fixatorOpen: boolean;
+  pitchLevel: number;
+  powerOn: boolean;
+}
+
 export interface VinylRefs {
   root: HTMLDivElement;
   window: HTMLDivElement;
   buttons: VinylButtonRef[];
+  /** Раскладка этого плеера (основная или DJ): по ней же собираются
+   * источники спрайтов для предзагрузки. */
+  layout: VinylLayout;
   /** Название на этикетке: пусто, пока трек не загружен (без «unknown»). */
   setTitle: (text: string) => void;
   /** Видимые состояния: лампы, регулятор скорости, наличие диска. */
   update: (state: VinylState) => void;
   /** Повороты диска, тонарма и ручки строуба + защёлка. */
-  paint: (mechanics: VinylMechanics) => void;
+  paint: (mechanics: VinylMechanics | VinylPaintState) => void;
   setVolume: (volume: number) => void;
   resize: () => void;
 }
@@ -119,16 +137,8 @@ export interface VinylCallbacks {
   onScratchEnd: () => void;
 }
 
-function pxX(value: number): string {
-  return `${(value / W) * 100}%`;
-}
-
-function pxY(value: number): string {
-  return `${(value / H) * 100}%`;
-}
-
-function spriteGeometry(name: string): SpriteGeometry {
-  const geometry = vinylLayout.sprites[name];
+function spriteGeometry(layout: VinylLayout, name: string): SpriteGeometry {
+  const geometry = layout.sprites[name];
   if (!geometry) {
     throw new Error(`в раскладке винила нет спрайта ${name}`);
   }
@@ -137,20 +147,22 @@ function spriteGeometry(name: string): SpriteGeometry {
 
 /** Спрайт на полотне окна: координаты уже design-единицы полотна. */
 function canvasSprite(
+  layout: VinylLayout,
   name: string,
   pivot?: [number, number],
 ): HTMLImageElement {
-  const geometry = spriteGeometry(name);
+  const [width, height] = layout.design;
+  const geometry = spriteGeometry(layout, name);
   const image = new Image();
   image.src = geometry.src;
   image.alt = "";
   image.draggable = false;
   image.decoding = "async";
   image.className = "sprite";
-  image.style.left = pxX(geometry.x);
-  image.style.top = pxY(geometry.y);
-  image.style.width = pxX(geometry.w);
-  image.style.height = pxY(geometry.h);
+  image.style.left = `${(geometry.x / width) * 100}%`;
+  image.style.top = `${(geometry.y / height) * 100}%`;
+  image.style.width = `${(geometry.w / width) * 100}%`;
+  image.style.height = `${(geometry.h / height) * 100}%`;
   if (pivot) {
     const originX = ((pivot[0] - geometry.x) / geometry.w) * 100;
     const originY = ((pivot[1] - geometry.y) / geometry.h) * 100;
@@ -174,56 +186,75 @@ function innerPlacement(
 }
 
 /** Прозрачная зона захвата (ручка строуба, шкала громкости). */
-function hitZone(rect: Rect, label: string): HTMLDivElement {
+function hitZone(layout: VinylLayout, rect: Rect, label: string): HTMLDivElement {
+  const [width, height] = layout.design;
   const element = document.createElement("div");
   element.className = "hit vinyl-zone";
   // Свайп окон здесь не начинается: это вертикальные регуляторы.
   element.dataset.noswipe = "1";
   element.setAttribute("role", "slider");
   element.setAttribute("aria-label", label);
-  element.style.left = pxX(rect[0]);
-  element.style.top = pxY(rect[1]);
-  element.style.width = pxX(rect[2]);
-  element.style.height = pxY(rect[3]);
+  element.style.left = `${(rect[0] / width) * 100}%`;
+  element.style.top = `${(rect[1] / height) * 100}%`;
+  element.style.width = `${(rect[2] / width) * 100}%`;
+  element.style.height = `${(rect[3] / height) * 100}%`;
   return element;
+}
+
+export interface BuildVinylOptions {
+  layout?: VinylLayout;
+  kind?: VinylKind;
 }
 
 export function buildVinyl(
   container: HTMLElement,
   callbacks: VinylCallbacks,
+  options: BuildVinylOptions = {},
 ): VinylRefs {
+  const layout = options.layout ?? vinylLayout;
+  const kind = options.kind ?? "main";
+  const isDj = kind === "dj";
+  const [W, H] = layout.design;
+  const pxX = (value: number): string => `${(value / W) * 100}%`;
+  const pxY = (value: number): string => `${(value / H) * 100}%`;
   const window_ = document.createElement("div");
-  window_.className = "vinyl-window";
+  window_.className = isDj ? "vinyl-window vinyl-window--dj" : "vinyl-window";
   const root = document.createElement("div");
   root.className = "vinyl-inner";
   window_.append(root);
   container.append(window_);
 
-  const { rects, pivots } = vinylLayout;
+  const { rects, pivots } = layout;
 
   // ── Слои по порядку рисования (paint/sprites.rs) ────────────────────────
-  const background = canvasSprite("vinyl_background");
+  const background = canvasSprite(layout, "vinyl_background");
   root.append(background);
 
   // Опорный диск виден и без пластинки: это вертушка проигрывателя. Крутится
   // вместе с пластинкой (та же ось шпинделя).
-  const platter = canvasSprite("vinyl_platter", pivots.disk);
+  const platter = canvasSprite(layout, "vinyl_platter", pivots.disk);
   root.append(platter);
 
   // Регулятор скорости (OFF/33/45): лампа погашена и подсвечена. Рисуется
   // поверх опорного диска, но под пластинкой: край пластинки перекрывает
   // часть свечения, как в PSD.
-  const speedOff = canvasSprite("speed_control_light_off");
-  const speedOn = canvasSprite("speed_control_light_on");
+  const speedOff = canvasSprite(layout, "speed_control_light_off");
+  const speedOn = canvasSprite(layout, "speed_control_light_on");
   speedOn.style.display = "none";
   root.append(speedOff, speedOn);
 
+  // Ручка строуба (pitch): крутится вокруг своего центра; блик поверх и не
+  // вращается. Порядок как в Rust: ручка и блик ПОД пластинкой.
+  const strobe = canvasSprite(layout, "vinyl_strobe_knob", pivots.strobe);
+  const strobeGlint = canvasSprite(layout, "vinyl_strobe_knob_glint");
+  root.append(strobe, strobeGlint);
+
   // Пластинка лежит на опорном диске и крутится вокруг шпинделя; без диска
   // в ленте её нет вовсе. Блик НЕ вращается (отражение света).
-  const disk = canvasSprite("vinyl_disk", pivots.disk);
-  const diskGlint = canvasSprite("vinyl_disk_glint");
+  const disk = canvasSprite(layout, "vinyl_disk", pivots.disk);
+  const diskGlint = canvasSprite(layout, "vinyl_disk_glint");
   // Площадка названия и текст — часть этикетки: крутятся вместе с диском.
-  const titlePlate = canvasSprite("vinyl_track_title", pivots.disk);
+  const titlePlate = canvasSprite(layout, "vinyl_track_title", pivots.disk);
   const titleText = document.createElement("div");
   titleText.className = "vinyl-title";
   {
@@ -276,44 +307,41 @@ export function buildVinyl(
   }
 
   // Шпиндель держит пластинку, поэтому лежит поверх диска.
-  const spindle = canvasSprite("vinyl_spindle");
+  const spindle = canvasSprite(layout, "vinyl_spindle");
   root.append(spindle);
 
-  // База тонарма, открытая защёлка ПОД тонармом, сам тонарм, пластина под
-  // ним и закрытая защёлка ПОВЕРХ тонарма: пока защёлка закрыта, она
-  // накрывает руку у стойки; как только открывается, рука рисуется поверх.
-  const mechanism = canvasSprite("vinyl_mechanism");
-  // Защёлка тонарма: открыта, пока рука ушла с штатного места, защёлкнута
-  // — в покое и на обесточенном приборе.
-  const fixatorClosed = canvasSprite("vinyl_fixator_closed", undefined);
-  const fixatorOpen = canvasSprite("vinyl_fixator_open");
+  // База тонарма, открытая защёлка ПОД тонармом, сам тонарм (у DJ —
+  // готовый слой `tonarm_on` при питании и поднятый `tonarm` без него),
+  // пластина под ним и закрытая защёлка ПОВЕРХ тонарма.
+  const mechanism = canvasSprite(layout, "vinyl_mechanism");
+  const fixatorClosed = canvasSprite(layout, "vinyl_fixator_closed");
+  const fixatorOpen = canvasSprite(layout, "vinyl_fixator_open");
   fixatorOpen.style.display = "none";
-  const tonarm = canvasSprite("vinyl_tonarm", pivots.tonarm);
-  const underTonarm = canvasSprite("vinyl_under_tonarm");
-  root.append(
-    mechanism,
-    fixatorOpen,
-    tonarm,
-    underTonarm,
-    fixatorClosed,
-  );
-
-  // Ручка строуба (pitch): крутится вокруг своего центра; блик поверх и не
-  // вращается.
-  const strobe = canvasSprite("vinyl_strobe_knob", pivots.strobe);
-  const strobeGlint = canvasSprite("vinyl_strobe_knob_glint");
-  root.append(strobe, strobeGlint);
+  const tonarmOn = isDj ? canvasSprite(layout, "vinyl_tonarm_on") : null;
+  const tonarm = canvasSprite(layout, "vinyl_tonarm", pivots.tonarm);
+  if (tonarmOn) {
+    tonarmOn.style.display = "none";
+  }
+  const underTonarm = canvasSprite(layout, "vinyl_under_tonarm");
+  root.append(mechanism, fixatorOpen);
+  if (tonarmOn) {
+    root.append(tonarmOn);
+  }
+  root.append(tonarm, underTonarm, fixatorClosed);
 
   // Бегунок громкости едет по шкале VOLUME от текущего уровня.
   const thumbBox = document.createElement("div");
   thumbBox.className = "sprite vinyl-thumb-box";
   const thumbImage = new Image();
-  thumbImage.src = spriteGeometry("vinyl_volume_thumb").src;
+  thumbImage.src = spriteGeometry(layout, "vinyl_volume_thumb").src;
   thumbImage.alt = "";
   thumbImage.draggable = false;
   thumbImage.decoding = "async";
   thumbImage.className = "thumb-sprite";
-  Object.assign(thumbImage.style, innerPlacement(spriteGeometry("vinyl_volume_thumb"), rects.volumeThumb));
+  Object.assign(
+    thumbImage.style,
+    innerPlacement(spriteGeometry(layout, "vinyl_volume_thumb"), rects.volumeThumb),
+  );
   thumbBox.append(thumbImage);
   root.append(thumbBox);
 
@@ -326,20 +354,20 @@ export function buildVinyl(
     hasTracks: false,
   };
   const refreshLampsNow = (): void => refreshLamps(buttons, lampState);
-  for (const spec of vinylLayout.buttons) {
+  for (const spec of layout.buttons) {
     // «Лампочка» подсветки лежит ПОД кнопкой: свечение видно через отверстие
     // в её центре (BACKLIGHT_SIZE по центру rect кнопки).
     const lamp = new Image();
-    lamp.src = spriteGeometry("backlighting_on").src;
+    lamp.src = spriteGeometry(layout, "backlighting_on").src;
     lamp.alt = "";
     lamp.draggable = false;
     lamp.decoding = "async";
     lamp.className = "sprite vinyl-lamp";
     const lampBox: Rect = [
-      spec.rect[0] + (spec.rect[2] - vinylLayout.backlightSize) * 0.5,
-      spec.rect[1] + (spec.rect[3] - vinylLayout.backlightSize) * 0.5,
-      vinylLayout.backlightSize,
-      vinylLayout.backlightSize,
+      spec.rect[0] + (spec.rect[2] - layout.backlightSize) * 0.5,
+      spec.rect[1] + (spec.rect[3] - layout.backlightSize) * 0.5,
+      layout.backlightSize,
+      layout.backlightSize,
     ];
     lamp.style.left = pxX(lampBox[0]);
     lamp.style.top = pxY(lampBox[1]);
@@ -366,7 +394,7 @@ export function buildVinyl(
       if (images[name]) {
         continue;
       }
-      const geometry = spriteGeometry(name);
+      const geometry = spriteGeometry(layout, name);
       const image = new Image();
       image.alt = "";
       image.draggable = false;
@@ -386,19 +414,20 @@ export function buildVinyl(
   }
 
   // ── Зоны захвата регуляторов ────────────────────────────────────────────
-  const strobeZone = hitZone(rects.strobeKnob, "Темп (строуб)");
+  const strobeZone = hitZone(layout, rects.strobeKnob, "Темп (строуб)");
   root.append(strobeZone);
-  attachPitch(strobeZone, root, callbacks);
+  attachPitch(strobeZone, root, callbacks, W);
 
-  const volumeZone = hitZone(rects.volumeZone, "Громкость");
+  const volumeZone = hitZone(layout, rects.volumeZone, "Громкость");
   root.append(volumeZone);
-  attachVolume(volumeZone, root, callbacks);
+  attachVolume(volumeZone, root, callbacks, W);
 
   // ── Скретч «винила» («диджейский» режим) ─────────────────────────────
   // Зона накрывает весь прямоугольник кольца бороздок, но жест берётся
   // только внутри самого кольца (`vinylScratchHit`): этикетка и пространство
-  // за пластинкой жесту не мешают. Радиусы и ось — те же, что в Windows
-  // (`VINYL_SCRATCH_R_*`, `pivots.disk`).
+  // за пластинкой жесту не мешают. Радиусы и ось — из раскладки плеера.
+  const scratchInner = layout.scratch?.inner ?? VINYL_SCRATCH_R_INNER;
+  const scratchOuter = layout.scratch?.outer ?? VINYL_SCRATCH_R_OUTER;
   const scratchZone = document.createElement("div");
   scratchZone.className = "hit vinyl-zone";
   // Свайп окон и панорама здесь не начинаются: пластинка в руке.
@@ -406,23 +435,24 @@ export function buildVinyl(
   scratchZone.setAttribute("role", "slider");
   scratchZone.setAttribute("aria-label", "Скретч (пластинка)");
   const scratchRect: Rect = [
-    pivots.disk[0] - VINYL_SCRATCH_R_OUTER,
-    pivots.disk[1] - VINYL_SCRATCH_R_OUTER,
-    VINYL_SCRATCH_R_OUTER * 2,
-    VINYL_SCRATCH_R_OUTER * 2,
+    pivots.disk[0] - scratchOuter,
+    pivots.disk[1] - scratchOuter,
+    scratchOuter * 2,
+    scratchOuter * 2,
   ];
   scratchZone.style.left = pxX(scratchRect[0]);
   scratchZone.style.top = pxY(scratchRect[1]);
   scratchZone.style.width = pxX(scratchRect[2]);
   scratchZone.style.height = pxY(scratchRect[3]);
   root.append(scratchZone);
-  attachScratch(scratchZone, root, callbacks);
+  attachScratch(scratchZone, root, callbacks, layout, W, scratchInner, scratchOuter);
 
   // ── Ссылки и обновления ─────────────────────────────────────────────────
   const refs: VinylRefs = {
     root,
     window: window_,
     buttons,
+    layout,
     setTitle(text: string): void {
       titleText.textContent = text;
       fitTitle();
@@ -437,14 +467,24 @@ export function buildVinyl(
       }
       refreshLampsNow();
     },
-    paint(mechanics: VinylMechanics): void {
+    paint(mechanics: VinylMechanics | VinylPaintState): void {
       const angle = `rotate(${mechanics.angle}rad)`;
       platter.style.transform = angle;
       disk.style.transform = angle;
       titlePlate.style.transform = angle;
       titleText.style.transform = angle;
-      tonarm.style.transform = `rotate(${mechanics.armAngle}rad)`;
       strobe.style.transform = `rotate(${vinylPitchAngle(mechanics.pitchLevel)}rad)`;
+      if (tonarmOn) {
+        // DJ: при питании тонарм лежит на пластинке готовым слоем
+        // `tonarm_on` без поворота; без питания — штатный `tonarm`.
+        tonarmOn.style.display = mechanics.powerOn ? "" : "none";
+        tonarm.style.display = mechanics.powerOn ? "none" : "";
+        tonarm.style.transform = mechanics.powerOn
+          ? ""
+          : "rotate(0rad)";
+      } else {
+        tonarm.style.transform = `rotate(${mechanics.armAngle}rad)`;
+      }
       // Защёлка открыта с начала хода тонарма и до его возврата на место.
       fixatorOpen.style.display = mechanics.fixatorOpen ? "" : "none";
       fixatorClosed.style.display = mechanics.fixatorOpen ? "none" : "";
@@ -457,7 +497,7 @@ export function buildVinyl(
       thumbBox.style.height = pxY(rect[3]);
       Object.assign(
         thumbImage.style,
-        innerPlacement(spriteGeometry("vinyl_volume_thumb"), rect),
+        innerPlacement(spriteGeometry(layout, "vinyl_volume_thumb"), rect),
       );
     },
     resize(): void {
@@ -585,6 +625,7 @@ function attachPitch(
   zone: HTMLDivElement,
   root: HTMLDivElement,
   callbacks: VinylCallbacks,
+  W: number,
 ): void {
   let dragging = false;
   let startY = 0;
@@ -638,6 +679,10 @@ function attachScratch(
   zone: HTMLDivElement,
   root: HTMLDivElement,
   callbacks: VinylCallbacks,
+  layout: VinylLayout,
+  W: number,
+  inner: number,
+  outer: number,
 ): void {
   let holding = false;
   // Точка в design-единицах полотна: верх левого угла и масштаб снимаются с
@@ -661,13 +706,13 @@ function attachScratch(
       return;
     }
     const point = designPoint(event);
-    if (!vinylScratchHit(point, vinylLayout.pivots.disk)) {
+    if (!vinylScratchHit(point, layout.pivots.disk, inner, outer)) {
       // Этикетка или пространство за пластинкой: пластинку не хватаем.
       return;
     }
     if (
       !callbacks.onScratchBegin(
-        vinylScratchAngle(point, vinylLayout.pivots.disk),
+        vinylScratchAngle(point, layout.pivots.disk),
       )
     ) {
       // Предусловия захвата не выполнены (питание, диск, тонарм) — жест
@@ -684,7 +729,7 @@ function attachScratch(
       return;
     }
     callbacks.onScratchMove(
-      vinylScratchAngle(designPoint(event), vinylLayout.pivots.disk),
+      vinylScratchAngle(designPoint(event), layout.pivots.disk),
     );
   });
 
@@ -710,6 +755,7 @@ function attachVolume(
   zone: HTMLDivElement,
   root: HTMLDivElement,
   callbacks: VinylCallbacks,
+  W: number,
 ): void {
   let dragging = false;
   // Верх и масштаб полотна в координатах экрана: снимаются в момент захвата
@@ -759,7 +805,7 @@ function attachVolume(
 /** Все картинки окна «винил»: ждём их до показа, чтобы не мигало полотно. */
 export function vinylImageSources(refs: VinylRefs): string[] {
   const sources = new Set<string>();
-  for (const geometry of Object.values(vinylLayout.sprites)) {
+  for (const geometry of Object.values(refs.layout.sprites)) {
     sources.add(new URL(geometry.src, document.baseURI).href);
   }
   for (const button of refs.buttons) {

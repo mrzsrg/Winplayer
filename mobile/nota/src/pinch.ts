@@ -168,6 +168,14 @@ export interface PinchZoom {
 export interface PinchZoomOptions {
   /** Жест можно временно выключить (например, когда открыто судоку). */
   enabled?: () => boolean;
+  /** Касание относится к этому плееру. Нужен, когда на одном `host` живут
+   * несколько независимых зон зума (основной и DJ-винил): каждый экземпляр
+   * реагирует только на пальцы в своей зоне. */
+  match?: (target: EventTarget | null) => boolean;
+  /** Окно вошло в режим увеличения или вышло из него: приложение вешает на
+   * своё окно класс `is-zoomed`, чтобы поверх соседнего плеера рисовалось
+   * именно увеличенное окно. */
+  onActive?: (active: boolean) => void;
 }
 
 /** Порог, с которого касание одним пальцем считается панорамой (px).
@@ -258,6 +266,26 @@ export function attachPinchZoom(
   const SETTLE_MS = 170;
 
   const enabled = () => options.enabled?.() ?? true;
+  const matches = (target: EventTarget | null): boolean =>
+    options.match ? options.match(target) : true;
+  /** Какие касания могут завести жест этого плеера: при щипке — оба пальца
+   * в его зоне, при панораме — единственный палец в его зоне. */
+  const touchesMatch = (touches: TouchList): boolean => {
+    if (!options.match) {
+      return true;
+    }
+    if (touches.length === 0) {
+      return false;
+    }
+    const limit = touches.length >= 2 ? 2 : 1;
+    for (let index = 0; index < limit; index += 1) {
+      const touch = touches[index];
+      if (!touch || !matches(touch.target)) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const cancelSettle = (): void => {
     if (settleFrame) {
@@ -285,6 +313,7 @@ export function attachPinchZoom(
       // Пока дека увеличена, страница не должна прокручиваться: панорамируем
       // её двумя пальцами, а не документом.
       document.documentElement.classList.toggle("deck-zoomed", transformed);
+      options.onActive?.(transformed);
     }
   };
 
@@ -384,6 +413,12 @@ export function attachPinchZoom(
       if (!first || !second) {
         return;
       }
+      if (
+        options.match &&
+        (!matches(first.target) || !matches(second.target))
+      ) {
+        return;
+      }
       refreshBox();
       const firstPoint = touchPoint(first);
       const secondPoint = touchPoint(second);
@@ -406,6 +441,9 @@ export function attachPinchZoom(
       // Регуляторы (ручки «Ноты», строуб, громкость) тянутся сами: панорама
       // с них не начинается, иначе один палец крутил бы ручку и вёл деку.
       const from = touch.target;
+      if (options.match && !matches(from)) {
+        return;
+      }
       if (from instanceof Element && from.closest("[data-noswipe]")) {
         return;
       }
@@ -503,6 +541,14 @@ export function attachPinchZoom(
   };
 
   const onTouchStart = (event: TouchEvent): void => {
+    if (!enabled()) {
+      return;
+    }
+    // Касание в чужой зоне (соседний плеер) не должно сбивать плавный
+    // возврат и начинать жест этого экземпляра.
+    if (options.match && !touchesMatch(event.touches)) {
+      return;
+    }
     finishSettle();
     // Один палец — только если окно уже увеличено; два пальца — всегда.
     if (event.touches.length >= 2 || state.scale > 1.0001) {
@@ -552,7 +598,7 @@ export function attachPinchZoom(
   };
 
   const onGesture = (event: Event): void => {
-    if (enabled()) {
+    if (enabled() && (!options.match || matches(event.target))) {
       event.preventDefault();
     }
   };

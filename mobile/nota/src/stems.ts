@@ -1,14 +1,20 @@
 //! Нейросетевое разделение трека на вокал и инструментал в PWA.
 //!
 //! Модель UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (66,8 МБ, MIT; собирается
-//! из исходника без имени размерности батча — см. `model-shape.ts`) и ONNX
-//! Runtime Web загружаются один раз, проверяются по SHA-256 и кэшируются в
-//! Cache Storage; дальше разделение идёт на телефоне офлайн в Worker'е.
-//! Инференс выполняется через нативный WebGPU EP (JSPI-сборка), если браузер
-//! его поддерживает; иначе остаётся медленный запасной путь на обычном WASM
-//! без Asyncify. JSEP-сборка не используется: на WebKit/iOS её OMG JIT
-//! раздувает память и убивает вкладку. Первый запуск скачивает модель и
-//! рантайм, последующие треки модель уже не тянут.
+//! из исходника без имени размерности батча и с 64 кадрами — см.
+//! `model-shape.ts`) и ONNX Runtime Web загружаются один раз, проверяются по
+//! SHA-256 и кэшируются в Cache Storage; дальше разделение идёт на телефоне
+//! офлайн в Worker'е. Инференс выполняется через нативный WebGPU EP
+//! (JSPI-сборка), если браузер его поддерживает; иначе остаётся медленный
+//! запасной путь на обычном WASM без Asyncify. JSEP-сборка не используется:
+//! на WebKit/iOS её OMG JIT раздувает память и убивает вкладку. Первый
+//! запуск скачивает модель и рантайм, последующие треки модель уже не тянут.
+//! Байты модели передаются в Worker с transfer (не клонируются и не остаются
+//! в основном потоке), чтобы не держать лишние 64 МБ в памяти. Worker с
+//! сессией ONNX Runtime периодически перезапускается на длинных треках и
+//! освобождается после каждого трека: у WebKit нет `GPUBindGroup.destroy()`,
+//! поэтому накопленные за сотни инференсов GPU-объекты освобождает только
+//! сборщик мусора, а перезапуск Worker'а отпускает их сразу.
 //!
 //! Сам DSP-пайплайн (STFT → модель → iSTFT) и демукс живут в
 //! `stem-core.ts`, инференс — в `stem-worker.ts`, а здесь — загрузка/кэш
@@ -69,14 +75,22 @@ const STEM_ORT_DIR = `ort-${STEM_ORT_VERSION}`;
 
 /**
  * Общий с service worker постоянный Cache Storage для модели и WASM.
- * Версия поднята до v3: в v2 лежала исходная модель с именованной
- * размерностью батча, а с v3 — преобразованная (меньше пик GPU-памяти).
+ * Версия v4: в v3 лежала 256-кадровая модель (пик GPU ~0,65 ГБ), а в v4 —
+ * 64-кадровая (~0,17 ГБ). Старые кэши удаляются при активации service worker.
  */
-export const STEM_MODEL_CACHE = "nota203-neural-v3";
+export const STEM_MODEL_CACHE = "nota203-neural-v4";
 
 /** Доля общего прогресса, отведённая загрузке/проверке модели. */
 const MODEL_SHARE = 0.15;
 const PROGRESS_STEP = 0.005;
+/**
+ * Сколько кусков трека обрабатывает одна сессия ONNX Runtime, прежде чем
+ * Worker перезапустится. Каждый `run` на WebGPU EP создаёт ~185 новых
+ * `GPUBindGroup`; на 10-минутном треке при 64 кадрах это сотни кусков и
+ * десятки тысяч групп, которые WebKit без `destroy()` не отпускает до GC.
+ * Перезапуск раз в 32 куска ограничивает их число несколькими тысячами.
+ */
+const WORKER_RECYCLE_CHUNKS = 32;
 
 interface CacheLike {
   match(request: RequestInfo | URL): Promise<Response | undefined>;
@@ -108,9 +122,18 @@ async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
   ).join("");
 }
 
-async function verifyModel(bytes: Uint8Array): Promise<boolean> {
+/** Хэш модели уже проверен в этой вкладке (повторные чтения из кэша). */
+let modelHashTrusted = false;
+
+async function verifyModel(
+  bytes: Uint8Array,
+  checkHash = true,
+): Promise<boolean> {
   if (bytes.byteLength !== STEM_MODEL_BYTES) {
     return false;
+  }
+  if (!checkHash) {
+    return true;
   }
   const hash = await sha256Hex(bytes);
   return hash === null || hash === STEM_MODEL_SHA256;
@@ -128,7 +151,10 @@ async function openNeuralCache(): Promise<CacheLike | null> {
   }
 }
 
-async function readCachedModel(url: string): Promise<Uint8Array | null> {
+async function readCachedModel(
+  url: string,
+  checkHash = true,
+): Promise<Uint8Array | null> {
   const cache = await openNeuralCache();
   if (!cache) {
     return null;
@@ -139,7 +165,8 @@ async function readCachedModel(url: string): Promise<Uint8Array | null> {
       return null;
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if (await verifyModel(bytes)) {
+    if (await verifyModel(bytes, checkHash)) {
+      modelHashTrusted = true;
       return bytes;
     }
     await cache.delete(url);
@@ -150,24 +177,32 @@ async function readCachedModel(url: string): Promise<Uint8Array | null> {
   return null;
 }
 
-async function writeCachedModel(url: string, bytes: Uint8Array): Promise<void> {
+/** Возвращает `true`, если модель удалось сохранить в Cache Storage. */
+async function writeCachedModel(
+  url: string,
+  bytes: Uint8Array,
+): Promise<boolean> {
   const cache = await openNeuralCache();
   if (!cache) {
-    return;
+    return false;
   }
   try {
-    const copy = bytes.slice();
-    const response = new Response(copy as unknown as BodyInit, {
+    // Response копирует байты тела по спецификации, а cache.put полностью
+    // завершается до передачи исходного буфера в Worker — лишний 64-МБ
+    // `bytes.slice()` здесь не нужен.
+    const response = new Response(bytes as unknown as BodyInit, {
       headers: {
         "content-type": "application/octet-stream",
-        "content-length": String(copy.byteLength),
+        "content-length": String(bytes.byteLength),
       },
     });
     await cache.put(url, response);
+    return true;
   } catch (error) {
     // Квота или приватный режим: разделение всё равно уже работает,
     // просто в следующий раз модель скачается снова.
     console.warn("stems: не удалось сохранить модель в кэш", error);
+    return false;
   }
 }
 
@@ -297,15 +332,29 @@ async function downloadModel(
   }
 }
 
-let cachedModelBytes: Uint8Array | null = null;
+interface ModelPayload {
+  bytes: Uint8Array;
+  /** Можно ли отдать буфер Worker'у с transfer, не оставляя копию в памяти. */
+  transferable: boolean;
+}
 
-async function loadModelBytes(hooks: StemRenderHooks): Promise<Uint8Array> {
-  if (cachedModelBytes) {
+/**
+ * Байты модели, если Cache Storage недоступен или не смог их сохранить
+ * (приватный режим, квота): их приходится держать в основном потоке, а в
+ * Worker передавать копией. Иначе модель перечитывается из кэша.
+ */
+let uncachedModelBytes: Uint8Array | null = null;
+
+async function loadModelBytes(
+  hooks: StemRenderHooks,
+): Promise<ModelPayload> {
+  if (uncachedModelBytes) {
     hooks.onProgress?.(MODEL_SHARE, "model", 1);
-    return cachedModelBytes;
+    return { bytes: uncachedModelBytes, transferable: false };
   }
   const url = modelUrl();
   let bytes = await readCachedModel(url);
+  let transferable = true;
   if (!bytes) {
     bytes = await downloadModel(url, hooks);
     if (hooks.isCancelled?.()) {
@@ -320,14 +369,32 @@ async function loadModelBytes(hooks: StemRenderHooks): Promise<Uint8Array> {
         "файл модели разделения повреждён — не совпала контрольная сумма",
       );
     }
-    await writeCachedModel(url, bytes);
+    const saved = await writeCachedModel(url, bytes);
     if (hooks.isCancelled?.()) {
       throw new StemCancelledError();
     }
+    if (saved) {
+      modelHashTrusted = true;
+    } else {
+      uncachedModelBytes = bytes;
+      transferable = false;
+    }
   }
-  cachedModelBytes = bytes;
   hooks.onProgress?.(MODEL_SHARE, "model", 1);
-  return bytes;
+  return { bytes, transferable };
+}
+
+/**
+ * Модель для перезапуска Worker'а: из памяти, если кэш недоступен, иначе
+ * из Cache Storage. Хэш повторно не считаем, если он уже проверен в этой
+ * вкладке, — размер всё равно сверяем.
+ */
+async function obtainModelForWorker(): Promise<ModelPayload | null> {
+  if (uncachedModelBytes) {
+    return { bytes: uncachedModelBytes, transferable: false };
+  }
+  const bytes = await readCachedModel(modelUrl(), !modelHashTrusted);
+  return bytes ? { bytes, transferable: true } : null;
 }
 
 // ── Worker с ONNX Runtime ────────────────────────────────────────────────
@@ -359,9 +426,12 @@ let workerInitPromise: Promise<void> | null = null;
 let initSettled: { resolve: () => void; reject: (error: unknown) => void } | null =
   null;
 let nextRequestId = 1;
+/** Поколение Worker'а: растёт при каждом останове, чтобы отменённый запуск не создал новый. */
+let workerGeneration = 0;
 const pendingChunks = new Map<number, PendingChunk>();
 
 function terminateWorker(error: unknown): void {
+  workerGeneration += 1;
   const active = stemWorker;
   stemWorker = null;
   workerReady = false;
@@ -465,108 +535,167 @@ function waitWithCancel(
   });
 }
 
-async function ensureNeuralWorker(
-  model: Uint8Array,
+function ensureNeuralWorker(
+  initialModel: ModelPayload | null,
   hooks: StemRenderHooks,
 ): Promise<Worker> {
   if (stemWorker && workerReady) {
-    return stemWorker;
+    return Promise.resolve(stemWorker);
   }
   if (!workerInitPromise) {
-    let worker: Worker;
-    try {
-      worker = new Worker(new URL("./stem-worker.ts", import.meta.url), {
-        type: "module",
-        name: "nota-stems",
+    const startup = (async () => {
+      const generation = workerGeneration;
+      let model = initialModel;
+      if (!model) {
+        model = await obtainModelForWorker();
+        // Пока читали модель из кэша, запуск могли отменить (или остановить
+        // прежний Worker) — тогда новый поднимать уже не нужно.
+        if (generation !== workerGeneration || hooks.isCancelled?.()) {
+          throw new StemCancelledError();
+        }
+        if (!model) {
+          throw new Error(
+            "модель разделения не найдена в кэше — запустите разделение ещё раз",
+          );
+        }
+      }
+      if (typeof Worker === "undefined") {
+        throw new Error(
+          "браузер не поддерживает Worker — нейросетевое разделение недоступно",
+        );
+      }
+      let worker: Worker;
+      try {
+        worker = new Worker(new URL("./stem-worker.ts", import.meta.url), {
+          type: "module",
+          name: "nota-stems",
+        });
+      } catch (error) {
+        throw new Error("не удалось запустить поток разделения стемов", {
+          cause: error,
+        });
+      }
+      stemWorker = worker;
+      workerReady = false;
+      const ready = new Promise<void>((resolve, reject) => {
+        initSettled = { resolve, reject };
       });
-    } catch (error) {
-      throw new Error("не удалось запустить поток разделения стемов", {
-        cause: error,
-      });
-    }
-    stemWorker = worker;
-    workerReady = false;
-    workerInitPromise = new Promise<void>((resolve, reject) => {
-      initSettled = { resolve, reject };
+      worker.onmessage = (event) => handleWorkerMessage(event);
+      worker.onerror = (event) => {
+        terminateWorker(
+          new Error(
+            `не удалось запустить нейросеть: ${event.message || "ошибка ONNX Runtime"}`,
+          ),
+        );
+      };
+      // Файлы рантайма (JSPI+WebGPU и обычный WASM) лежат в
+      // dist/ort-<версия>/. `wasmBase` — абсолютный URL этой папки.
+      const wasmBase = resolveAsset(`${STEM_ORT_DIR}/`);
+      // Модель передаётся в Worker с transfer, когда она уже лежит в кэше:
+      // основной поток не держит вторую 64-МБ копию, а Worker после создания
+      // сессии отпускает и свою. Если кэш недоступен, буфер остаётся в
+      // основном потоке и клонируется (иначе перезапуск Worker'а без сети
+      // не смог бы поднять модель).
+      if (model.transferable) {
+        worker.postMessage(
+          { type: "init", model: model.bytes, wasmBase },
+          [model.bytes.buffer as ArrayBuffer],
+        );
+      } else {
+        worker.postMessage({ type: "init", model: model.bytes, wasmBase });
+      }
+      await ready;
+    })();
+    let tracked: Promise<void>;
+    tracked = startup.finally(() => {
+      if (workerInitPromise === tracked) {
+        workerInitPromise = null;
+      }
     });
-    worker.onmessage = (event) => handleWorkerMessage(event);
-    worker.onerror = (event) => {
-      terminateWorker(
-        new Error(
-          `не удалось запустить нейросеть: ${event.message || "ошибка ONNX Runtime"}`,
-        ),
-      );
-    };
-    // Файлы рантайма (JSPI+WebGPU и обычный WASM) лежат в
-    // dist/ort-<версия>/. `wasmBase` — абсолютный URL этой папки.
-    const wasmBase = resolveAsset(`${STEM_ORT_DIR}/`);
-    // Модель копируется в Worker структурным клонированием (без transfer):
-    // байты остаются в основном потоке, чтобы после отмены не скачивать
-    // модель заново.
-    worker.postMessage({ type: "init", model, wasmBase });
+    // Ошибку получат те, кто ждёт `workerInitPromise`; здесь только
+    // помечаем её обработанной, чтобы не сыпались unhandled rejection.
+    void tracked.catch(() => undefined);
+    workerInitPromise = tracked;
   }
   const initPromise = workerInitPromise;
-  await waitWithCancel(initPromise, hooks.isCancelled, () => {
+  return waitWithCancel(initPromise, hooks.isCancelled, () => {
     terminateWorker(new StemCancelledError());
+  }).then(() => {
+    if (!stemWorker) {
+      throw new Error("поток разделения стемов остановлен");
+    }
+    return stemWorker;
   });
-  if (!stemWorker) {
-    throw new Error("поток разделения стемов остановлен");
-  }
-  return stemWorker;
 }
 
-function createWorkerProcessor(
-  hooks: StemRenderHooks,
-  worker: Worker,
-): StemChunkProcessor {
-  return (left, right, chunkHooks) => {
+function createWorkerProcessor(hooks: StemRenderHooks): StemChunkProcessor {
+  let processed = 0;
+  return async (left, right, chunkHooks) => {
     const cancelled = (): boolean =>
       hooks.isCancelled?.() === true || chunkHooks?.isCancelled?.() === true;
     if (cancelled()) {
-      return Promise.reject(new StemCancelledError());
+      throw new StemCancelledError();
+    }
+    // После перезапуска сессии Worker'а может не быть — поднимаем его заново
+    // из кэша модели (прогресс этого шага не показываем: идёт разделение).
+    const worker = await ensureNeuralWorker(null, hooks);
+    if (cancelled()) {
+      throw new StemCancelledError();
     }
     const id = nextRequestId;
     nextRequestId += 1;
     const leftCopy = new Float32Array(left);
     const rightCopy = new Float32Array(right);
-    return new Promise((resolve, reject) => {
-      let timer: ReturnType<typeof setInterval> | null = null;
-      const cleanup = (): void => {
-        if (timer !== null) {
-          clearInterval(timer);
-          timer = null;
+    const result = await new Promise<{ left: Float32Array; right: Float32Array }>(
+      (resolve, reject) => {
+        let timer: ReturnType<typeof setInterval> | null = null;
+        const cleanup = (): void => {
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+        };
+        const entry: PendingChunk = {
+          resolve: (value) => {
+            cleanup();
+            resolve(value);
+          },
+          reject: (error) => {
+            cleanup();
+            reject(error);
+          },
+          onProgress: (fraction) => chunkHooks?.onProgress?.(fraction),
+        };
+        pendingChunks.set(id, entry);
+        timer = setInterval(() => {
+          if (cancelled() && pendingChunks.has(id)) {
+            // Инференс в WASM не умеет прерываться изнутри: останавливаем
+            // Worker целиком, а сессию при следующем запуске поднимем заново
+            // из уже проверенных байтов модели.
+            terminateWorker(new StemCancelledError());
+          }
+        }, 120);
+        try {
+          worker.postMessage(
+            { type: "chunk", id, left: leftCopy, right: rightCopy },
+            [leftCopy.buffer, rightCopy.buffer],
+          );
+        } catch (error) {
+          pendingChunks.delete(id);
+          entry.reject(error);
         }
-      };
-      const entry: PendingChunk = {
-        resolve: (value) => {
-          cleanup();
-          resolve(value);
-        },
-        reject: (error) => {
-          cleanup();
-          reject(error);
-        },
-        onProgress: (fraction) => chunkHooks?.onProgress?.(fraction),
-      };
-      pendingChunks.set(id, entry);
-      timer = setInterval(() => {
-        if (cancelled() && pendingChunks.has(id)) {
-          // Инференс в WASM не умеет прерываться изнутри: останавливаем
-          // Worker целиком, а сессию при следующем запуске поднимем заново
-          // из уже проверенных байтов модели.
-          terminateWorker(new StemCancelledError());
-        }
-      }, 120);
-      try {
-        worker.postMessage(
-          { type: "chunk", id, left: leftCopy, right: rightCopy },
-          [leftCopy.buffer, rightCopy.buffer],
-        );
-      } catch (error) {
-        pendingChunks.delete(id);
-        entry.reject(error);
+      },
+    );
+    processed += 1;
+    if (processed >= WORKER_RECYCLE_CHUNKS) {
+      processed = 0;
+      if (stemWorker === worker) {
+        // Освобождаем GPU-объекты сессии (в WebKit у `GPUBindGroup` нет
+        // `destroy()`) до следующего куска.
+        terminateWorker(new Error("сессия нейросети перезапущена"));
       }
-    });
+    }
+    return result;
   };
 }
 
@@ -664,28 +793,24 @@ export async function renderStems(
   if (hooks.isCancelled?.()) {
     throw new StemCancelledError();
   }
-  const readyNow =
-    cachedModelBytes !== null && stemWorker !== null && workerReady;
+  const readyNow = stemWorker !== null && workerReady;
   let base = 0;
-  let worker: Worker;
   if (readyNow) {
-    worker = stemWorker!;
     if (workerBackend) {
       hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
     }
     hooks.onProgress?.(0, "separate", 0);
   } else {
-    const needsDownload = cachedModelBytes === null;
-    base = needsDownload ? MODEL_SHARE : 0;
-    let bytes: Uint8Array;
-    if (needsDownload) {
+    base = MODEL_SHARE;
+    let model: ModelPayload | null = null;
+    // Если Worker уже поднимается (параллельный вызов), модель не читаем
+    // второй раз — просто ждём его готовности.
+    if (!workerInitPromise) {
       hooks.onProgress?.(0, "model", 0);
-      bytes = await loadModelBytes(hooks);
-    } else {
-      bytes = cachedModelBytes!;
-    }
-    if (hooks.isCancelled?.()) {
-      throw new StemCancelledError();
+      model = await loadModelBytes(hooks);
+      if (hooks.isCancelled?.()) {
+        throw new StemCancelledError();
+      }
     }
     if (typeof Worker === "undefined") {
       throw new Error(
@@ -693,17 +818,25 @@ export async function renderStems(
       );
     }
     hooks.onProgress?.(base, "init", 0);
-    worker = await ensureNeuralWorker(bytes, hooks);
+    await ensureNeuralWorker(model, hooks);
     if (workerBackend) {
       hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
     }
     hooks.onProgress?.(base, "separate", 0);
   }
-  const processor = createWorkerProcessor(hooks, worker);
-  return renderStemsWith(source, processor, {
-    onProgress: (fraction) => {
-      hooks.onProgress?.(base + fraction * (1 - base), "separate", fraction);
-    },
-    isCancelled: hooks.isCancelled,
-  });
+  const processor = createWorkerProcessor(hooks);
+  try {
+    return await renderStemsWith(source, processor, {
+      onProgress: (fraction) => {
+        hooks.onProgress?.(base + fraction * (1 - base), "separate", fraction);
+      },
+      isCancelled: hooks.isCancelled,
+    });
+  } finally {
+    // После трека (в том числе с ошибкой или отменой) отпускаем сессию
+    // ONNX Runtime: её GPU/WASM-память нужна только во время разделения.
+    if (stemWorker) {
+      terminateWorker(new Error("сессия нейросети остановлена"));
+    }
+  }
 }

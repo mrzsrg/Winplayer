@@ -189,15 +189,36 @@ html.deck-zoomed body {
 
 /* ── Окно «винил» ─────────────────────────────────────────────────────── */
 
-/* Полотно проигрывателя (2338×1940) по центру страницы сцены: размер окна
-   не зависит от того, какое окно открыто. */
+/* Два плеера на странице «винил»: в портрете DJ под основным, в альбомной
+   ориентации — рядом (см. медиа-запрос ниже). Каждый слот держит пропорцию
+   полотна 2338×1940, окно заполняет слот целиком. */
+.vinyl-pair {
+  --vinyl-gap: clamp(2px, 1.2vh, 10px);
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--vinyl-gap);
+  padding: 0 2px;
+  box-sizing: border-box;
+}
+
+.vinyl-slot {
+  position: relative;
+  flex: 0 0 auto;
+  height: calc((100% - var(--vinyl-gap)) / 2);
+  width: auto;
+  max-width: 100%;
+  aspect-ratio: 2338 / 1940;
+}
+
+/* Полотно проигрывателя (2338×1940) заполняет свой слот: размер окна не
+   зависит от того, какое окно открыто. */
 .vinyl-window {
   position: absolute;
-  left: 0;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  aspect-ratio: 2338 / 1940;
+  inset: 0;
   isolation: isolate;
   filter: drop-shadow(0 18px 28px rgba(0, 0, 0, 0.5));
   /* Свайп окна ловит сцена; по регуляторам (строуб, громкость) жест идёт
@@ -213,10 +234,10 @@ html.deck-zoomed body {
   will-change: transform;
 }
 
-/* Увеличенное окно «винила» перекрывает табличку и прочие слои экрана,
- * а тень снимаем: фильтрующая родительская прослойка заставляет iOS
- * перерисовывать всё дерево окна на каждом кадре зума. */
-#app.deck-zoomed .vinyl-window {
+/* Увеличенное окно «винила» перекрывает табличку, соседнюю вертушку и
+ * прочие слои экрана, а тень снимаем: фильтрующая родительская прослойка
+ * заставляет iOS перерисовывать всё дерево окна на каждом кадре зума. */
+.vinyl-window.is-zoomed {
   z-index: 2;
   filter: none;
 }
@@ -902,7 +923,8 @@ html.deck-zoomed body {
 /* Дека и винил — только показ: управление плеером через «Свернуть»/«Закрыть».
    Свайп окон при этом работает: жест ловит сама сцена (#stage). */
 #app.sudoku-open #deck,
-#app.sudoku-open #vinyl {
+#app.sudoku-open #vinyl,
+#app.sudoku-open #vinyl-dj {
   pointer-events: none;
 }
 
@@ -1319,7 +1341,8 @@ html.deck-zoomed body {
 }
 
 #app.cards-open #deck,
-#app.cards-open #vinyl {
+#app.cards-open #vinyl,
+#app.cards-open #vinyl-dj {
   pointer-events: none;
 }
 
@@ -1923,6 +1946,170 @@ html.deck-zoomed body {
 
 .cards-trump-big.cards-trump--red {
   color: #e07a6a;
+}
+
+/* ── Альбомная ориентация ────────────────────────────────────────────────
+   Сцена ограничена высотой экрана: дека «Ноты» сохраняет пропорции полотна
+   и центрируется, два винила встают рядом, а игры занимают правую часть
+   рядом с маленькой сценой. */
+@media (orientation: landscape) {
+  #app {
+    gap: 6px;
+    padding: calc(env(safe-area-inset-top, 0px) + 4px) 0
+      calc(env(safe-area-inset-bottom, 0px) + 6px);
+  }
+
+  /* Сцена забирает всю высоту, кроме точек и компактной таблички. */
+  #stage {
+    --stage-w: min(100vw, 1100px);
+    width: var(--stage-w);
+    height: calc(
+      100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) -
+        66px
+    );
+    aspect-ratio: auto;
+  }
+
+  /* Табличка ленты в альбомной — одна невысокая строка, иначе она съедает
+     высоту, ради которой и перестраивается раскладка. */
+  .plate {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    width: min(calc(100% - 28px), 560px);
+    padding: 6px 12px;
+    border-radius: 12px;
+  }
+
+  .plate-head {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  .plate-chevron {
+    display: none;
+  }
+
+  #plate-meta {
+    flex: 0 1 38%;
+    min-width: 0;
+    font-size: 11px;
+  }
+
+  .plate-track {
+    flex: 1 1 90px;
+    min-width: 36px;
+    margin-top: 0;
+  }
+
+  #page-nota {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #deck {
+    position: relative;
+    inset: auto;
+    flex: 0 0 auto;
+    height: 100%;
+    width: auto;
+    max-width: 100%;
+    aspect-ratio: 2564 / 2656;
+  }
+
+  .vinyl-pair {
+    flex-direction: row;
+  }
+
+  .vinyl-pair .vinyl-slot {
+    height: min(100%, calc((var(--stage-w) - 24px) * 0.4148));
+    width: auto;
+    max-width: none;
+  }
+
+  #app.sudoku-open,
+  #app.cards-open {
+    flex-direction: row;
+    align-items: stretch;
+    justify-content: center;
+    gap: 10px;
+    padding: calc(env(safe-area-inset-top, 0px) + 6px)
+      calc(env(safe-area-inset-right, 0px) + 10px)
+      calc(env(safe-area-inset-bottom, 0px) + 6px)
+      calc(env(safe-area-inset-left, 0px) + 10px);
+    overflow: hidden;
+  }
+
+  /* В строке игры точки окон не должны вставать третьей колонкой между
+     сценой и панелью: свайп по сцене продолжает работать. */
+  #app.sudoku-open #window-dots,
+  #app.cards-open #window-dots {
+    display: none;
+  }
+
+  #app.sudoku-open #stage,
+  #app.cards-open #stage {
+    /* Та же ширина, что даёт высота сцены: по ней считаются слоты винила,
+       и в игре две вертушки не вылезают за уменьшенную сцену. */
+    --stage-w: calc(
+      (100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) -
+            12px) *
+        2564 / 2656
+    );
+    width: auto;
+    height: calc(
+      100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) -
+        12px
+    );
+    aspect-ratio: 2564 / 2656;
+    flex: 0 0 auto;
+    align-self: center;
+  }
+
+  #app.sudoku-open #sudoku,
+  #app.cards-open #cards {
+    flex: 1 1 0;
+    width: 0;
+    max-width: 560px;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    overflow-y: auto;
+  }
+
+  #app.sudoku-open #sudoku {
+    gap: 6px;
+  }
+
+  .sk-tbtn {
+    padding: 6px 2px;
+  }
+
+  .pad-key {
+    height: 46px;
+  }
+
+  .sudoku-pad,
+  .sudoku-toolbar,
+  .sudoku-head,
+  .sudoku-status {
+    max-width: 480px;
+  }
+
+  .cards-board {
+    gap: 6px;
+  }
+
+  .cards-body {
+    --cw: clamp(22px, min(11dvh, 4.2vw), 48px);
+  }
+
+  .cards-body--durak {
+    --cw: clamp(24px, min(12dvh, 4.8vw), 54px);
+  }
 }
 
 @media (max-width: 360px) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { undefineModelBatchDimension } from "../src/model-shape";
+import { patchStemModel } from "../src/model-shape";
 
 const enc = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -52,9 +52,9 @@ function valueInfo(name: string, dims: Uint8Array[]): Uint8Array {
   return concat([lenField(1, enc(name)), lenField(2, type)]);
 }
 
-function modelBytes(batchParam: string | null): Uint8Array {
+function modelBytes(batchParam: string | null, frames = 256): Uint8Array {
   const batch = batchParam === null ? dimValue(1) : dimParam(batchParam);
-  const valueDims = [batch, dimValue(4), dimValue(3072), dimValue(256)];
+  const valueDims = [batch, dimValue(4), dimValue(3072), dimValue(frames)];
   const input = valueInfo("input", valueDims);
   const output = valueInfo("output", valueDims);
   const graph = concat([
@@ -110,19 +110,39 @@ function decodeFields(bytes: Uint8Array): DecodedField[] {
   return fields;
 }
 
-function batchDimIsUnnamed(valueInfoBytes: Uint8Array): boolean {
+interface DimInfo {
+  value: number | null;
+  param: string | null;
+}
+
+function decodeDims(valueInfoBytes: Uint8Array): DimInfo[] {
   const type = decodeFields(valueInfoBytes).find((f) => f.number === 2);
   const tensor = type ? decodeFields(type.payload).find((f) => f.number === 1) : undefined;
   const shape = tensor
     ? decodeFields(tensor.payload).find((f) => f.number === 2)
     : undefined;
   const dims = shape ? decodeFields(shape.payload).filter((f) => f.number === 1) : [];
+  return dims.map((dim) => {
+    let value: number | null = null;
+    let param: string | null = null;
+    for (const field of decodeFields(dim.payload)) {
+      if (field.number === 1 && field.wire === 0) {
+        value = readVarint(field.payload, 0)[0];
+      } else if (field.number === 2 && field.wire === 2) {
+        param = new TextDecoder().decode(field.payload);
+      }
+    }
+    return { value, param };
+  });
+}
+
+function batchDimIsUnnamed(valueInfoBytes: Uint8Array): boolean {
+  const dims = decodeDims(valueInfoBytes);
   if (dims.length !== 4) {
     return false;
   }
-  const batchFields = decodeFields(dims[0].payload);
   // У размерности батча не осталось ни dim_value, ни dim_param.
-  return batchFields.length === 0;
+  return dims[0].value === null && dims[0].param === null;
 }
 
 function graphInputsOutputs(bytes: Uint8Array): Uint8Array[] {
@@ -135,10 +155,10 @@ function graphInputsOutputs(bytes: Uint8Array): Uint8Array[] {
     .map((f) => f.payload);
 }
 
-describe("undefineModelBatchDimension", () => {
-  it("убирает имя batch_size у входа и выхода, сохраняя остальные размеры", () => {
-    const source = modelBytes("batch_size");
-    const patched = undefineModelBatchDimension(source);
+describe("patchStemModel", () => {
+  it("убирает имя batch_size и ставит 64 кадра у входа и выхода", () => {
+    const source = modelBytes("batch_size", 256);
+    const patched = patchStemModel(source, 64);
 
     expect(patched.byteLength).toBeLessThan(source.byteLength);
     expect(new TextDecoder().decode(patched)).not.toContain("batch_size");
@@ -152,21 +172,46 @@ describe("undefineModelBatchDimension", () => {
     expect(names).toEqual(["input", "output"]);
     for (const value of values) {
       expect(batchDimIsUnnamed(value)).toBe(true);
+      expect(decodeDims(value)).toEqual([
+        { value: null, param: null },
+        { value: 4, param: null },
+        { value: 3072, param: null },
+        { value: 64, param: null },
+      ]);
     }
   });
 
-  it("не трогает статический батч и возвращает исходные байты", () => {
-    const source = modelBytes(null);
-    const patched = undefineModelBatchDimension(source);
-    expect(patched).toBe(source);
-    expect(patched.byteLength).toBe(source.byteLength);
+  it("сохраняет статический батч и меняет только кадры", () => {
+    const source = modelBytes(null, 256);
+    const patched = patchStemModel(source, 64);
+    expect(patched).not.toBe(source);
+    for (const value of graphInputsOutputs(patched)) {
+      expect(decodeDims(value)).toEqual([
+        { value: 1, param: null },
+        { value: 4, param: null },
+        { value: 3072, param: null },
+        { value: 64, param: null },
+      ]);
+    }
   });
 
   it("сохраняет размерности с другими именами и все внешние поля", () => {
-    const source = modelBytes("other_batch");
-    const patched = undefineModelBatchDimension(source);
-    expect(patched).toBe(source);
-    expect(new TextDecoder().decode(patched)).toContain("other_batch");
-    expect(new TextDecoder().decode(patched)).toContain("mdx");
+    const source = modelBytes("other_batch", 256);
+    const patched = patchStemModel(source, 64);
+    const text = new TextDecoder().decode(patched);
+    expect(text).toContain("other_batch");
+    expect(text).toContain("mdx");
+    for (const value of graphInputsOutputs(patched)) {
+      const dims = decodeDims(value);
+      expect(dims[0]).toEqual({ value: null, param: "other_batch" });
+      expect(dims[3]).toEqual({ value: 64, param: null });
+    }
+  });
+
+  it("требует число кадров, кратное 32", () => {
+    const source = modelBytes("batch_size", 256);
+    expect(() => patchStemModel(source, 0)).toThrow(RangeError);
+    expect(() => patchStemModel(source, 48)).toThrow(RangeError);
+    expect(() => patchStemModel(source, 64.5)).toThrow(RangeError);
   });
 });

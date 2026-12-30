@@ -17,7 +17,8 @@ import { join, relative, resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
-import { undefineModelBatchDimension } from "./src/model-shape";
+import { patchStemModel } from "./src/model-shape";
+import { STEM_FRAMES } from "./src/stem-core";
 
 /** Модель UVR MDX-Net лежит в assets/models (не хранится в Git). */
 const MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
@@ -27,14 +28,15 @@ const SOURCE_MODEL_SHA256 =
   "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
 /**
  * Файл, который уходит в `dist/models`: у размерности батча входа/выхода
- * убрано имя `batch_size` (см. `src/model-shape.ts`), чтобы ONNX Runtime не
- * держал все промежуточные буферы WebGPU живыми до конца `run`.
- * Размер и SHA-256 должны совпадать с `STEM_MODEL_BYTES`/`STEM_MODEL_SHA256`
- * в `src/stem-core.ts`.
+ * убрано имя `batch_size`, а последняя размерность формы равна `STEM_FRAMES`
+ * (64 кадра; см. `src/model-shape.ts`) — иначе ONNX Runtime держит все
+ * промежуточные буферы WebGPU живыми до конца `run`, а полные 256 кадров
+ * дают пик ~0,65 ГБ. Размер и SHA-256 должны совпадать с
+ * `STEM_MODEL_BYTES`/`STEM_MODEL_SHA256` в `src/stem-core.ts`.
  */
-const MODEL_BYTES = 66_762_466;
+const MODEL_BYTES = 66_762_464;
 const MODEL_SHA256 =
-  "cb4e79e285d37c1dcb500fa05906b426365960853bdeff5cb5199496fe8e85ac";
+  "34a4111bcddc5605eb50897aeb3c3b8c2ae476c8a6b9c9a009caae858297e5dc";
 
 function preparePatchedModel(source: Uint8Array): Buffer {
   if (source.byteLength !== SOURCE_MODEL_BYTES) {
@@ -48,7 +50,7 @@ function preparePatchedModel(source: Uint8Array): Buffer {
       `[nota] модель ${MODEL_FILE} повреждена: SHA-256 ${sourceDigest}`,
     );
   }
-  const patched = undefineModelBatchDimension(source);
+  const patched = patchStemModel(source, STEM_FRAMES);
   if (patched.byteLength !== MODEL_BYTES) {
     throw new Error(
       `[nota] преобразованная модель ${MODEL_FILE}: ${patched.byteLength} байт вместо ${MODEL_BYTES}`,
@@ -194,7 +196,7 @@ function neuralAssets(): Plugin {
         await copyFile(source, join(ortDir, name));
       }
       console.log(
-        `[nota] нейросеть: ${MODEL_FILE} (${(MODEL_BYTES / 1048576).toFixed(1)} МиБ) и ONNX Runtime ${ortVersion}`,
+        `[nota] нейросеть: ${MODEL_FILE} (${(MODEL_BYTES / 1048576).toFixed(1)} МиБ, ${STEM_FRAMES} кадров) и ONNX Runtime ${ortVersion}`,
       );
     },
   };

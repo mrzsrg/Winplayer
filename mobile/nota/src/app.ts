@@ -17,6 +17,7 @@ import {
 } from "./deck";
 import {
   buildVinyl,
+  vinylDjLayout,
   vinylImageSources,
   type VinylAction,
   type VinylRefs,
@@ -27,7 +28,9 @@ import {
   VINYL_SEEK_HOLD_REPEAT_MS,
   VINYL_SEEK_SPEED_FACTOR,
   VINYL_SEEK_TIMELINE_SPEED,
+  VinylDjMechanics,
   VinylMechanics,
+  vinylDjRateStep,
   vinylPrevTarget,
   vinylScratchRateStep,
   type VinylPlayback,
@@ -141,6 +144,8 @@ interface Settings {
   speed19: boolean;
   /** Общая громкость: бегунок «винила» управляет и «нотой». */
   volume: number;
+  /** Громкость DJ-«вжуха»: отдельный бегунок DJ-вертушки. */
+  djVolume: number;
 }
 
 /** Подготовленные стемы текущего трека: Blob-ы для сохранения и их
@@ -202,6 +207,18 @@ interface VinylScratchState {
   lastTickPosition: number;
 }
 
+/** Ручное вращение DJ-пластинки («вжух»): у второго плеера нет позиции
+ * трека — только угол диска и зацикленный сэмпл трения. Паритет:
+ * `VinylDjScratch` в `crates/wp-app/src/vinyl.rs`. */
+interface VinylDjScratchState {
+  lastAngle: number;
+  accumulated: number;
+  discAngle: number;
+  rate: number;
+  lastTick: number;
+  lastTickAngle: number;
+}
+
 export class NotaApp {
   private readonly state = new NotaState();
   private readonly engine = new AudioEngine();
@@ -209,6 +226,12 @@ export class NotaApp {
   /** Окно «винил»: DOM-раскладка и ссылки на кнопки. */
   private vinylRefs!: VinylRefs;
   private readonly vinylMech = new VinylMechanics();
+  /** Второе DJ-окно винила: отдельная механика и «вжух» без позиции трека. */
+  private vinylDjRefs!: VinylRefs;
+  private readonly vinylDjMech = new VinylDjMechanics();
+  private vinylDjScratch: VinylDjScratchState | null = null;
+  /** Громкость DJ-«вжуха» (0..1); общий бегунок основного винила её не трогает. */
+  private djVolume = 0.7;
   /** Карусель окон: свайп «нота» ↔ «винил». */
   private carousel!: WindowCarousel;
   private activeWindow: "nota" | "vinyl" = "nota";
@@ -267,6 +290,8 @@ export class NotaApp {
   private pinch: PinchZoom | null = null;
   /** Щипок окна «винил»: отдельный от деки «Ноты». */
   private vinylPinch: PinchZoom | null = null;
+  /** Щипок DJ-вертушки: свой экземпляр с фильтром по зоне #vinyl-dj. */
+  private vinylDjPinch: PinchZoom | null = null;
   private pendingBackup: { blob: Blob; name: string } | null = null;
   /** Запись запускается или сохраняется: защищает от повторных нажатий REC. */
   private recordStarting = false;
@@ -570,6 +595,26 @@ export class NotaApp {
       onScratchMove: (angle) => this.onVinylScratchMove(angle),
       onScratchEnd: () => this.onVinylScratchEnd(true),
     });
+    // Второе DJ-окно винила: своя раскладка и спрайты, общий транспорт и
+    // строуб, но независимые громкость «вжуха» и угол диска.
+    this.vinylDjRefs = buildVinyl(
+      must("vinyl-dj"),
+      {
+        onAction: (action) => this.onVinylAction(action),
+        onButtonSound: () => {
+          this.engine.unlock();
+          this.engine.playEffect("vinyl_btn");
+        },
+        onSeekHold: (action, active) => this.onVinylSeekHold(action, active),
+        onPitch: (level, live) => this.onVinylPitch(level, live),
+        onVolume: (level, live) => this.onVinylDjVolume(level, live),
+        getPitchLevel: () => this.vinylDjMech.pitchLevel,
+        onScratchBegin: (angle) => this.onVinylDjScratchBegin(angle),
+        onScratchMove: (angle) => this.onVinylDjScratchMove(angle),
+        onScratchEnd: () => this.onVinylDjScratchEnd(),
+      },
+      { layout: vinylDjLayout, kind: "dj" },
+    );
     this.carousel = new WindowCarousel(
       must("stage"),
       must("stage-track"),
@@ -581,7 +626,8 @@ export class NotaApp {
         // панораму, а не переключает окна.
         locked: () =>
           (this.pinch?.scale ?? 1) > 1.0001 ||
-          (this.vinylPinch?.scale ?? 1) > 1.0001,
+          (this.vinylPinch?.scale ?? 1) > 1.0001 ||
+          (this.vinylDjPinch?.scale ?? 1) > 1.0001,
       },
     );
     must("dot-nota").addEventListener("click", () =>
@@ -591,6 +637,7 @@ export class NotaApp {
       this.carousel.show(1, "dots"),
     );
     this.restoreSettings();
+    this.engine.setDjVolume(this.djVolume);
     this.engine.setRecordLevels(this.state.recordLevels);
     this.bindUi();
     this.bindButtons();
@@ -606,18 +653,51 @@ export class NotaApp {
     const gameClosed = () =>
       !this.appEl.classList.contains("sudoku-open") &&
       !this.appEl.classList.contains("cards-open");
+    const within = (target: EventTarget | null, selector: string): boolean => {
+      const element =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      return Boolean(element?.closest(selector));
+    };
+    const mainVinylZoomed = () =>
+      (this.vinylPinch?.scale ?? 1) > 1.0001;
+    const djVinylZoomed = () =>
+      (this.vinylDjPinch?.scale ?? 1) > 1.0001;
     this.pinch = attachPinchZoom(this.appEl, this.deck, {
       enabled: () => this.activeWindow === "nota" && gameClosed(),
     });
+    // Основной и DJ-винил живут на одной странице: фильтр по зоне не даёт
+    // щипку одного плеера одновременно масштабировать соседний.
     this.vinylPinch = attachPinchZoom(this.appEl, this.vinylRefs.root, {
-      enabled: () => this.activeWindow === "vinyl" && gameClosed(),
+      enabled: () =>
+        this.activeWindow === "vinyl" && gameClosed() && !djVinylZoomed(),
+      match: (target) => within(target, "#vinyl"),
+      onActive: (active) =>
+        this.vinylRefs.window.classList.toggle("is-zoomed", active),
+    });
+    this.vinylDjPinch = attachPinchZoom(this.appEl, this.vinylDjRefs.root, {
+      enabled: () =>
+        this.activeWindow === "vinyl" && gameClosed() && !mainVinylZoomed(),
+      match: (target) => within(target, "#vinyl-dj"),
+      onActive: (active) =>
+        this.vinylDjRefs.window.classList.toggle("is-zoomed", active),
     });
     this.resize();
     window.addEventListener("resize", () => this.resize());
     window.addEventListener("orientationchange", () =>
       window.setTimeout(() => this.resize(), 120),
     );
-    new ResizeObserver(() => this.resize()).observe(this.deck);
+    const observer = new ResizeObserver(() => this.resize());
+    for (const element of [
+      this.deck,
+      this.vinylRefs.root,
+      this.vinylDjRefs.root,
+    ]) {
+      observer.observe(element);
+    }
     document.addEventListener("visibilitychange", () => {
       this.lastFrame = 0;
       // iOS часто убивает приложение в фоне: журнал отмечает границу, и
@@ -827,6 +907,10 @@ export class NotaApp {
       if (typeof settings.volume === "number") {
         this.engine.setVolume(settings.volume);
       }
+      if (typeof settings.djVolume === "number") {
+        this.djVolume = clamp(settings.djVolume, 0, 1);
+        this.engine.setDjVolume(this.djVolume);
+      }
     } catch {
       // Битые настройки не должны мешать запуску.
     }
@@ -839,6 +923,7 @@ export class NotaApp {
       noiseLevel: this.state.noiseLevel,
       speed19: this.state.speed19,
       volume: this.engine.volume,
+      djVolume: this.djVolume,
     };
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -1422,6 +1507,7 @@ export class NotaApp {
     // заняла бы половину экрана судоку.
     this.pinch?.reset();
     this.vinylPinch?.reset();
+    this.vinylDjPinch?.reset();
     this.cards?.minimize();
     if (!this.sudoku) {
       this.sudoku = new SudokuUI(this.appEl);
@@ -1433,6 +1519,7 @@ export class NotaApp {
   private openCards(): void {
     this.pinch?.reset();
     this.vinylPinch?.reset();
+    this.vinylDjPinch?.reset();
     this.sudoku?.minimize();
     if (!this.cards) {
       this.cards = new CardsUI(this.appEl);
@@ -1650,6 +1737,7 @@ export class NotaApp {
       diagLog("info", "окно: винил");
     } else {
       this.vinylPinch?.reset();
+      this.vinylDjPinch?.reset();
       this.engine.setVinylMode(false);
       if (this.vinylPendingStart) {
         // Окно закрыли, а запуск запрошен: звук начинается сразу.
@@ -1688,6 +1776,15 @@ export class NotaApp {
     if (snap) {
       mech.snap(this.vinylPlayback());
     }
+    const dj = this.vinylDjMech;
+    dj.hasTracks = this.state.hasTracks;
+    if (snap) {
+      dj.powerOn = this.state.powerOn;
+      dj.snap();
+    } else {
+      // Тонарм и защёлка DJ следуют питанию мгновенно (как в Windows).
+      dj.setPower(this.state.powerOn);
+    }
   }
 
   /** Название на этикетке: как в Windows-версии, пусто пока трек не
@@ -1710,6 +1807,14 @@ export class NotaApp {
     });
     this.vinylRefs.setVolume(this.engine.volume);
     this.vinylRefs.paint(this.vinylMech);
+    this.vinylDjRefs.setTitle(this.vinylTitle());
+    this.vinylDjRefs.update({
+      powerOn: this.state.powerOn,
+      playing: this.isPlaying(),
+      hasTracks: this.state.hasTracks,
+    });
+    this.vinylDjRefs.setVolume(this.djVolume);
+    this.vinylDjRefs.paint(this.vinylDjMech);
   }
 
   /** Кнопки панели «винила»: питание, перемотка и стоп — общий транспорт
@@ -1876,6 +1981,7 @@ export class NotaApp {
     if (
       this.rewind !== null ||
       this.vinylScratch !== null ||
+      this.vinylDjScratch !== null ||
       !this.state.powerOn ||
       this.state.recording ||
       this.state.transport !== "play" ||
@@ -2106,6 +2212,95 @@ export class NotaApp {
     }
   }
 
+  // ── DJ-«вжух»: ручное вращение второго диска ──────────────────────────
+
+  /** Палец берёт DJ-пластинку: угол диска идёт за рукой, звучит отдельный
+   * сэмпл «вжуха», позиция и скорость основного трека не меняются.
+   * Паритет: `start_vinyl_dj_scratch` в `crates/wp-app/src/vinyl.rs`. */
+  private onVinylDjScratchBegin(angle: number): boolean {
+    if (
+      this.vinylDjScratch !== null ||
+      !this.state.powerOn ||
+      !this.vinylDjMech.hasTracks ||
+      this.tracks.length === 0 ||
+      !this.vinylDjMech.tonearmOnRecord()
+    ) {
+      return false;
+    }
+    if (!this.vinylDjMech.scratchBegin()) {
+      return false;
+    }
+    const now = performance.now();
+    this.vinylDjScratch = {
+      lastAngle: angle,
+      accumulated: 0,
+      discAngle: this.vinylDjMech.angle,
+      rate: 0,
+      lastTick: now,
+      lastTickAngle: 0,
+    };
+    this.engine.unlock();
+    this.engine.setDjScratch(true);
+    this.kick();
+    return true;
+  }
+
+  /** Движение руки на DJ-диске: накопленный поворот ставит диск под углом. */
+  private onVinylDjScratchMove(angle: number): void {
+    const scratch = this.vinylDjScratch;
+    if (scratch === null) {
+      return;
+    }
+    let delta = angle - scratch.lastAngle;
+    if (delta > Math.PI) {
+      delta -= 2 * Math.PI;
+    } else if (delta < -Math.PI) {
+      delta += 2 * Math.PI;
+    }
+    scratch.accumulated += delta;
+    scratch.lastAngle = angle;
+    if (this.vinylDjMech.scratchSet(scratch.discAngle + scratch.accumulated)) {
+      this.vinylDjRefs.paint(this.vinylDjMech);
+    }
+    this.kick();
+  }
+
+  /** Отпускание DJ-пластинки: «вжух» коротко затухает, диск остаётся под
+   * последним углом (мотора у DJ-вертушки нет). */
+  private onVinylDjScratchEnd(): void {
+    if (this.vinylDjScratch === null) {
+      return;
+    }
+    this.vinylDjScratch = null;
+    this.vinylDjMech.scratchEnd();
+    this.engine.setDjScratch(false);
+    this.kick();
+  }
+
+  /** Тик DJ-скретча (из кадра): скорость руки ведёт громкость и тон «вжуха»;
+   * потеря питания/трека/иглы отпускает пластинку. */
+  private tickVinylDjScratch(now: number): void {
+    const scratch = this.vinylDjScratch;
+    if (scratch === null) {
+      return;
+    }
+    const healthy =
+      this.state.powerOn &&
+      this.vinylDjMech.hasTracks &&
+      this.tracks.length > 0 &&
+      this.vinylDjMech.tonearmOnRecord();
+    if (!healthy) {
+      this.onVinylDjScratchEnd();
+      return;
+    }
+    const dt = Math.min(0.05, Math.max(0, (now - scratch.lastTick) / 1000));
+    const delta = scratch.accumulated - scratch.lastTickAngle;
+    scratch.lastTick = now;
+    scratch.lastTickAngle = scratch.accumulated;
+    scratch.rate = vinylDjRateStep(scratch.rate, delta, dt);
+    this.engine.setDjScratchRate(scratch.rate);
+  }
+
   /** Перемотка ленты защёлкой «Ноты» (prev/next — `nota_rewind`): звук
    * останавливается, слышен шум перемотки, лента едет в 16 раз быстрее. */
   private beginRewind(direction: 1 | -1): void {
@@ -2136,10 +2331,13 @@ export class NotaApp {
     }
   }
 
-  /** Ручка строуба: темп диска и звука (±8 %). */
+  /** Ручка строуба: одна на обе вертушки — темп диска и звука (±8 %). */
   private onVinylPitch(level: number, live: boolean): void {
     const value = clamp(level, 0, 1);
+    // Ручка строуба общая для основного и DJ-винила: соседнее окно тоже
+    // поворачивает свою ручку (паритет с sync в Windows).
     this.vinylMech.pitchLevel = value;
+    this.vinylDjMech.pitchLevel = value;
     const factor = this.vinylMech.pitchFactor();
     if (this.activeWindow === "vinyl") {
       this.engine.setPitch(factor);
@@ -2148,13 +2346,25 @@ export class NotaApp {
       diagLog("info", "винил: темп", { pitch: Number(factor.toFixed(3)) });
     }
     this.vinylRefs?.paint(this.vinylMech);
+    this.vinylDjRefs?.paint(this.vinylDjMech);
   }
 
-  /** Бегунок громкости: одна громкость на оба плеера. */
+  /** Бегунок громкости основного винила: общая громкость трека и «Ноты». */
   private onVinylVolume(level: number, live: boolean): void {
     const value = clamp(level, 0, 1);
     this.engine.setVolume(value);
     this.vinylRefs?.setVolume(value);
+    if (!live) {
+      this.saveSettings();
+    }
+  }
+
+  /** Бегунок DJ-винила: только громкость «вжуха», независимая от трека. */
+  private onVinylDjVolume(level: number, live: boolean): void {
+    const value = clamp(level, 0, 1);
+    this.djVolume = value;
+    this.engine.setDjVolume(value);
+    this.vinylDjRefs?.setVolume(value);
     if (!live) {
       this.saveSettings();
     }
@@ -3037,6 +3247,7 @@ export class NotaApp {
     // Скретч «винила»: досылка позиции в аудиодвижок, столл и проверка
     // предусловий захвата (см. `tickVinylScratch`).
     this.tickVinylScratch(time);
+    this.tickVinylDjScratch(time);
 
     // Винил: пластинка и тонарм живут, пока открыто их окно; запрошенный
     // запуск стартует с касания иглы.
@@ -3045,6 +3256,10 @@ export class NotaApp {
       this.vinylMech.setSeek(this.rewind ? this.rewind.dir : 0);
       vinylMoving = this.vinylMech.advance(dt, this.vinylPlayback());
       this.vinylRefs.paint(this.vinylMech);
+      // DJ-вертушка: мотор её диск не крутит (только рука), а тонарм и
+      // защёлка следуют питанию мгновенно.
+      this.vinylDjMech.advance();
+      this.vinylDjRefs.paint(this.vinylDjMech);
       this.pumpVinylPendingStart();
     }
 
@@ -3091,7 +3306,8 @@ export class NotaApp {
       this.vinylPendingStart ||
       // Скретч: кадр нужен тику досылки позиции, даже когда диск в руке и
       // механика ничего не двигается.
-      this.vinylScratch !== null
+      this.vinylScratch !== null ||
+      this.vinylDjScratch !== null
     ) {
       this.raf = requestAnimationFrame(this.frame);
     } else {
@@ -3394,6 +3610,7 @@ export class NotaApp {
     this.scale = this.deck.clientWidth / layout.design[0];
     this.paintCounter();
     this.vinylRefs?.resize();
+    this.vinylDjRefs?.resize();
     // Лента окон держит сдвиг в пикселях: после поворота экрана или ресайза
     // старый сдвиг показывал половину соседнего окна — как будто окно
     // сменилось само.
@@ -3404,6 +3621,7 @@ export class NotaApp {
     const sources = [
       ...deckImageSources(this.refs),
       ...vinylImageSources(this.vinylRefs),
+      ...vinylImageSources(this.vinylDjRefs),
     ];
     await Promise.race([
       Promise.all(

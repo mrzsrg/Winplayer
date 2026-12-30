@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  attachPinchZoom,
   clampPanToViewport,
   clampZoomToViewport,
   PAN_THRESHOLD,
@@ -312,5 +313,253 @@ describe("panState", () => {
     // Иначе кнопка под пальцем не нажималась бы вовсе на увеличенной деке.
     expect(PAN_THRESHOLD).toBeGreaterThan(0);
     expect(PAN_THRESHOLD).toBeLessThan(16);
+  });
+});
+
+class FakeClassList {
+  private readonly names = new Set<string>();
+
+  add(name: string): void {
+    this.names.add(name);
+  }
+
+  remove(name: string): void {
+    this.names.delete(name);
+  }
+
+  contains(name: string): boolean {
+    return this.names.has(name);
+  }
+
+  toggle(name: string, force?: boolean): boolean {
+    const on = force ?? !this.names.has(name);
+    if (on) {
+      this.names.add(name);
+    } else {
+      this.names.delete(name);
+    }
+    return on;
+  }
+}
+
+class FakeNode {
+  readonly classList = new FakeClassList();
+  readonly listeners = new Map<string, Array<(event: TouchEvent) => void>>();
+  readonly style: { transform?: string } = {};
+
+  addEventListener(type: string, handler: (event: TouchEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(handler);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(
+    type: string,
+    handler: (event: TouchEvent) => void,
+  ): void {
+    const list = this.listeners.get(type);
+    if (list) {
+      this.listeners.set(
+        type,
+        list.filter((item) => item !== handler),
+      );
+    }
+  }
+
+  emit(type: string, event: TouchEvent): void {
+    for (const handler of this.listeners.get(type) ?? []) {
+      handler(event);
+    }
+  }
+
+  getBoundingClientRect(): DOMRect {
+    return {
+      left: 10,
+      top: 20,
+      width: 360,
+      height: 180,
+      right: 370,
+      bottom: 200,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    } as DOMRect;
+  }
+}
+
+function touch(
+  id: number,
+  x: number,
+  y: number,
+  target: FakeNode,
+): Touch {
+  return {
+    identifier: id,
+    clientX: x,
+    clientY: y,
+    target: target as unknown as EventTarget,
+  } as Touch;
+}
+
+function touchEvent(items: Touch[], preventDefault = vi.fn()): TouchEvent {
+  return {
+    touches: items as unknown as TouchList,
+    target: items[0]?.target ?? null,
+    preventDefault,
+  } as unknown as TouchEvent;
+}
+
+function pinchRig() {
+  const host = new FakeNode();
+  const documentElement = new FakeNode() as FakeNode & {
+    clientWidth: number;
+    clientHeight: number;
+  };
+  documentElement.clientWidth = 844;
+  documentElement.clientHeight = 390;
+  vi.stubGlobal("document", { documentElement });
+  vi.stubGlobal("window", {
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    setTimeout: () => 0,
+  });
+  vi.stubGlobal("Element", class {});
+  let nextFrame = 1;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    const id = nextFrame++;
+    frames.set(id, cb);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+    frames.delete(id);
+  });
+  const flush = (): void => {
+    const pending = [...frames.entries()];
+    frames.clear();
+    for (const [, cb] of pending) {
+      cb(0);
+    }
+  };
+  return {
+    host,
+    documentElement,
+    flush,
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("attachPinchZoom: независимые зоны на одном host", () => {
+  it("щипок в своём плеере не трогает соседний, onActive ведёт is-zoomed", () => {
+    const { host, documentElement, flush } = pinchRig();
+    const mainWindow = new FakeNode();
+    const djWindow = new FakeNode();
+    const mainRoot = new FakeNode();
+    const djRoot = new FakeNode();
+    const mainActive: boolean[] = [];
+    const djActive: boolean[] = [];
+    const main = attachPinchZoom(
+      host as unknown as HTMLElement,
+      mainRoot as unknown as HTMLElement,
+      {
+        match: (target) => target === (mainWindow as unknown as EventTarget),
+        onActive: (active) => {
+          mainActive.push(active);
+          mainRoot.classList.toggle("is-zoomed", active);
+        },
+      },
+    );
+    const dj = attachPinchZoom(
+      host as unknown as HTMLElement,
+      djRoot as unknown as HTMLElement,
+      {
+        match: (target) => target === (djWindow as unknown as EventTarget),
+        onActive: (active) => {
+          djActive.push(active);
+          djRoot.classList.toggle("is-zoomed", active);
+        },
+      },
+    );
+
+    host.emit(
+      "touchstart",
+      touchEvent([
+        touch(1, 400, 100, mainWindow),
+        touch(2, 500, 100, mainWindow),
+      ]),
+    );
+    host.emit(
+      "touchmove",
+      touchEvent([
+        touch(1, 350, 100, mainWindow),
+        touch(2, 550, 100, mainWindow),
+      ]),
+    );
+    flush();
+
+    expect(mainRoot.style.transform).toContain("scale(2)");
+    expect(djRoot.style.transform ?? "").toBe("");
+    expect(mainActive).toEqual([true]);
+    expect(djActive).toEqual([]);
+    expect(mainRoot.classList.contains("is-zoomed")).toBe(true);
+    expect(djRoot.classList.contains("is-zoomed")).toBe(false);
+    expect(host.classList.contains("deck-zoomed")).toBe(true);
+    expect(documentElement.classList.contains("deck-zoomed")).toBe(true);
+
+    host.emit("touchend", touchEvent([]));
+    main.reset();
+    expect(mainRoot.style.transform).toBe("");
+    expect(mainRoot.classList.contains("is-zoomed")).toBe(false);
+    expect(mainActive).toEqual([true, false]);
+    expect(host.classList.contains("deck-zoomed")).toBe(false);
+    expect(documentElement.classList.contains("deck-zoomed")).toBe(false);
+    expect(main.scale).toBe(1);
+    main.destroy();
+    dj.destroy();
+  });
+
+  it("пальцы в разных зонах не запускают щипок ни в одной", () => {
+    const { host, flush } = pinchRig();
+    const mainWindow = new FakeNode();
+    const djWindow = new FakeNode();
+    const mainRoot = new FakeNode();
+    const djRoot = new FakeNode();
+    const match = (zone: FakeNode) => (target: EventTarget | null) =>
+      target === (zone as unknown as EventTarget);
+    const main = attachPinchZoom(
+      host as unknown as HTMLElement,
+      mainRoot as unknown as HTMLElement,
+      { match: match(mainWindow) },
+    );
+    const dj = attachPinchZoom(
+      host as unknown as HTMLElement,
+      djRoot as unknown as HTMLElement,
+      { match: match(djWindow) },
+    );
+
+    host.emit(
+      "touchstart",
+      touchEvent([
+        touch(1, 400, 100, mainWindow),
+        touch(2, 500, 100, djWindow),
+      ]),
+    );
+    host.emit(
+      "touchmove",
+      touchEvent([
+        touch(1, 350, 100, mainWindow),
+        touch(2, 550, 100, djWindow),
+      ]),
+    );
+    flush();
+
+    expect(mainRoot.style.transform ?? "").toBe("");
+    expect(djRoot.style.transform ?? "").toBe("");
+    expect(host.classList.contains("deck-zoomed")).toBe(false);
+    main.destroy();
+    dj.destroy();
   });
 });

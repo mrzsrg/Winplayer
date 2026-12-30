@@ -131,17 +131,20 @@ async function initSession(
         executionProviders: [
           {
             name: "webgpu",
-            // Буферы активаций освобождаются в конце каждого куска, а не
-            // копятся между запусками (по умолчанию — bucket-кэш).
-            storageBufferCacheMode: "lazyRelease",
-            defaultBufferCacheMode: "lazyRelease",
+            // Без кэша буферов: промежуточные буферы уничтожаются сразу после
+            // использования, а не живут до конца `run` или до следующего
+            // запуска (по умолчанию — bucket-кэш). На стенде Edge с 64-кадровой
+            // моделью это даёт пик GPU-буферов ~0,17 ГБ вместо ~0,65 ГБ с
+            // `lazyRelease` и ~1,35 ГБ со статическим батчем.
+            storageBufferCacheMode: "disabled",
+            defaultBufferCacheMode: "disabled",
           },
         ],
         // По одной отправке в очередь: ORT успевает освобождать буферы
         // предыдущих узлов, не дожидаясь конца всего графа. Вместе с
-        // безымянной размерностью батча в модели это снижает пик
-        // GPU-буферов с ~1,35–1,74 ГБ до ~0,65 ГБ (лимит вкладки iOS
-        // меньше 2 ГБ, без этого iPhone убивает PWA на первом инференсе).
+        // безымянной размерностью батча и 64 кадрами в модели это снижает
+        // пик GPU-буферов до ~0,17 ГБ (лимит вкладки iOS меньше 2 ГБ, без
+        // этого iPhone убивает PWA на первом инференсе).
         extra: {
           ep: { webgpuexecutionprovider: { maxNumPendingDispatches: "1" } },
         },
@@ -196,6 +199,9 @@ scope.onmessage = (event: MessageEvent) => {
           message.model,
           message.wasmBase,
         );
+        // Модель уже скопирована в WASM/WebGPU внутри сессии; отпускаем
+        // 64-мегабайтный буфер, чтобы он не висел в Worker'е до конца жизни.
+        message.model = new Uint8Array(0);
         scope.postMessage({ type: "ready", backend, runtime });
       } catch (error) {
         console.error("stems worker init", error);

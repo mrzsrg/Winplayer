@@ -147,6 +147,7 @@ class FakeDynamicsCompressorNode extends FakeNode {
 
 class FakeBufferSourceNode extends FakeNode {
   buffer: AudioBuffer | null = null;
+  loop = false;
   playbackRate = new FakeParam();
   onended: (() => void) | null = null;
   started: { when: number; offset: number } | null = null;
@@ -1531,6 +1532,165 @@ describe("iOS: скретч «винила» переменной скорост
     expect(context.bufferSources).toHaveLength(0);
     expect(foreground(engine).playbackRate).toBe(1);
     expect(foreground(engine).currentTime).toBeCloseTo(8, 10);
+  });
+});
+
+describe("DJ-«вжух»: отдельный голос мимо общей громкости", () => {
+  it("звучит в обход громкости трека, скорость и громкость независимы", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    const buffer = { duration: 1.5 } as AudioBuffer;
+    context.decodeHandler = async () => buffer;
+    // Гейн создаётся в unlock четвертым: left, right, master, dj.
+    const djGain = context.gains[3];
+    expect(djGain.connections.map((link) => link.destination)).toContain(
+      context.destination,
+    );
+    expect(djGain.connections.map((link) => link.destination)).not.toContain(
+      context.gains[2],
+    );
+    expect(engine.djVolume).toBeCloseTo(0.7, 10);
+
+    // Общая громкость трека на нуле — DJ-«вжух» от неё не зависит.
+    engine.setVolume(0);
+    expect(engine.volume).toBe(0);
+    engine.setDjScratch(true);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    const source = context.bufferSources[0];
+    expect(source.buffer).toBe(buffer);
+    expect(source.loop).toBe(true);
+    expect(source.started).toEqual({ when: 0, offset: 0 });
+    expect(source.connections[0].destination).toBe(djGain);
+    // До первой команды скорости сэмпл стоит и молчит.
+    expect(source.playbackRate.value).toBe(0);
+    expect(djGain.gain.value).toBe(0);
+
+    // Скорость руки ведёт и тон, и громкость (не громче 1×).
+    engine.setDjScratchRate(2);
+    expect(source.playbackRate.value).toBeCloseTo(2, 10);
+    expect(djGain.gain.value).toBeCloseTo(0.7, 10);
+    engine.setDjScratchRate(0.5);
+    expect(source.playbackRate.value).toBeCloseTo(0.5, 10);
+    expect(djGain.gain.value).toBeCloseTo(0.35, 10);
+
+    // Разворот руки читается назад (если WebKit умеет отрицательный rate).
+    engine.setDjScratchRate(-2);
+    expect(source.playbackRate.value).toBeCloseTo(-2, 10);
+    expect(djGain.gain.value).toBeCloseTo(0.7, 10);
+
+    // Громкость DJ своя: бегунок трека её не меняет.
+    engine.setDjVolume(0.25);
+    expect(engine.volume).toBe(0);
+    expect(engine.djVolume).toBeCloseTo(0.25, 10);
+    expect(djGain.gain.value).toBeCloseTo(0.25, 10);
+    engine.setVolume(0.9);
+    expect(djGain.gain.value).toBeCloseTo(0.25, 10);
+    expect(engine.volume).toBeCloseTo(0.9, 10);
+    engine.setDjVolume(7);
+    expect(engine.djVolume).toBe(1);
+    engine.setDjVolume(0.25);
+
+    // Предел скорости ±8 и защита от нечислового значения.
+    engine.setDjScratchRate(100);
+    expect(source.playbackRate.value).toBeCloseTo(8, 10);
+    expect(djGain.gain.value).toBeCloseTo(0.25, 10);
+    engine.setDjScratchRate(Number.NaN);
+    expect(source.playbackRate.value).toBe(0);
+    expect(djGain.gain.value).toBe(0);
+
+    // Отпускание: короткий хвост и стоп источника, команды скорости больше
+    // не действуют.
+    engine.setDjScratchRate(1);
+    engine.setDjScratch(false);
+    expect(source.stopped).toBe(true);
+    expect(djGain.gain.value).toBe(0);
+    engine.setDjScratchRate(3);
+    expect(source.playbackRate.value).toBe(0);
+
+    // Следующий захват запускает новый зацикленный источник из кэша.
+    engine.setDjScratch(true);
+    expect(context.bufferSources).toHaveLength(2);
+    expect(context.bufferSources[1].loop).toBe(true);
+  });
+
+  it("ждёт декодер и запоминает скорость до старта источника", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let releaseDecode!: (buffer: AudioBuffer) => void;
+    context.decodeHandler = () =>
+      new Promise<AudioBuffer>((resolve) => {
+        releaseDecode = resolve;
+      });
+    engine.setDjVolume(0.5);
+    engine.setDjScratch(true);
+    engine.setDjScratchRate(3);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(0);
+
+    releaseDecode({ duration: 1 } as AudioBuffer);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    const source = context.bufferSources[0];
+    expect(source.playbackRate.value).toBeCloseTo(3, 10);
+    expect(context.gains[3].gain.value).toBeCloseTo(0.5, 10);
+  });
+
+  it("на старом WebKit захват сразу назад стартует источник на нуле", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.playbackRateMin = 0;
+    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
+    engine.setDjScratch(true);
+    engine.setDjScratchRate(-3);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    expect(context.bufferSources[0].playbackRate.value).toBe(0);
+    expect(context.gains[3].gain.value).toBe(0);
+  });
+
+  it("без обратной скорости в WebKit назад молчит; пауза глушит «вжух»", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.playbackRateMin = 0;
+    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
+    engine.setDjScratch(true);
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    const source = context.bufferSources[0];
+    engine.setDjScratchRate(-2);
+    expect(source.playbackRate.value).toBe(0);
+    expect(context.gains[3].gain.value).toBe(0);
+
+    engine.setDjScratchRate(1);
+    expect(source.playbackRate.value).toBeCloseTo(1, 10);
+    expect(context.gains[3].gain.value).toBeCloseTo(0.7, 10);
+    engine.pause();
+    expect(source.stopped).toBe(true);
+    expect(context.gains[3].gain.value).toBe(0);
+    expect(engine.djVolume).toBeCloseTo(0.7, 10);
+  });
+
+  it("захват до unlock подхватывается, когда граф создан", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.setDjScratch(true);
+    engine.setDjScratchRate(2);
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
+    await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(1);
+    expect(context.bufferSources[0].playbackRate.value).toBeCloseTo(2, 10);
+    expect(context.gains[3].gain.value).toBeCloseTo(0.7, 10);
   });
 });
 
