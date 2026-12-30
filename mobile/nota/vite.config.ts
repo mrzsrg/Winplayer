@@ -24,14 +24,20 @@ const MODEL_SHA256 =
   "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
 
 /**
- * Файлы ONNX Runtime Web для сборки `onnxruntime-web/all` (WebGPU+WASM).
- * JS-обвязка попадает в бандл Worker'а из node_modules, а WASM и его
- * загрузчик копируются в `dist/ort-<версия>/` и раздаются тем же origin,
- * чтобы приложение работало офлайн без CDN.
+ * Файлы ONNX Runtime Web для двух сборок Worker'а:
+ * - `onnxruntime-web/jspi` (нативный WebGPU EP без Asyncify — Safari 27+/
+ *   iOS 27+, Chrome/Edge 137+, Firefox 153+);
+ * - `onnxruntime-web/wasm` (обычный WASM без Asyncify — запасной путь).
+ * JSEP-сборка (`/all`) не используется: на WebKit/iOS её OMG JIT раздувает
+ * память и убивает вкладку. JS-обвязка попадает в бандл Worker'а из
+ * node_modules, а WASM и его загрузчик копируются в `dist/ort-<версия>/`
+ * и раздаются тем же origin, чтобы приложение работало офлайн без CDN.
  */
 const ORT_FILES: Record<string, string> = {
-  "ort-wasm-simd-threaded.jsep.wasm": "application/wasm",
-  "ort-wasm-simd-threaded.jsep.mjs": "text/javascript; charset=utf-8",
+  "ort-wasm-simd-threaded.jspi.wasm": "application/wasm",
+  "ort-wasm-simd-threaded.jspi.mjs": "text/javascript; charset=utf-8",
+  "ort-wasm-simd-threaded.wasm": "application/wasm",
+  "ort-wasm-simd-threaded.mjs": "text/javascript; charset=utf-8",
 };
 
 /**
@@ -226,18 +232,27 @@ export default defineConfig({
   plugins: [neuralAssets(), offlinePrecache()],
   resolve: {
     alias: {
-      // Внешняя сборка ONNX Runtime Web (без вшитого загрузчика WASM):
+      // Внешние сборки ONNX Runtime Web (без вшитого загрузчика WASM):
       // иначе Vite видит статический `new URL("ort-wasm-*.wasm")` внутри
-      // bundle-варианта и кладёт вторую копию ~30-МиБ WASM в assets/.
-      "onnxruntime-web/all": resolve(
+      // bundle-варианта и кладёт лишние копии WASM в assets/.
+      "onnxruntime-web/jspi": resolve(
         process.cwd(),
-        "node_modules/onnxruntime-web/dist/ort.all.min.mjs",
+        "node_modules/onnxruntime-web/dist/ort.jspi.min.mjs",
+      ),
+      "onnxruntime-web/wasm": resolve(
+        process.cwd(),
+        "node_modules/onnxruntime-web/dist/ort.wasm.min.mjs",
       ),
     },
   },
   build: {
     target: "es2022",
     assetsInlineLimit: 0,
+  },
+  worker: {
+    // Worker с ONNX Runtime выбирает сборку (JSPI или WASM) динамическим
+    // импортом, поэтому ему нужен формат ES-модуля, а не IIFE.
+    format: "es",
   },
   test: {
     environment: "node",

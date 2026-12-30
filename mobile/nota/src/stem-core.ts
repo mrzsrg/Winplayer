@@ -88,8 +88,11 @@ export interface StemRenderHooks {
     stage?: StemStage,
     stageFraction?: number,
   ) => void;
-  /** Исполнитель инференса, когда Worker готов: `"webgpu"` или `"wasm"`. */
-  onBackend?: (backend: string) => void;
+  /**
+   * Исполнитель инференса, когда Worker готов: `"webgpu"` или `"wasm"`,
+   * и сборка рантайма: `"jspi"` или `"wasm"`.
+   */
+  onBackend?: (backend: string, runtime?: string) => void;
   isCancelled?: () => boolean;
 }
 

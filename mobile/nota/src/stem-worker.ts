@@ -1,17 +1,24 @@
 //! Worker нейросетевого разделения стемов.
 //!
-//! Внутри — ONNX Runtime Web (сборка `all`: WebGPU + WASM) и модель UVR
-//! MDX-Net `UVR-MDX-NET-Voc_FT.onnx`. Поток UI не блокируется: STFT,
-//! инференс и iSTFT идут здесь, а готовый вокал куска возвращается в
-//! основной поток, где склеивается и превращается в WAV.
+//! Внутри — ONNX Runtime Web и модель UVR MDX-Net
+//! `UVR-MDX-NET-Voc_FT.onnx`. Поток UI не блокируется: STFT, инференс и
+//! iSTFT идут здесь, а готовый вокал куска возвращается в основной поток,
+//! где склеивается и превращается в WAV.
 //!
-//! Инференс MDX-Net тяжёлый, поэтому по умолчанию используется WebGPU
-//! (если браузер и Worker его поддерживают). На WASM в один поток
-//! (SharedArrayBuffer на GitHub Pages недоступен) модель считает один кусок
-//! минутами — это только запасной путь. Путь к файлам рантайма передаёт
-//! основной поток, потому что сайт живёт в подпапке GitHub Pages.
-
-import * as ort from "onnxruntime-web/all";
+//! Рантайм выбирается по возможностям браузера:
+//! - `onnxruntime-web/jspi` (нативный WebGPU EP): основной путь для Safari
+//!   27+/iOS 27+, Chrome/Edge 137+ и Firefox 153+, где есть JSPI и WebGPU.
+//!   Сборка использует JSPI (стек-переключение движка) вместо Asyncify,
+//!   поэтому в wasm нет гигантских инструментированных функций. На них
+//!   оптимизирующий компилятор WebKit (OMG JIT) раздувает память до
+//!   нескольких гигабайт и iOS убивает вкладку/ PWA (issues #26827, #33516);
+//!   JSPI-сборка этим не страдает.
+//! - `onnxruntime-web/wasm` (обычный WASM без Asyncify и JSEP): запасной
+//!   путь, если JSPI нет или WebGPU не завёлся. На GitHub Pages нет
+//!   SharedArrayBuffer, поэтому один поток — это медленно, но стабильно.
+//!
+//! Путь к файлам рантайма передаёт основной поток, потому что сайт живёт в
+//! подпапке GitHub Pages.
 
 import {
   STEM_CHUNK_SIZE,
@@ -21,6 +28,12 @@ import {
   separateChunk,
   type StemInference,
 } from "./stem-core";
+
+type OrtModule = typeof import("onnxruntime-web/jspi");
+type OrtSession = Awaited<
+  ReturnType<OrtModule["InferenceSession"]["create"]>
+>;
+type OrtRuntime = "jspi" | "wasm";
 
 type IncomingMessage =
   | {
@@ -40,9 +53,15 @@ interface WorkerScope {
   onmessage: ((event: MessageEvent) => void) | null;
 }
 
+interface InitResult {
+  backend: "webgpu" | "wasm";
+  runtime: OrtRuntime;
+}
+
 const scope = self as unknown as WorkerScope;
 
-let session: ort.InferenceSession | null = null;
+let ort: OrtModule | null = null;
+let session: OrtSession | null = null;
 let inputName = "input";
 let outputName = "output";
 
@@ -50,26 +69,65 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Есть ли в движке WebAssembly JSPI (`Suspending` + `promising`). */
+function hasJspi(): boolean {
+  const wasm = typeof WebAssembly !== "undefined" ? WebAssembly : null;
+  if (!wasm) {
+    return false;
+  }
+  const api = wasm as unknown as {
+    Suspending?: unknown;
+    promising?: unknown;
+  };
+  return (
+    typeof api.Suspending === "function" &&
+    typeof api.promising === "function"
+  );
+}
+
+function hasWebGpu(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    "gpu" in navigator &&
+    Boolean((navigator as unknown as { gpu?: unknown }).gpu)
+  );
+}
+
+async function loadOrt(runtime: OrtRuntime): Promise<OrtModule> {
+  const loaded =
+    runtime === "jspi"
+      ? await import("onnxruntime-web/jspi")
+      : await import("onnxruntime-web/wasm");
+  const maybeDefault = loaded as { default?: OrtModule } & OrtModule;
+  return (maybeDefault.default ?? loaded) as OrtModule;
+}
+
 async function initSession(
   model: Uint8Array,
   wasmBase: string,
-): Promise<string> {
-  ort.env.logLevel = "error";
-  ort.env.wasm.numThreads = 1;
-  ort.env.wasm.proxy = false;
-  ort.env.wasm.wasmPaths = {
-    wasm: new URL("ort-wasm-simd-threaded.jsep.wasm", wasmBase).href,
-    mjs: new URL("ort-wasm-simd-threaded.jsep.mjs", wasmBase).href,
+): Promise<InitResult> {
+  const runtime: OrtRuntime = hasJspi() ? "jspi" : "wasm";
+  const api = await loadOrt(runtime);
+  ort = api;
+  api.env.logLevel = "error";
+  api.env.wasm.numThreads = 1;
+  api.env.wasm.proxy = false;
+  const file =
+    runtime === "jspi"
+      ? "ort-wasm-simd-threaded.jspi"
+      : "ort-wasm-simd-threaded";
+  api.env.wasm.wasmPaths = {
+    wasm: new URL(`${file}.wasm`, wasmBase).href,
+    mjs: new URL(`${file}.mjs`, wasmBase).href,
   };
-  const hasWebGpu =
-    typeof navigator !== "undefined" &&
-    "gpu" in navigator &&
-    Boolean((navigator as unknown as { gpu?: unknown }).gpu);
-  let created: ort.InferenceSession | null = null;
-  let backend = "wasm";
-  if (hasWebGpu) {
+  let created: OrtSession | null = null;
+  let backend: InitResult["backend"] = "wasm";
+  // Нативный WebGPU EP есть только в JSPI-сборке. Сборка `/wasm` умеет
+  // только CPU, а JSEP-путь (`/all`) на WebKit/iOS опасен раздуванием
+  // памяти OMG JIT — поэтому его здесь нет вовсе.
+  if (runtime === "jspi" && hasWebGpu()) {
     try {
-      created = await ort.InferenceSession.create(model, {
+      created = await api.InferenceSession.create(model, {
         executionProviders: ["webgpu"],
         graphOptimizationLevel: "all",
       });
@@ -79,7 +137,7 @@ async function initSession(
     }
   }
   if (!created) {
-    created = await ort.InferenceSession.create(model, {
+    created = await api.InferenceSession.create(model, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
@@ -87,22 +145,23 @@ async function initSession(
   session = created;
   inputName = created.inputNames[0] ?? inputName;
   outputName = created.outputNames[0] ?? outputName;
-  return backend;
+  return { backend, runtime };
 }
 
 const infer: StemInference = async (spectrum) => {
   const active = session;
-  if (!active) {
+  const api = ort;
+  if (!active || !api) {
     throw new Error("модель разделения ещё не загружена");
   }
-  const tensor = new ort.Tensor("float32", spectrum, [
+  const tensor = new api.Tensor("float32", spectrum, [
     1,
     4,
     STEM_FREQ_BINS,
     STEM_FRAMES,
   ]);
   const outputs = await active.run({ [inputName]: tensor });
-  const estimate = outputs[outputName];
+  const estimate = outputs[outputName] as { data?: unknown } | undefined;
   if (!estimate || !(estimate.data instanceof Float32Array)) {
     throw new Error("модель вернула не float32-спектр");
   }
@@ -117,8 +176,11 @@ scope.onmessage = (event: MessageEvent) => {
   if (message.type === "init") {
     void (async () => {
       try {
-        const backend = await initSession(message.model, message.wasmBase);
-        scope.postMessage({ type: "ready", backend });
+        const { backend, runtime } = await initSession(
+          message.model,
+          message.wasmBase,
+        );
+        scope.postMessage({ type: "ready", backend, runtime });
       } catch (error) {
         console.error("stems worker init", error);
         scope.postMessage({ type: "init-error", message: errorMessage(error) });

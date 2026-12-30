@@ -1148,6 +1148,8 @@ export class NotaApp {
   ): Promise<StemPair | null> {
     let pair: StemPair | null = null;
     let errorMessage: string | null = null;
+    let backend = "";
+    const startedAt = performance.now();
     try {
       const bytes = await this.rememberTrackBytes(track);
       if (this.isStemTaskStale(task)) {
@@ -1163,11 +1165,17 @@ export class NotaApp {
       if (buffer.duration > STEM_MAX_SECONDS + 0.05) {
         throw new Error("трек длиннее 10 минут — разделение недоступно");
       }
+      diagLog("info", "стемы: старт", {
+        track: track.name,
+        seconds: Math.round(buffer.duration * 10) / 10,
+      });
+      let lastMilestone = -1;
       const rendered = await renderStems(buffer, {
         onProgress: (fraction, stage, stageFraction) => {
           if (this.isStemTaskStale(task)) {
             return;
           }
+          const previousStage = task.stage;
           task.progress = fraction;
           if (stage) {
             task.stage = stage;
@@ -1175,10 +1183,29 @@ export class NotaApp {
           if (stageFraction !== undefined) {
             task.stageFraction = stageFraction;
           }
+          if (stage === "separate" && previousStage !== "separate") {
+            diagLog("info", "стемы: обработка", {
+              backend: backend || "?",
+            });
+          }
+          if (stage === "separate" && stageFraction !== undefined) {
+            const milestone = Math.min(3, Math.floor(stageFraction * 4));
+            if (milestone > lastMilestone) {
+              lastMilestone = milestone;
+              diagLog("info", "стемы: прогресс", {
+                percent: Math.round(stageFraction * 100),
+              });
+            }
+          }
           this.updateStemProgress();
         },
-        onBackend: (backend) => {
-          if (backend !== "webgpu" && !this.isStemTaskStale(task)) {
+        onBackend: (readyBackend, runtime) => {
+          backend = readyBackend;
+          diagLog("info", "стемы: рантайм", {
+            backend: readyBackend,
+            runtime: runtime ?? "?",
+          });
+          if (readyBackend !== "webgpu" && !this.isStemTaskStale(task)) {
             this.showToast(
               "WebGPU недоступен: разделение на этом устройстве идёт очень медленно",
             );
@@ -1190,6 +1217,10 @@ export class NotaApp {
         return null;
       }
       pair = rendered;
+      diagLog("info", "стемы: готово", {
+        ms: Math.round(performance.now() - startedAt),
+        backend: backend || "?",
+      });
     } catch (error) {
       if (error instanceof StemCancelledError || this.isStemTaskStale(task)) {
         return null;

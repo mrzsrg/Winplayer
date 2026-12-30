@@ -3,9 +3,11 @@
 //! Модель UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (66,8 МБ, MIT) и ONNX
 //! Runtime Web загружаются один раз, проверяются по SHA-256 и кэшируются в
 //! Cache Storage; дальше разделение идёт на телефоне офлайн в Worker'е.
-//! Инференс выполняется через WebGPU, если браузер его поддерживает; иначе
-//! остаётся медленный запасной путь на WASM. Первый запуск скачивает модель
-//! и рантайм, последующие треки модель уже не тянут.
+//! Инференс выполняется через нативный WebGPU EP (JSPI-сборка), если браузер
+//! его поддерживает; иначе остаётся медленный запасной путь на обычном WASM
+//! без Asyncify. JSEP-сборка не используется: на WebKit/iOS её OMG JIT
+//! раздувает память и убивает вкладку. Первый запуск скачивает модель и
+//! рантайм, последующие треки модель уже не тянут.
 //!
 //! Сам DSP-пайплайн (STFT → модель → iSTFT) и демукс живут в
 //! `stem-core.ts`, инференс — в `stem-worker.ts`, а здесь — загрузка/кэш
@@ -332,7 +334,7 @@ interface PendingChunk {
 }
 
 type WorkerReply =
-  | { type: "ready"; backend?: string }
+  | { type: "ready"; backend?: string; runtime?: string }
   | { type: "init-error"; message: string }
   | { type: "chunk-progress"; id: number; fraction: number }
   | {
@@ -347,6 +349,7 @@ type WorkerReply =
 let stemWorker: Worker | null = null;
 let workerReady = false;
 let workerBackend: string | null = null;
+let workerRuntime: string | null = null;
 let workerInitPromise: Promise<void> | null = null;
 let initSettled: { resolve: () => void; reject: (error: unknown) => void } | null =
   null;
@@ -358,6 +361,7 @@ function terminateWorker(error: unknown): void {
   stemWorker = null;
   workerReady = false;
   workerBackend = null;
+  workerRuntime = null;
   workerInitPromise = null;
   const settle = initSettled;
   initSettled = null;
@@ -382,6 +386,7 @@ function handleWorkerMessage(event: MessageEvent): void {
   if (message.type === "ready") {
     workerReady = true;
     workerBackend = message.backend ?? null;
+    workerRuntime = message.runtime ?? null;
     if (message.backend && message.backend !== "webgpu") {
       console.warn(
         "stems: WebGPU недоступен, разделение идёт на медленном WASM",
@@ -487,8 +492,8 @@ async function ensureNeuralWorker(
         ),
       );
     };
-    // Файлы рантайма (WebGPU+WASM) лежат в dist/ort-<версия>/.
-    // `wasmBase` — абсолютный URL этой папки.
+    // Файлы рантайма (JSPI+WebGPU и обычный WASM) лежат в
+    // dist/ort-<версия>/. `wasmBase` — абсолютный URL этой папки.
     const wasmBase = resolveAsset(`${STEM_ORT_DIR}/`);
     // Модель копируется в Worker структурным клонированием (без transfer):
     // байты остаются в основном потоке, чтобы после отмены не скачивать
@@ -661,7 +666,7 @@ export async function renderStems(
   if (readyNow) {
     worker = stemWorker!;
     if (workerBackend) {
-      hooks.onBackend?.(workerBackend);
+      hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
     }
     hooks.onProgress?.(0, "separate", 0);
   } else {
@@ -685,7 +690,7 @@ export async function renderStems(
     hooks.onProgress?.(base, "init", 0);
     worker = await ensureNeuralWorker(bytes, hooks);
     if (workerBackend) {
-      hooks.onBackend?.(workerBackend);
+      hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
     }
     hooks.onProgress?.(base, "separate", 0);
   }
