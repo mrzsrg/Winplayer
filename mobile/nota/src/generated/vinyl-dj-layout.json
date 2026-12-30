@@ -336,17 +336,6 @@
         1653
       ]
     },
-    "vinyl_track_title": {
-      "src": "./sprites/dj_track_title.webp",
-      "x": 765.0,
-      "y": 1024.0,
-      "w": 386,
-      "h": 129,
-      "canvas": [
-        386,
-        129
-      ]
-    },
     "vinyl_under_tonarm": {
       "src": "./sprites/vinyl_under_tonarm.webp",
       "x": 1769.0,
@@ -413,18 +402,6 @@
       236.0,
       1405.0,
       1404.0
-    ],
-    "trackTitle": [
-      765.0,
-      1024.0,
-      386.0,
-      129.0
-    ],
-    "titleText": [
-      809.18,
-      1043.35,
-      285.64,
-      64.5
     ],
     "strobeKnob": [
       106.0,

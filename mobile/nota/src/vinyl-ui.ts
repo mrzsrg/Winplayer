@@ -105,7 +105,9 @@ export interface VinylRefs {
   /** Раскладка этого плеера (основная или DJ): по ней же собираются
    * источники спрайтов для предзагрузки. */
   layout: VinylLayout;
-  /** Название на этикетке: пусто, пока трек не загружен (без «unknown»). */
+  /** Название на этикетке основного «винила»: пусто, пока трек не загружен
+   * (без «unknown»). У DJ-вертушки названия на этикетке нет — вызов ничего
+   * не делает. */
   setTitle: (text: string) => void;
   /** Видимые состояния: лампы, регулятор скорости, наличие диска. */
   update: (state: VinylState) => void;
@@ -253,11 +255,15 @@ export function buildVinyl(
   // в ленте её нет вовсе. Блик НЕ вращается (отражение света).
   const disk = canvasSprite(layout, "vinyl_disk", pivots.disk);
   const diskGlint = canvasSprite(layout, "vinyl_disk_glint");
-  // Площадка названия и текст — часть этикетки: крутятся вместе с диском.
-  const titlePlate = canvasSprite(layout, "vinyl_track_title", pivots.disk);
-  const titleText = document.createElement("div");
-  titleText.className = "vinyl-title";
-  {
+  // Площадка названия и текст — часть этикетки только основного «винила»:
+  // у DJ-вертушки этикетка без надписи, поэтому ни спрайт, ни DOM-элемент
+  // заголовка для неё не создаются.
+  const titlePlate = isDj
+    ? null
+    : canvasSprite(layout, "vinyl_track_title", pivots.disk);
+  const titleText = isDj ? null : document.createElement("div");
+  if (titleText) {
+    titleText.className = "vinyl-title";
     const rect = rects.titleText;
     titleText.style.left = pxX(rect[0]);
     titleText.style.top = pxY(rect[1]);
@@ -267,7 +273,10 @@ export function buildVinyl(
     const originY = ((pivots.disk[1] - rect[1]) / rect[3]) * 100;
     titleText.style.transformOrigin = `${originX}% ${originY}%`;
   }
-  const diskGroup = [disk, diskGlint, titlePlate, titleText];
+  const diskGroup: HTMLElement[] = [disk, diskGlint];
+  if (titlePlate && titleText) {
+    diskGroup.push(titlePlate, titleText);
+  }
   for (const element of diskGroup) {
     element.style.display = "none";
     root.append(element);
@@ -277,9 +286,11 @@ export function buildVinyl(
   // длинный заголовок уменьшается и переносится на две строки — текст
   // «напечатан» на этикетке и не обрезается (как и в Windows-версии,
   // только там шрифт просто ужимается в одну строку).
-  const measureCtx = document.createElement("canvas").getContext("2d");
+  const measureCtx = titleText
+    ? document.createElement("canvas").getContext("2d")
+    : null;
   function titleWidth(text: string, px: number): number {
-    if (!measureCtx || text.length === 0) {
+    if (!titleText || !measureCtx || text.length === 0) {
       return 0;
     }
     const cs = getComputedStyle(titleText);
@@ -288,6 +299,9 @@ export function buildVinyl(
     return measureCtx.measureText(text).width + 0.04 * px * text.length;
   }
   function fitTitle(): void {
+    if (!titleText) {
+      return;
+    }
     const text = titleText.textContent ?? "";
     const scale = window_.clientWidth / W;
     const base = Math.max(7, rects.titleText[3] * 0.62 * scale);
@@ -454,6 +468,9 @@ export function buildVinyl(
     buttons,
     layout,
     setTitle(text: string): void {
+      if (!titleText) {
+        return;
+      }
       titleText.textContent = text;
       fitTitle();
     },
@@ -471,8 +488,12 @@ export function buildVinyl(
       const angle = `rotate(${mechanics.angle}rad)`;
       platter.style.transform = angle;
       disk.style.transform = angle;
-      titlePlate.style.transform = angle;
-      titleText.style.transform = angle;
+      if (titlePlate) {
+        titlePlate.style.transform = angle;
+      }
+      if (titleText) {
+        titleText.style.transform = angle;
+      }
       strobe.style.transform = `rotate(${vinylPitchAngle(mechanics.pitchLevel)}rad)`;
       if (tonarmOn) {
         // DJ: при питании тонарм лежит на пластинке готовым слоем

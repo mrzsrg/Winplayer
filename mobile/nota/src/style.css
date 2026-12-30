@@ -899,12 +899,12 @@ html.deck-zoomed body {
   flex: 0 0 auto;
 }
 
-/* Дека и винил — только показ: управление плеером через «Свернуть»/«Закрыть».
-   Свайп окон при этом работает: жест ловит сама сцена (#stage). */
-#app.sudoku-open #deck,
-#app.sudoku-open #vinyl,
-#app.sudoku-open #vinyl-dj {
-  pointer-events: none;
+/* Плееры в игровом режиме остаются рабочими: у уменьшенной сцены кнопки,
+   ручки и вертушки сами ловят свои жесты (.hit, .knob, .vinyl-zone), а
+   свободные места сцены по-прежнему отдают горизонтальный свайп карусели
+   окон. На деке вертикальный жест оставляем прокрутке страницы. */
+#app.sudoku-open #deck {
+  touch-action: pan-y;
 }
 
 #app.sudoku-open .plate {
@@ -1319,10 +1319,10 @@ html.deck-zoomed body {
   flex: 0 0 auto;
 }
 
-#app.cards-open #deck,
-#app.cards-open #vinyl,
-#app.cards-open #vinyl-dj {
-  pointer-events: none;
+/* Плееры в картах тоже управляются: кнопки и регуляторы ловят свои жесты,
+   свайп по свободным местам сцены переключает окна. */
+#app.cards-open #deck {
+  touch-action: pan-y;
 }
 
 #app.cards-open .plate {

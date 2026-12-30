@@ -25,9 +25,11 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 RUST = ROOT / "crates" / "wp-ui" / "src" / "vinyl.rs"
 SPRITES = ROOT / "assets" / "sprites" / "vinyl_record_player"
+DJ_SPRITES = ROOT / "assets" / "sprites" / "vinyl_dj_player"
 APP = ROOT / "mobile" / "nota"
 OUT_SPRITES = APP / "public" / "sprites"
 OUT_LAYOUT = APP / "src" / "generated" / "vinyl-layout.json"
+OUT_DJ_LAYOUT = APP / "src" / "generated" / "vinyl-dj-layout.json"
 
 # Ширина полотна в пикселях: как у «Ноты» — 393 pt * 3 = 1179 px у iPhone 15
 # Pro; 1400 даёт запас для экранов пошире.
@@ -78,6 +80,25 @@ BUTTONS = [
 # Остальные спрайты вне полотна: подсветка кнопок (центр в rect кнопки) и
 # бегунок громкости (едет по шкале VOLUME).
 LOOSE_SPRITES = ["backlighting_on", "vinyl_volume_thumb"]
+
+# DJ-вертушка: панель, кнопки и ручки совпадают с основным «винилом», а
+# диск, блик и готовый тонарм `tonarm_on` — свои. Этикетка у DJ без площадки
+# названия (`vinyl_track_title`), поэтому этого спрайта и текста в её
+# раскладке нет. Общие слои берут те же webp, что у основного плеера;
+# отличительные спрайты экспортируются под отдельными именами, чтобы не
+# перезаписывать основные файлы.
+DJ_EXPORTS = {
+    "vinyl_disk": ("dj_disk", DJ_SPRITES),
+    "vinyl_disk_glint": ("dj_disk_glint", DJ_SPRITES),
+    "vinyl_tonarm_on": ("vinyl_tonarm_on", SPRITES),
+}
+
+PLACED_SPRITES_DJ = {
+    **{name: rect for name, rect in PLACED_SPRITES.items() if name != "vinyl_track_title"},
+    "vinyl_disk": "DJ_DISK",
+    "vinyl_disk_glint": "DJ_DISK_GLINT",
+    "vinyl_tonarm_on": "DJ_TONARM_ON",
+}
 
 
 def fail(message: str) -> None:
@@ -168,37 +189,76 @@ def resize_rgba(image: Image.Image, size: tuple[int, int]) -> Image.Image:
     return Image.fromarray(np.clip(rgba * 255.0, 0, 255).astype(np.uint8))
 
 
-def export_sprites(names: list[str]) -> dict:
+def export_sprites(
+    names: list[str],
+    force: bool = False,
+    source_dir: Path = SPRITES,
+    renames: dict[str, tuple[str, Path]] | None = None,
+) -> dict:
     scale = TARGET_WIDTH / DESIGN[0]
     OUT_SPRITES.mkdir(parents=True, exist_ok=True)
     geometry: dict[str, dict] = {}
     total = 0
     for name in sorted(set(names)):
-        source_path = SPRITES / f"{name}.png"
+        out_name = name
+        sprite_dir = source_dir
+        if renames and name in renames:
+            out_name, sprite_dir = renames[name]
+        source_path = sprite_dir / f"{name}.png"
         if not source_path.exists():
-            fail(f"нет спрайта {source_path.name}")
+            fail(f"нет спрайта {source_path}")
         image = Image.open(source_path).convert("RGBA")
         full = image.size
         x, y, width, height = alpha_bbox(image)
-        crop = image.crop((x, y, x + width, y + height))
-        target = (max(1, round(width * scale)), max(1, round(height * scale)))
-        crop = resize_rgba(crop, target)
-        target_path = OUT_SPRITES / f"{name}.webp"
-        crop.save(target_path, "WEBP", quality=92, method=6)
+        target_path = OUT_SPRITES / f"{out_name}.webp"
+        if force or not target_path.exists():
+            crop = image.crop((x, y, x + width, y + height))
+            target = (max(1, round(width * scale)), max(1, round(height * scale)))
+            crop = resize_rgba(crop, target)
+            crop.save(target_path, "WEBP", quality=92, method=6)
         total += target_path.stat().st_size
         geometry[name] = {
-            "src": f"./sprites/{name}.webp",
+            "src": f"./sprites/{out_name}.webp",
             "x": round(float(x), 3),
             "y": round(float(y), 3),
             "w": width,
             "h": height,
             "canvas": [full[0], full[1]],
         }
-    print(f"спрайты: {len(geometry)} файлов, {total / 1_048_576:.2f} МБ, scale={scale:.3f}")
+    print(
+        f"спрайты: {len(geometry)} файлов, {total / 1_048_576:.2f} МБ, "
+        f"scale={scale:.3f}, force={force}"
+    )
     return geometry
 
 
+def place_sprites(
+    geometry: dict, source: str, placed: dict
+) -> None:
+    """Для слоёв полотна координата — уже место на полотне окна: rect слоя
+    плюс прозрачное поле PNG."""
+    for name, rect in placed.items():
+        if isinstance(rect, str):
+            rect = floats(source, rect, 4)
+        entry = geometry[name]
+        entry["x"] = round(rect[0] + entry["x"], 3)
+        entry["y"] = round(rect[1] + entry["y"], 3)
+
+
+def title_rect(track_title: list[float], disk_pivot: list[float]) -> list[float]:
+    """Площадка названия: сегмент этикетки, текст центрируем по оси пластинки
+    (формула `vinyl_title_rect_for` в vinyl.rs)."""
+    width = track_title[2] * 0.74
+    return [
+        disk_pivot[0] - width * 0.5,
+        track_title[1] + track_title[3] * 0.15,
+        width,
+        track_title[3] * 0.50,
+    ]
+
+
 def main() -> None:
+    force = "--force" in sys.argv[1:]
     source = read_source()
 
     # Прямоугольники кнопок и бегунка — из Rust, чтобы раскладка не разъехалась.
@@ -214,45 +274,38 @@ def main() -> None:
     vol_top = scalar(source, "VINYL_VOL_TOP")
     vol_bottom = scalar(source, "VINYL_VOL_BOTTOM")
     volume_zone = floats(source, "VINYL_VOL_ZONE", 4)
+    scratch_inner = scalar(source, "VINYL_SCRATCH_R_INNER")
+    scratch_outer = scalar(source, "VINYL_SCRATCH_R_OUTER")
 
     names = list(PLACED_SPRITES) + LOOSE_SPRITES
     for normal, pressed, _, _ in BUTTONS:
         names += [normal, pressed]
 
-    geometry = export_sprites(names)
+    geometry = export_sprites(names, force=force)
+    unplaced_geometry = {name: dict(entry) for name, entry in geometry.items()}
+    place_sprites(geometry, source, PLACED_SPRITES)
 
-    # Для слоёв полотна координата — уже место на полотне окна: rect слоя
-    # плюс прозрачное поле PNG.
-    for name, rect in PLACED_SPRITES.items():
-        if isinstance(rect, str):
-            rect = floats(source, rect, 4)
-        entry = geometry[name]
-        entry["x"] = round(rect[0] + entry["x"], 3)
-        entry["y"] = round(rect[1] + entry["y"], 3)
-
-    # Площадка названия: сегмент этикетки, текст центрируем по оси пластинки
-    # (формула `vinyl_title_rect` в vinyl.rs).
-    title_width = track_title[2] * 0.74
-    title_rect = [
-        disk_pivot[0] - title_width * 0.5,
-        track_title[1] + track_title[3] * 0.15,
-        title_width,
-        track_title[3] * 0.50,
+    buttons = [
+        {
+            "rect": button_rects[normal],
+            "normal": normal,
+            "pressed": pressed,
+            "action": action,
+            "label": label,
+        }
+        for normal, pressed, action, label in BUTTONS
     ]
+    common = {
+        "design": DESIGN,
+        "buttons": buttons,
+        "backlightSize": 30.0,
+        "tonearmOnAngle": tonearm_on_angle,
+        "volumeTrack": {"top": vol_top, "bottom": vol_bottom},
+    }
 
     layout = {
-        "design": DESIGN,
+        **common,
         "sprites": geometry,
-        "buttons": [
-            {
-                "rect": button_rects[normal],
-                "normal": normal,
-                "pressed": pressed,
-                "action": action,
-                "label": label,
-            }
-            for normal, pressed, action, label in BUTTONS
-        ],
         "pivots": {
             "disk": disk_pivot,
             "tonarm": tonarm_pivot,
@@ -266,7 +319,7 @@ def main() -> None:
             "disk": disk,
             "diskGlint": floats(source, "VINYL_DISK_GLINT", 4),
             "trackTitle": track_title,
-            "titleText": [round(v, 3) for v in title_rect],
+            "titleText": [round(v, 3) for v in title_rect(track_title, disk_pivot)],
             "strobeKnob": strobe,
             "strobeGlint": floats(source, "VINYL_STROBE_KNOB_GLINT", 4),
             "speedControl": floats(source, "VINYL_SPEED_CONTROL", 4),
@@ -279,20 +332,68 @@ def main() -> None:
             "volumeThumb": volume_thumb_rect,
             "volumeZone": volume_zone,
         },
-        # Лампочка подсветки рисуется по центру rect кнопки (BACKLIGHT_SIZE
-        # в wp-ui/lib.rs).
-        "backlightSize": 30.0,
-        "tonearmOnAngle": tonearm_on_angle,
-        "volumeTrack": {"top": vol_top, "bottom": vol_bottom},
+        "scratch": {"inner": scratch_inner, "outer": scratch_outer},
     }
+    write_layout(OUT_LAYOUT, layout)
 
-    OUT_LAYOUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT_LAYOUT.write_text(
+    # ── DJ-вертушка ────────────────────────────────────────────────────────
+    # Отличительные спрайты экспортируем из vinyl_dj_player под своими
+    # именами; остальные слои в DJ-раскладке ссылаются на те же webp, что у
+    # основного винила. Площадку названия `vinyl_track_title` в DJ-раскладку
+    # не берём: у DJ-этикетки нет надписи.
+    dj_geometry = {
+        name: dict(entry)
+        for name, entry in unplaced_geometry.items()
+        if name != "vinyl_track_title"
+    }
+    dj_renames = {name: target for name, target in DJ_EXPORTS.items()}
+    dj_new = export_sprites(
+        list(DJ_EXPORTS), force=force, renames=dj_renames
+    )
+    dj_geometry.update(dj_new)
+    place_sprites(dj_geometry, source, PLACED_SPRITES_DJ)
+
+    dj_disk = floats(source, "DJ_DISK", 4)
+    dj_disk_glint = floats(source, "DJ_DISK_GLINT", 4)
+    dj_disk_pivot = floats(source, "DJ_DISK_PIVOT", 2)
+    dj_tonarm_on = floats(source, "DJ_TONARM_ON", 4)
+    dj_layout = {
+        **common,
+        "sprites": dj_geometry,
+        "pivots": {
+            "disk": dj_disk_pivot,
+            "tonarm": tonarm_pivot,
+            "strobe": [
+                strobe[0] + strobe[2] * 0.5,
+                strobe[1] + strobe[3] * 0.5,
+            ],
+        },
+        "rects": {
+            **{
+                name: rect
+                for name, rect in layout["rects"].items()
+                if name not in ("trackTitle", "titleText")
+            },
+            "disk": dj_disk,
+            "diskGlint": dj_disk_glint,
+            "tonarmOn": dj_tonarm_on,
+        },
+        "scratch": {
+            "inner": scalar(source, "DJ_SCRATCH_R_INNER"),
+            "outer": scalar(source, "DJ_SCRATCH_R_OUTER"),
+        },
+    }
+    write_layout(OUT_DJ_LAYOUT, dj_layout)
+    print(f"кнопок: {len(BUTTONS)}")
+
+
+def write_layout(path: Path, layout: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps(layout, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"раскладка: {OUT_LAYOUT.relative_to(ROOT)}")
-    print(f"кнопок: {len(BUTTONS)}")
+    print(f"раскладка: {path.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

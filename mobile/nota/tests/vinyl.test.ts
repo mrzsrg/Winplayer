@@ -618,6 +618,13 @@ describe("DJ-вертушка", () => {
     expect(djLayout.rects.strobeKnob).toEqual(layout.rects.strobeKnob);
     expect(djLayout.rects.volumeZone).toEqual(layout.rects.volumeZone);
     for (const name of Object.keys(layout.sprites)) {
+      if (name === "vinyl_track_title") {
+        // У DJ-вертушки этикетка без площадки названия и без текста.
+        expect(
+          djLayout.sprites[name as keyof typeof djLayout.sprites],
+        ).toBeUndefined();
+        continue;
+      }
       const sprite = djLayout.sprites[name as keyof typeof djLayout.sprites];
       expect(sprite, `в DJ-раскладке нет спрайта ${name}`).toBeDefined();
       expect(sprite.x).toBeGreaterThanOrEqual(0);
@@ -626,6 +633,9 @@ describe("DJ-вертушка", () => {
       expect(sprite.h).toBeGreaterThan(0);
     }
     expect(djLayout.sprites.vinyl_tonarm_on).toBeDefined();
+    const djRects = djLayout.rects as Record<string, unknown>;
+    expect(djRects.titleText).toBeUndefined();
+    expect(djRects.trackTitle).toBeUndefined();
   });
 
   it("кольцо скретча DJ считается по радиусам DJ-пластинки", () => {
