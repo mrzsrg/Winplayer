@@ -48,6 +48,35 @@ pub enum AudioCmd {
     /// Для вокала/инструментала при отсутствии кэша запускается фоновая
     /// подготовка, а воспроизведение до её конца идёт миксов.
     SetStemMode(StemMode),
+    /// Отменить активную задачу разделения (выход из режима «Ноты»).
+    CancelStemJob,
+    /// Сохранить обработанные стемы текущего трека (вокал и инструментал)
+    /// в папку `dir` (обычно «Загрузки»). Если разделение ещё не готово,
+    /// задача запускается/продолжается, а файлы сохраняются автоматически
+    /// по её окончании.
+    ExportStems { dir: PathBuf },
+    /// Заморозить/разморозить вывод на время скретча «винила» (запасной путь
+    /// без декодированного буфера): поток вывода встаёт на паузу, транспорт
+    /// остаётся играющим, чтобы отпускание продолжило трек с той же позиции.
+    SetScratchFreeze(bool),
+    /// Взять пластинку рукой: запустить голос скретча с `position` и
+    /// скоростью `rate`, поставив основной вывод на паузу.
+    ScratchBegin { position: f64, rate: f32 },
+    /// Скорость руки во время скретча (секунд трека за секунду, знак —
+    /// направление): уходит в голос каждый кадр.
+    ScratchSetRate(f32),
+    /// Отпустить пластинку: снять голос (короткое затухание), при `seek`
+    /// перевести основной вывод на позицию (с «склейкой», если голос рядом)
+    /// и возобновить воспроизведение.
+    ScratchEnd { position: f64, seek: bool },
+    /// Взять DJ-пластинку рукой: запустить отдельный голос скретча с
+    /// позиции `position` текущего трека и скоростью `rate`, не трогая
+    /// основной вывод.
+    DjScratchStart { position: f64, rate: f32 },
+    /// Скорость руки DJ-пластинки для её голоса скретча.
+    DjScratchSetRate(f32),
+    /// Отпустить DJ-пластинку: её голос коротко затухает.
+    DjScratchEnd,
     /// Начать запись с микрофона в папку `dir`.
     StartRecording { dir: PathBuf },
     /// Остановить запись и сохранить файл.
@@ -131,6 +160,10 @@ impl AudioDriver {
     /// Текущая громкость (0.0..1.0).
     pub fn volume(&self) -> f64 {
         self.reader.volume()
+    }
+    /// Текущая громкость DJ-вертушки (0.0..1.0).
+    pub fn dj_volume(&self) -> f64 {
+        self.reader.dj_volume()
     }
     /// Текущий баланс (-1.0..=1.0).
     pub fn balance(&self) -> f64 {
@@ -249,6 +282,10 @@ impl AudioDriver {
             .volume_bits
             .store(volume.to_bits(), Ordering::Relaxed);
     }
+    /// Установить независимую громкость DJ-вертушки (0.0..1.0).
+    pub fn set_dj_volume(&self, volume: f64) {
+        self.reader.state.set_dj_volume(volume);
+    }
     /// Установить баланс (-1.0..=1.0).
     pub fn set_balance(&self, balance: f64) {
         let balance = balance.clamp(-1.0, 1.0) as f32;
@@ -291,6 +328,72 @@ impl AudioDriver {
     /// Прогресс подготовки стемов (0.0..1.0).
     pub fn stem_progress(&self) -> f32 {
         self.reader.stem_progress()
+    }
+
+    /// Отменяет активную задачу разделения: выход из режима «Ноты» не должен
+    /// оставлять нейросеть грузить GPU ради стемов, которые уже не звучат.
+    pub fn cancel_stem_job(&self) {
+        self.send(AudioCmd::CancelStemJob);
+    }
+
+    /// Сохраняет обработанные стемы текущего трека в `dir` («Загрузки»).
+    ///
+    /// Если стемы готовы, файлы копируются в фоне; если разделение ещё
+    /// идёт или кэша нет, задача запускается и сохранение происходит
+    /// автоматически после её завершения. Итог забирается через
+    /// [`Self::take_stem_export_result`].
+    pub fn export_stems(&self, dir: &Path) {
+        self.send(AudioCmd::ExportStems {
+            dir: dir.to_path_buf(),
+        });
+    }
+
+    /// Забрать итог фонового сохранения стемов (один раз).
+    pub fn take_stem_export_result(&self) -> Option<StemExportResult> {
+        self.reader.take_stem_export_result()
+    }
+
+    /// Замораживает/размораживает вывод на время скретча «винила».
+    ///
+    /// Замершая под рукой пластинка должна молчать, а не крутить один и тот
+    /// же кусок позиции повторными seek'ами. Транспорт при этом не встаёт на
+    /// паузу: для интерфейса трек продолжает играть, и отпускание пластинки
+    /// просто возобновляет вывод с последней позиции скретча.
+    pub fn set_scratch_freeze(&self, frozen: bool) {
+        self.send(AudioCmd::SetScratchFreeze(frozen));
+    }
+
+    /// Готов ли буфер скретча для текущего трека (иначе — путь через seek).
+    pub fn scratch_ready(&self) -> bool {
+        self.reader.scratch_ready()
+    }
+
+    /// Взять пластинку рукой: начало переменного голоса скретча.
+    pub fn scratch_begin(&self, position: f64, rate: f32) {
+        self.send(AudioCmd::ScratchBegin { position, rate });
+    }
+
+    /// Скорость руки во время скретча (обновляется каждый тик).
+    pub fn scratch_set_rate(&self, rate: f32) {
+        self.send(AudioCmd::ScratchSetRate(rate));
+    }
+
+    /// Отпустить пластинку: остановить голос и вернуть трек на позицию.
+    pub fn scratch_end(&self, position: f64, seek: bool) {
+        self.send(AudioCmd::ScratchEnd { position, seek });
+    }
+    /// Запустить голос DJ-пластинки с позиции текущего трека (независимо
+    /// от основного вывода и его позиции).
+    pub fn dj_scratch_start(&self, position: f64, rate: f32) {
+        self.send(AudioCmd::DjScratchStart { position, rate });
+    }
+    /// Обновить скорость руки DJ-пластинки.
+    pub fn dj_scratch_set_rate(&self, rate: f32) {
+        self.send(AudioCmd::DjScratchSetRate(rate));
+    }
+    /// Остановить голос DJ-пластинки (короткое затухание).
+    pub fn dj_scratch_end(&self) {
+        self.send(AudioCmd::DjScratchEnd);
     }
     /// Установить усиление баса в дБ.
     pub fn set_bass(&self, db: f32) {
@@ -413,6 +516,15 @@ fn handle_cmd(player: &mut AudioPlayer, cmd: AudioCmd) {
         AudioCmd::SetTone(bass, treble) => player.state.tone_params.set_all(bass, treble),
         AudioCmd::ToneResetFlat => player.tone_reset_flat(),
         AudioCmd::SetStemMode(mode) => player.set_stem_mode(mode),
+        AudioCmd::CancelStemJob => player.cancel_stem_job(),
+        AudioCmd::ExportStems { dir } => player.export_stems(&dir),
+        AudioCmd::SetScratchFreeze(frozen) => player.set_scratch_freeze(frozen),
+        AudioCmd::ScratchBegin { position, rate } => player.scratch_begin(position, rate),
+        AudioCmd::ScratchSetRate(rate) => player.scratch_set_rate(rate),
+        AudioCmd::ScratchEnd { position, seek } => player.scratch_end(position, seek),
+        AudioCmd::DjScratchStart { position, rate } => player.dj_scratch_start(position, rate),
+        AudioCmd::DjScratchSetRate(rate) => player.dj_scratch_set_rate(rate),
+        AudioCmd::DjScratchEnd => player.dj_scratch_end(),
         AudioCmd::StartRecording { dir } => player.start_recording(&dir),
         AudioCmd::StopRecording => player.stop_recording(),
         AudioCmd::Shutdown => {}

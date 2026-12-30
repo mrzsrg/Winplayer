@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use rodio::Source;
 
+use crate::scratch::{ScratchBuffer, ScratchVoice};
+
 /// Порог, ниже которого сэмпл считается тишиной при обрезке начала эффекта.
 ///
 /// Это уровень около −60 дБFS: настоящий щелчок начинается заметно выше, а
@@ -127,9 +129,18 @@ impl Effect {
     }
 }
 
-/// Набор одновременно звучащих эффектов.
+/// Набор одновременно звучащих эффектов и голосов скретча «винила».
+///
+/// Голоса живут здесь, потому что этот микшер подмешивается в вывод в обеих
+/// ветках (exclusive-рендер и shared `EffectsSource`) и работает независимо
+/// от паузы основного sink — ровно то, что нужно скретчу. Основной скретч
+/// ведёт `scratch` (на паузе основной вывод стоит), а DJ-вертушка — отдельный
+/// `dj_scratch`, который читает тот же буфер текущего трека с независимой
+/// громкостью и не трогает основной вывод.
 pub struct EffectMixer {
     effects: Vec<Effect>,
+    scratch: ScratchVoice,
+    dj_scratch: ScratchVoice,
     gain: f32,
     /// Метка: первый кадр нового эффекта уже засмешан (для лога задержки).
     mix_logged: bool,
@@ -145,10 +156,93 @@ impl EffectMixer {
     pub fn new() -> Self {
         Self {
             effects: Vec::new(),
+            scratch: ScratchVoice::new(),
+            dj_scratch: ScratchVoice::new(),
             // Эффекты не должны перекрывать музыку даже на пиках.
             gain: 0.9,
             mix_logged: true,
         }
+    }
+
+    /// Подключает общие регуляторы громкости/баланса к голосу скретча.
+    pub fn bind_scratch_controls(
+        &mut self,
+        volume: Arc<std::sync::atomic::AtomicU32>,
+        balance: Arc<std::sync::atomic::AtomicU32>,
+        left_level: Arc<std::sync::atomic::AtomicU32>,
+        right_level: Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        self.scratch
+            .bind_controls(volume, balance, left_level, right_level);
+    }
+
+    /// Подключает отдельную громкость DJ-вертушки к её голосу скретча.
+    /// Баланс и уровни каналов — общие, а громкость независима от громкости
+    /// основного трека и голоса скретча.
+    pub fn bind_dj_scratch_controls(
+        &mut self,
+        volume: Arc<std::sync::atomic::AtomicU32>,
+        balance: Arc<std::sync::atomic::AtomicU32>,
+        left_level: Arc<std::sync::atomic::AtomicU32>,
+        right_level: Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        self.dj_scratch
+            .bind_controls(volume, balance, left_level, right_level);
+    }
+
+    /// Запускает (или перезапускает) голос скретча с буфера и позиции.
+    pub fn scratch_start(&mut self, buffer: Arc<ScratchBuffer>, position: f64, rate: f32) {
+        self.scratch.start(buffer, position, rate);
+    }
+
+    /// Задаёт целевую скорость руки для активного голоса скретча.
+    pub fn scratch_set_rate(&mut self, rate: f32) {
+        self.scratch.set_rate(rate);
+    }
+
+    /// Текущая позиция активного голоса скретча (секунды трека).
+    pub fn scratch_position(&self) -> Option<f64> {
+        self.scratch
+            .is_active()
+            .then(|| self.scratch.position_secs())
+    }
+
+    /// Отпускает голос: он коротко затухает и снимается.
+    pub fn scratch_stop(&mut self) {
+        self.scratch.stop();
+    }
+
+    /// Немедленно сбрасывает голос (новый трек, стоп, выгрузка).
+    pub fn scratch_clear(&mut self) {
+        self.scratch.clear();
+    }
+
+    /// Запускает независимый голос DJ-пластинки с буфера текущего трека.
+    pub fn dj_scratch_start(&mut self, buffer: Arc<ScratchBuffer>, position: f64, rate: f32) {
+        self.dj_scratch.start(buffer, position, rate);
+    }
+
+    /// Задаёт скорость руки для активного голоса DJ-пластинки.
+    pub fn dj_scratch_set_rate(&mut self, rate: f32) {
+        self.dj_scratch.set_rate(rate);
+    }
+
+    /// Текущая позиция активного голоса DJ-пластинки (секунды трека).
+    #[cfg(test)]
+    pub fn dj_scratch_position(&self) -> Option<f64> {
+        self.dj_scratch
+            .is_active()
+            .then(|| self.dj_scratch.position_secs())
+    }
+
+    /// Отпускает DJ-пластинку: голос коротко затухает.
+    pub fn dj_scratch_stop(&mut self) {
+        self.dj_scratch.stop();
+    }
+
+    /// Немедленно сбрасывает голос DJ-пластинки.
+    pub fn dj_scratch_clear(&mut self) {
+        self.dj_scratch.clear();
     }
 
     /// Добавляет эффект в микс. `looped` используется для `rewind.mp3`:
@@ -167,6 +261,7 @@ impl EffectMixer {
 
     pub fn clear(&mut self) {
         self.effects.clear();
+        self.dj_scratch.clear();
     }
 
     /// Снимает только зацикленные эффекты (перемотку), не трогая короткие
@@ -176,7 +271,7 @@ impl EffectMixer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.effects.is_empty()
+        self.effects.is_empty() && !self.scratch.is_rendering() && !self.dj_scratch.is_rendering()
     }
 
     /// Подмешивает один выходной стереокадр.
@@ -186,6 +281,10 @@ impl EffectMixer {
         for effect in &mut self.effects {
             effect.mix(out_rate, &mut l, &mut r);
         }
+        let (mut voice_l, mut voice_r) = (0.0, 0.0);
+        self.scratch.mix(out_rate, &mut voice_l, &mut voice_r);
+        let (mut dj_l, mut dj_r) = (0.0, 0.0);
+        self.dj_scratch.mix(out_rate, &mut dj_l, &mut dj_r);
         if !self.mix_logged && !self.effects.is_empty() {
             self.mix_logged = true;
             log::info!(
@@ -194,8 +293,8 @@ impl EffectMixer {
             );
         }
         self.effects.retain(|effect| !effect.finished);
-        *left += l * self.gain;
-        *right += r * self.gain;
+        *left += l * self.gain + voice_l + dj_l;
+        *right += r * self.gain + voice_r + dj_r;
     }
 }
 
@@ -301,6 +400,187 @@ mod tests {
         data.trim_leading_silence();
         assert_eq!(data.frames(), 0);
         assert!(data.samples.is_empty());
+    }
+
+    #[test]
+    fn scratch_voice_keeps_mixer_rendering_and_stops_cleanly() {
+        use std::sync::atomic::AtomicU32;
+
+        let mut mixer = EffectMixer::new();
+        mixer.bind_scratch_controls(
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        assert!(mixer.is_empty());
+        let buffer = Arc::new(ScratchBuffer::from_samples(vec![1.0; 8_000 * 2], 2, 1000));
+        mixer.scratch_start(buffer, 0.0, 1.0);
+        assert!(!mixer.is_empty(), "active scratch voice must render");
+        let (mut left, mut right) = (0.0, 0.0);
+        for _ in 0..100 {
+            mixer.mix(1000, &mut left, &mut right);
+        }
+        assert!(left > 0.5 && right > 0.5, "voice must reach the output");
+        mixer.scratch_stop();
+        for _ in 0..200 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        assert!(
+            mixer.is_empty(),
+            "released voice must fade out and stop rendering"
+        );
+    }
+
+    #[test]
+    fn dj_scratch_voice_tracks_current_track_and_fades_out() {
+        use std::sync::atomic::AtomicU32;
+
+        let mut mixer = EffectMixer::new();
+        mixer.bind_dj_scratch_controls(
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        // Буфер текущего трека: 1 секунда сигнала 0.5.
+        let buffer = Arc::new(ScratchBuffer::from_samples(vec![0.5; 1_000 * 2], 2, 1000));
+        // Замершая рука не должна гудеть: при нулевой скорости тишина.
+        mixer.dj_scratch_start(Arc::clone(&buffer), 0.2, 0.0);
+        let (mut l, mut r) = (0.0, 0.0);
+        for _ in 0..200 {
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        assert!(
+            l.abs() < 1e-4 && r.abs() < 1e-4,
+            "zero speed leaked {l} {r}"
+        );
+        assert!((mixer.dj_scratch_position().unwrap() - 0.2).abs() < 1e-6);
+        // Движение руки включает звук и ведёт позицию по треку.
+        mixer.dj_scratch_set_rate(1.0);
+        let mut peak = 0.0f32;
+        for _ in 0..400 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert!(peak > 0.2, "DJ scratch did not sound, peak={peak}");
+        let forward = mixer.dj_scratch_position().unwrap();
+        assert!(
+            (0.5..0.7).contains(&forward),
+            "DJ scratch did not advance from its start: {forward}"
+        );
+        // Реверс: скорость становится отрицательной, позиция уходит назад,
+        // а звук остаётся.
+        mixer.dj_scratch_set_rate(-1.0);
+        for _ in 0..200 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        let reverse = mixer.dj_scratch_position().unwrap();
+        assert!(
+            reverse < forward - 0.1,
+            "reverse scratch must move back: {forward} -> {reverse}"
+        );
+        // Отпускание: голос затухает и снимается.
+        mixer.dj_scratch_stop();
+        for _ in 0..400 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        assert!(mixer.is_empty(), "DJ scratch must fade out after release");
+    }
+
+    #[test]
+    fn dj_scratch_volume_is_independent_of_scratch_volume() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let master = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let dj = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let balance = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let left = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let right = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+
+        let mut mixer = EffectMixer::new();
+        mixer.bind_scratch_controls(
+            Arc::clone(&master),
+            Arc::clone(&balance),
+            Arc::clone(&left),
+            Arc::clone(&right),
+        );
+        mixer.bind_dj_scratch_controls(
+            Arc::clone(&dj),
+            Arc::clone(&balance),
+            Arc::clone(&left),
+            Arc::clone(&right),
+        );
+
+        let buffer = Arc::new(ScratchBuffer::from_samples(vec![0.5; 10_000 * 2], 2, 1000));
+        mixer.dj_scratch_start(Arc::clone(&buffer), 0.0, 1.0);
+        // Прогреваем сглаживание при полной громкости DJ.
+        for _ in 0..400 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        let (mut full_l, mut full_r) = (0.0, 0.0);
+        mixer.mix(1000, &mut full_l, &mut full_r);
+
+        // Громкость основного трека на DJ-голос не влияет.
+        master.store(0.0f32.to_bits(), Ordering::Relaxed);
+        let (mut master_zero_l, mut master_zero_r) = (0.0, 0.0);
+        mixer.mix(1000, &mut master_zero_l, &mut master_zero_r);
+        assert!(
+            (master_zero_l - full_l).abs() < 1e-3 && (master_zero_r - full_r).abs() < 1e-3,
+            "master volume leaked into DJ scratch"
+        );
+
+        // А громкость DJ управляет только её голосом.
+        dj.store(0.0f32.to_bits(), Ordering::Relaxed);
+        for _ in 0..400 {
+            let (mut l, mut r) = (0.0, 0.0);
+            mixer.mix(1000, &mut l, &mut r);
+        }
+        let (mut muted_l, mut muted_r) = (0.0, 0.0);
+        mixer.mix(1000, &mut muted_l, &mut muted_r);
+        assert!(
+            muted_l.abs() < 1e-4 && muted_r.abs() < 1e-4,
+            "dj volume did not mute DJ scratch: {muted_l} {muted_r}"
+        );
+    }
+
+    #[test]
+    fn main_scratch_volume_stays_on_its_own_control() {
+        use std::sync::atomic::AtomicU32;
+
+        let master = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let dj = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let mut mixer = EffectMixer::new();
+        mixer.bind_scratch_controls(
+            Arc::clone(&master),
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        mixer.bind_dj_scratch_controls(
+            Arc::clone(&dj),
+            Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        let buffer = Arc::new(ScratchBuffer::from_samples(vec![0.5; 10_000 * 2], 2, 1000));
+        mixer.scratch_start(buffer, 0.0, 1.0);
+        let (mut l, mut r) = (0.0, 0.0);
+        for _ in 0..400 {
+            let (mut a, mut b) = (0.0, 0.0);
+            mixer.mix(1000, &mut a, &mut b);
+            l = a;
+            r = b;
+        }
+        assert!(
+            l > 0.2 && r > 0.2,
+            "main scratch must ignore DJ volume: {l} {r}"
+        );
     }
 
     #[test]

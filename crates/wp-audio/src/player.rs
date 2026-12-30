@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Порог «склейки» при отпускании пластинки, с (паритет:
+/// `SCRATCH_RELEASE_GLUE_SECONDS` в `mobile/nota/src/audio.ts`): если голос
+/// скретча остановился рядом с позицией руки, основной трек продолжает с
+/// фактической позиции голоса — без лишнего скачка и щелчка.
+const SCRATCH_RELEASE_GLUE_SECONDS: f64 = 0.25;
+
+/// Куда поставить основной вывод после отпускания пластинки: если голос
+/// скретча остановился рядом с позицией руки, продолжаем с его фактической
+/// позиции (без скачка), иначе — честный seek на позицию руки.
+fn scratch_release_target(position: f64, voice_position: Option<f64>) -> f64 {
+    match voice_position {
+        Some(voice) if (voice - position).abs() <= SCRATCH_RELEASE_GLUE_SECONDS => voice,
+        _ => position,
+    }
+}
+
 /// Аудиоплеер: общее состояние и владение shared-потоком rodio.
 ///
 /// Живёт только в аудиопотоке: OutputStream не Send, поэтому он не
@@ -23,6 +39,9 @@ pub struct AudioPlayer {
     stem_logged_decile: u32,
     /// Поколение задачи: результаты отменённых задач отбрасываются.
     stem_generation: u64,
+    /// Папка, куда автоматически сохранить стемы после окончания текущей
+    /// сепарации (нажатие клавиши сохранения до готовности).
+    stem_export_after_ready: Option<PathBuf>,
 }
 
 impl std::ops::Deref for AudioPlayer {
@@ -56,6 +75,7 @@ impl AudioPlayer {
             stem_progress: None,
             stem_logged_decile: 0,
             stem_generation: 0,
+            stem_export_after_ready: None,
         }
     }
 
@@ -328,6 +348,7 @@ impl AudioPlayer {
         source: Box<dyn Source<Item = f32> + Send>,
         duration_override: Option<f64>,
     ) -> Result<TrackInfo> {
+        self.clear_scratch_voice();
         let (source, live) = self.build_source_chain(source, self.speed());
         let native_rate = source.sample_rate().max(1);
         let native_channels = source.channels().max(1) as u32;
@@ -455,6 +476,10 @@ impl AudioPlayer {
         self.state.meter_r.store(0, Ordering::Relaxed);
         self.state.spectrum.clear();
 
+        // Буфер скретча декодируется в фоне, пока трек играет обычным путём:
+        // к моменту, когда рука возьмёт пластинку, звук уже готов.
+        self.schedule_scratch_preload(path);
+
         Ok(track_info)
     }
 
@@ -558,18 +583,15 @@ impl AudioPlayer {
     /// или в кэше), источник собирается из двух синхронных WAV. Иначе
     /// играет обычный микс, а при необходимости запускается фоновая задача
     /// разделения (если для этого трека она ещё не идёт).
-    fn open_playback_source(
-        &mut self,
-        path: &Path,
-    ) -> Result<Box<dyn Source<Item = f32> + Send>> {
+    fn open_playback_source(&mut self, path: &Path) -> Result<Box<dyn Source<Item = f32> + Send>> {
         self.stem_on_source = false;
         if self.state.stem_mode() == StemMode::Mix {
             return Self::open_source(path);
         }
-        if self.stem_paths.is_none() {
-            if let Some(paths) = stem::cache_paths(path) {
-                self.stem_paths = Some(paths);
-            }
+        if self.stem_paths.is_none()
+            && let Some(paths) = stem::cache_paths(path)
+        {
+            self.stem_paths = Some(paths);
         }
         if let Some(paths) = self.stem_paths.clone() {
             match stem::StemSource::open(&paths, Arc::clone(&self.state.stem_mode)) {
@@ -598,8 +620,9 @@ impl AudioPlayer {
         // её заново.
         let source = Self::open_source(path)?;
         let same_track = self.state.current_path.lock_ok().as_deref() == Some(path);
-        let already_preparing =
-            same_track && self.state.stem_status() == StemStatus::Preparing && self.stem_cancel.is_some();
+        let already_preparing = same_track
+            && self.state.stem_status() == StemStatus::Preparing
+            && self.stem_cancel.is_some();
         if !already_preparing {
             self.start_stem_job(path);
         }
@@ -611,8 +634,12 @@ impl AudioPlayer {
     /// Сбрасывает состояние стемов (новый трек, остановка, выгрузка).
     fn reset_stems(&mut self) {
         self.cancel_stem_job();
+        self.stem_export_after_ready = None;
         self.stem_paths = None;
         self.stem_on_source = false;
+        // Буфер и голос скретча относятся к прежнему треку/режиму.
+        self.clear_scratch_voice();
+        self.clear_scratch_cache();
         self.state
             .stem_status
             .store(StemStatus::Idle.bits(), Ordering::Release);
@@ -622,12 +649,23 @@ impl AudioPlayer {
     }
 
     /// Отменяет активную задачу разделения и закрывает её поколение.
-    fn cancel_stem_job(&mut self) {
+    ///
+    /// Статус возвращается в `Idle` даже без полного `reset_stems`: выход из
+    /// режима «Ноты» отменяет задачу, а рендерер по `Preparing` держит
+    /// катушки и счётчик — «мёртвый» `Preparing` не должен их запирать.
+    pub(crate) fn cancel_stem_job(&mut self) {
         if let Some(cancel) = self.stem_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.stem_export_after_ready = None;
         self.stem_progress = None;
         self.stem_generation = self.stem_generation.wrapping_add(1);
+        self.state
+            .stem_status
+            .store(StemStatus::Idle.bits(), Ordering::Release);
+        self.state
+            .stem_progress
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     /// Ставит фоновую задачу разделения текущего трека.
@@ -698,6 +736,18 @@ impl AudioPlayer {
             StemMode::Mix => {}
             StemMode::Vocals | StemMode::Instrumental => self.activate_stems(),
         }
+        // Буфер скретча следует за выбранным стемом: при смене режима он
+        // передекодируется в фоне (для стемов это быстрый WAV-путь).
+        let scratch_path = if self.state.loaded.load(Ordering::Relaxed)
+            && !self.state.silent.load(Ordering::Relaxed)
+        {
+            self.state.current_path.lock_ok().clone()
+        } else {
+            None
+        };
+        if let Some(path) = scratch_path {
+            self.schedule_scratch_preload(&path);
+        }
     }
 
     /// Делает стемы доступными для выбранного режима текущего трека.
@@ -748,6 +798,106 @@ impl AudioPlayer {
         self.start_stem_job(&path);
     }
 
+    /// Сохраняет стемы текущего трека в `dir` («Загрузки»).
+    ///
+    /// Готовые стемы копируются в фоне. Если их ещё нет, запускается (или
+    /// продолжается) фоновая сепарация, а папка запоминается: по готовности
+    /// [`Self::poll_stems`] автоматически отправит файлы в сохранение.
+    pub(crate) fn export_stems(&mut self, dir: &Path) {
+        let Some(path) = self.state.current_path.lock_ok().clone() else {
+            self.state.finish_stem_export(StemExportResult {
+                source: PathBuf::new(),
+                files: Vec::new(),
+                error: Some("нет открытого трека".to_owned()),
+            });
+            return;
+        };
+        if self.state.silent.load(Ordering::Relaxed) {
+            self.state.finish_stem_export(StemExportResult {
+                source: path,
+                files: Vec::new(),
+                error: Some("у трека нет звуковой дорожки".to_owned()),
+            });
+            return;
+        }
+        let ready = self.stem_paths.clone().or_else(|| stem::cache_paths(&path));
+        if let Some(paths) = ready {
+            self.stem_paths = Some(paths.clone());
+            self.stem_export_after_ready = None;
+            self.spawn_stem_export(path, paths, dir.to_path_buf());
+            return;
+        }
+        let already_preparing =
+            self.state.stem_status() == StemStatus::Preparing && self.stem_cancel.is_some();
+        if !already_preparing {
+            self.start_stem_job(&path);
+            if self.state.stem_status() != StemStatus::Preparing {
+                self.state.finish_stem_export(StemExportResult {
+                    source: path,
+                    files: Vec::new(),
+                    error: Some("не удалось запустить разделение трека".to_owned()),
+                });
+                return;
+            }
+        }
+        self.stem_export_after_ready = Some(dir.to_path_buf());
+        log::info!(
+            "Stem: save queued for {} to {}",
+            path.display(),
+            dir.display()
+        );
+    }
+
+    /// Запускает фоновое копирование готовых стемов в папку пользователя.
+    fn spawn_stem_export(&self, source: PathBuf, paths: stem::StemPaths, dir: PathBuf) {
+        log::info!(
+            "Stem: saving stems for {} to {}",
+            source.display(),
+            dir.display()
+        );
+        let state = Arc::clone(&self.state);
+        let thread_source = source.clone();
+        let spawned = thread::Builder::new()
+            .name("wp-stem-export".to_owned())
+            .spawn(
+                move || match stem::export_to_directory(&thread_source, &paths, &dir) {
+                    Ok(files) => {
+                        log::info!(
+                            "Stem: saved {} files for {} to {}",
+                            files.len(),
+                            thread_source.display(),
+                            dir.display()
+                        );
+                        state.finish_stem_export(StemExportResult {
+                            source: thread_source,
+                            files,
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        log::error!(
+                            "Stem: save failed for {}: {message}",
+                            thread_source.display()
+                        );
+                        state.finish_stem_export(StemExportResult {
+                            source: thread_source,
+                            files: Vec::new(),
+                            error: Some(message),
+                        });
+                    }
+                },
+            );
+        if let Err(error) = spawned {
+            log::error!("Stem: cannot spawn save thread: {error}");
+            self.state.finish_stem_export(StemExportResult {
+                source,
+                files: Vec::new(),
+                error: Some(format!("не удалось запустить сохранение: {error}")),
+            });
+        }
+    }
+
     /// Забирает результаты фоновой сепарации, обновляет прогресс и при
     /// готовности переоткрывает источник на стемы с сохранением позиции.
     pub(crate) fn poll_stems(&mut self) {
@@ -783,7 +933,7 @@ impl AudioPlayer {
                         continue;
                     }
                     let mode = self.state.stem_mode();
-                    self.stem_paths = Some(paths);
+                    self.stem_paths = Some(paths.clone());
                     self.state
                         .stem_status
                         .store(StemStatus::Ready.bits(), Ordering::Release);
@@ -791,6 +941,9 @@ impl AudioPlayer {
                         .stem_progress
                         .store(1.0f32.to_bits(), Ordering::Relaxed);
                     info!("Stem: stems ready for {}", result.path.display());
+                    if let Some(dir) = self.stem_export_after_ready.take() {
+                        self.spawn_stem_export(result.path.clone(), paths, dir);
+                    }
                     if mode != StemMode::Mix
                         && self.state.loaded.load(Ordering::Relaxed)
                         && !self.state.silent.load(Ordering::Relaxed)
@@ -811,6 +964,13 @@ impl AudioPlayer {
                     self.state
                         .stem_status
                         .store(StemStatus::Failed.bits(), Ordering::Release);
+                    if let Some(_dir) = self.stem_export_after_ready.take() {
+                        self.state.finish_stem_export(StemExportResult {
+                            source: result.path,
+                            files: Vec::new(),
+                            error: Some(format!("не удалось разделить трек: {error}")),
+                        });
+                    }
                 }
             }
         }
@@ -860,6 +1020,8 @@ impl AudioPlayer {
                 sink.pause();
             }
         });
+        // Активный голос скретча не должен звучать поверх паузы.
+        self.clear_scratch_voice();
         let pos = self.compute_position();
         *self.state.position_secs.lock_ok() = pos;
         *self.state.play_start.lock_ok() = None;
@@ -898,6 +1060,339 @@ impl AudioPlayer {
         self.state.meter_r.store(0, Ordering::Relaxed);
         self.state.spectrum.clear();
         info!("Playback: stopped");
+    }
+
+    /// Замораживает или размораживает вывод во время скретча «винила».
+    ///
+    /// Замершая рука не должна ни доигрывать трек, ни повторять один и тот
+    /// же кусок позиции seek'ами (это слышно как «вжух-вжух»): поток вывода
+    /// встаёт на паузу, а часы позиции замирают на месте. Флаги транспорта
+    /// (`playing`/`paused`) не меняются — для остальной системы трек
+    /// продолжает играть, и отпускание пластинки лишь снимает паузу с вывода.
+    /// При `false` вывод возобновляется только если транспорт всё ещё
+    /// играет: пауза или стоп, нажатые во время скретча, не отменяются.
+    pub(crate) fn set_scratch_freeze(&mut self, frozen: bool) {
+        let sink = self.state.sink.lock_ok();
+        let Some(sink) = sink.as_ref() else {
+            return;
+        };
+        if frozen {
+            let position = self.compute_position();
+            *self.state.position_secs.lock_ok() = position;
+            *self.state.play_start.lock_ok() = None;
+            sink.pause();
+        } else if self.state.playing.load(Ordering::Relaxed)
+            && !self.state.paused.load(Ordering::Relaxed)
+        {
+            let now = Instant::now();
+            *self.state.play_start.lock_ok() = Some(now);
+            let position = *self.state.position_secs.lock_ok();
+            *self.state.position_at_play_start.lock_ok() = position;
+            sink.play();
+        }
+    }
+
+    /// Ключ буфера скретча для текущего трека и выбранного режима стемов.
+    fn scratch_key(&self, path: &Path) -> ScratchKey {
+        let mode = self.state.stem_mode();
+        let stems = (mode != StemMode::Mix && self.stem_on_source && self.stem_paths.is_some())
+            .then(|| mode.bits());
+        ScratchKey {
+            path: path.to_path_buf(),
+            stems,
+        }
+    }
+
+    /// Сбрасывает заказанный/готовый буфер скретча и отменяет декодирование.
+    fn clear_scratch_cache(&self) {
+        let mut cache = self.state.scratch_cache.lock_ok();
+        cache.requested = None;
+        cache.ready = None;
+        cache.generation = cache.generation.wrapping_add(1);
+    }
+
+    /// Немедленно снимает голоса скретча — основной и DJ (новый трек, стоп,
+    /// выгрузка, пауза).
+    fn clear_scratch_voice(&self) {
+        let mut mixer = self
+            .state
+            .effect_mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mixer.scratch_clear();
+        mixer.dj_scratch_clear();
+    }
+
+    /// Запускает фоновое декодирование буфера скретча, если ключ изменился.
+    fn schedule_scratch_preload(&mut self, path: &Path) {
+        if self.state.silent.load(Ordering::Relaxed) {
+            self.clear_scratch_cache();
+            return;
+        }
+        let key = self.scratch_key(path);
+        let generation = {
+            let mut cache = self.state.scratch_cache.lock_ok();
+            if cache.requested.as_ref() == Some(&key) {
+                return;
+            }
+            cache.requested = Some(key.clone());
+            cache.ready = None;
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.generation
+        };
+        let stems = key.stems.map(|bits| (self.stem_paths.clone(), bits));
+        let cache = Arc::clone(&self.state.scratch_cache);
+        let thread_key = key.clone();
+        let spawned = thread::Builder::new()
+            .name("wp-audio-scratch".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let cancelled = || {
+                    cache
+                        .lock()
+                        .map(|cache| cache.generation != generation)
+                        .unwrap_or(true)
+                };
+                let result = match stems {
+                    Some((Some(paths), bits)) => {
+                        let mode = Arc::new(AtomicU8::new(bits));
+                        let opened: Result<Box<dyn Source<Item = f32> + Send>> =
+                            match stem::StemSource::open(&paths, mode) {
+                                Ok(source) => Ok(Box::new(source)),
+                                Err(error) => {
+                                    log::warn!(
+                                        "Scratch: cannot open stems ({error}); decoding mix"
+                                    );
+                                    Self::open_source(&thread_key.path)
+                                }
+                            };
+                        match opened {
+                            Ok(source) => decode_buffer_cancellable(source, cancelled),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    _ => {
+                        // WAV читаем напрямую: общий декодер-обёртка тратит на
+                        // трёхминутный файл ~18 с, и пластинка успевала
+                        // «замереть» в запасном режиме до готовности буфера.
+                        match decode_wav_cancellable(&thread_key.path, cancelled) {
+                            Ok(Some(buffer)) => Ok(buffer),
+                            Ok(None) => match Self::open_source(&thread_key.path) {
+                                Ok(source) => decode_buffer_cancellable(source, cancelled),
+                                Err(error) => Err(error),
+                            },
+                            Err(error) => Err(error),
+                        }
+                    }
+                };
+                let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+                if cache.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(buffer) => {
+                        let secs = buffer.duration_secs();
+                        cache.ready = Some((thread_key, buffer));
+                        log::info!(
+                            "Scratch: decoded buffer {secs:.1}s in {:.0} ms",
+                            started.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Scratch: cannot decode {}: {error:#}; using seek fallback",
+                            thread_key.path.display()
+                        );
+                        if cache.requested.as_ref() == Some(&thread_key) {
+                            cache.requested = None;
+                        }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("Scratch: cannot spawn decoder thread: {error}");
+            let mut cache = self.state.scratch_cache.lock_ok();
+            if cache.generation == generation {
+                cache.requested = None;
+            }
+        }
+    }
+
+    /// Готовый буфер скретча текущего трека (если декодирование завершено).
+    fn current_scratch_buffer(&self) -> Option<Arc<ScratchBuffer>> {
+        let current = self.state.current_path.lock_ok().clone();
+        let cache = self.state.scratch_cache.lock_ok();
+        cache.ready.as_ref().and_then(|(key, buffer)| {
+            (current.as_deref() == Some(key.path.as_path())).then(|| Arc::clone(buffer))
+        })
+    }
+
+    /// Взять пластинку рукой: запускает переменный голос скретча и ставит
+    /// основной вывод на паузу (транспорт остаётся «играющим»).
+    pub(crate) fn scratch_begin(&mut self, position: f64, rate: f32) {
+        let some_buffer = self.current_scratch_buffer();
+        let Some(buffer) = some_buffer else {
+            // Буфер ещё не готов (или трек слишком длинный): запасной путь
+            // замораживает основной вывод, чтобы звук не доигрывал под рукой.
+            self.set_scratch_freeze(true);
+            return;
+        };
+        if !self.state.loaded.load(Ordering::Relaxed) {
+            return;
+        }
+        let duration = buffer.duration_secs();
+        let position = if position.is_finite() {
+            position.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        let playing = self.state.playing.load(Ordering::Relaxed)
+            && !self.state.paused.load(Ordering::Relaxed);
+        if !playing {
+            // На паузе скретч не звучит: достаточно переставить позицию.
+            self.state.seek_secs(position);
+            return;
+        }
+
+        let exclusive = self
+            .state
+            .sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(PlayerSink::renders_effects);
+        if !exclusive {
+            // В shared-выводе голос идёт через отдельный sink эффектов.
+            self.ensure_effect_output();
+        }
+
+        {
+            let sink_slot = self.state.sink.lock_ok();
+            let Some(sink) = sink_slot.as_ref() else {
+                return;
+            };
+            *self.state.position_secs.lock_ok() = position;
+            *self.state.play_start.lock_ok() = None;
+            sink.pause();
+        }
+        {
+            let mut mixer = self
+                .state
+                .effect_mixer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            mixer.scratch_start(buffer, position, rate);
+        }
+        log::info!("Scratch: voice started at {position:.2}s, rate {rate:.2}");
+    }
+
+    /// Обновляет целевую скорость голоса скретча (каждый тик руки).
+    pub(crate) fn scratch_set_rate(&mut self, rate: f32) {
+        let mut mixer = self
+            .state
+            .effect_mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mixer.scratch_set_rate(rate);
+    }
+
+    /// Отпускает пластинку: голос коротко затухает, основной вывод
+    /// переводится на позицию руки (или фактическую позицию голоса, если
+    /// расхождение в пределах [`SCRATCH_RELEASE_GLUE_SECONDS`]) и продолжает
+    /// воспроизведение.
+    pub(crate) fn scratch_end(&mut self, position: f64, seek: bool) {
+        let voice_position = {
+            let mut mixer = self
+                .state
+                .effect_mixer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let voice_position = mixer.scratch_position();
+            if voice_position.is_some() {
+                mixer.scratch_stop();
+            }
+            voice_position
+        };
+        let playing = self.state.playing.load(Ordering::Relaxed)
+            && !self.state.paused.load(Ordering::Relaxed);
+        if seek {
+            let target = scratch_release_target(position, voice_position);
+            self.state.seek_secs(target);
+        } else if let Some(voice) = voice_position
+            && playing
+        {
+            self.state.seek_secs(voice);
+        }
+        if playing {
+            let now = Instant::now();
+            let current = *self.state.position_secs.lock_ok();
+            *self.state.play_start.lock_ok() = Some(now);
+            *self.state.position_at_play_start.lock_ok() = current;
+            if let Some(sink) = self.state.sink.lock_ok().as_ref() {
+                sink.play();
+            }
+        }
+        log::debug!(
+            "Scratch: voice stopped at {:?}, hand {:.2}s (seek={seek})",
+            voice_position,
+            position
+        );
+    }
+
+    /// Запускает голос DJ-пластинки: тот же буфер текущего трека читается
+    /// отдельным голосом с позиции `position` и переменной скоростью руки.
+    /// Основной вывод не ставится на паузу, позиция, скорость и состояние
+    /// трека не меняются; громкость берётся из независимой ручки DJ.
+    pub(crate) fn dj_scratch_start(&mut self, position: f64, rate: f32) {
+        let Some(buffer) = self.current_scratch_buffer() else {
+            log::debug!("DJ scratch: current track buffer is not ready yet");
+            return;
+        };
+        let duration = buffer.duration_secs();
+        let position = if position.is_finite() {
+            position.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        let exclusive = self
+            .state
+            .sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(PlayerSink::renders_effects);
+        if !exclusive {
+            self.ensure_effect_output();
+        }
+        {
+            let mut mixer = self
+                .state
+                .effect_mixer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            mixer.dj_scratch_start(buffer, position, rate);
+        }
+        log::info!("DJ scratch: current track voice started at {position:.2}s, rate {rate:.2}");
+    }
+
+    /// Обновляет скорость руки для голоса DJ-пластинки.
+    pub(crate) fn dj_scratch_set_rate(&mut self, rate: f32) {
+        let mut mixer = self
+            .state
+            .effect_mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mixer.dj_scratch_set_rate(rate);
+    }
+
+    /// Отпускает DJ-пластинку: голос коротко затухает.
+    pub(crate) fn dj_scratch_end(&mut self) {
+        let mut mixer = self
+            .state
+            .effect_mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        mixer.dj_scratch_stop();
     }
 
     /// Выполняет действие, предварительно уводя звук в тишину.
@@ -956,6 +1451,10 @@ impl AudioPlayer {
     /// Эффекты короткие, поэтому держим их целиком в памяти: повторные
     /// щелчки не должны каждый раз трогать диск и декодер.
     fn effect_data(&self, path: &Path) -> Result<Arc<EffectData>> {
+        self.effect_data_inner(path, true)
+    }
+
+    fn effect_data_inner(&self, path: &Path, trim: bool) -> Result<Arc<EffectData>> {
         if let Some(data) = self
             .state
             .effect_cache
@@ -980,7 +1479,9 @@ impl AudioPlayer {
         // обрезки она складывается с задержкой буфера, и нажатие звучит
         // заметно позже. Небольшой запас перед атакой сохраняется, чтобы не
         // срезать мягкое начало.
-        data.trim_leading_silence();
+        if trim {
+            data.trim_leading_silence();
+        }
         let data = Arc::new(data);
         self.state
             .effect_cache
@@ -1254,19 +1755,21 @@ impl AudioPlayer {
         // играть старым источником, поэтому блокировку sink не держим.
         let mut on_stems = false;
         let opened: Result<Box<dyn Source<Item = f32> + Send>> = match self.stem_paths.clone() {
-            Some(paths) => match stem::StemSource::open(&paths, Arc::clone(&self.state.stem_mode)) {
-                Ok(source) => {
-                    on_stems = true;
-                    Ok(Box::new(source))
+            Some(paths) => {
+                match stem::StemSource::open(&paths, Arc::clone(&self.state.stem_mode)) {
+                    Ok(source) => {
+                        on_stems = true;
+                        Ok(Box::new(source))
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Stem: speed swap cannot open stems for {}: {error:#}; using decoder",
+                            path.display()
+                        );
+                        Self::open_source(&path)
+                    }
                 }
-                Err(error) => {
-                    log::warn!(
-                        "Stem: speed swap cannot open stems for {}: {error:#}; using decoder",
-                        path.display()
-                    );
-                    Self::open_source(&path)
-                }
-            },
+            }
             None => Self::open_source(&path),
         };
         let mut raw = match opened {
@@ -1535,6 +2038,17 @@ mod tests {
             player.state.live_speed.lock_ok().is_none(),
             "live speed must be published only after the chain is installed"
         );
+    }
+
+    #[test]
+    fn scratch_release_glues_only_when_voice_is_near_hand() {
+        // Голос рядом с рукой — продолжаем с фактической позиции голоса.
+        assert_eq!(scratch_release_target(10.0, Some(10.2)), 10.2);
+        assert_eq!(scratch_release_target(10.0, Some(9.8)), 9.8);
+        // Расхождение больше 0.25 с — честный seek на позицию руки.
+        assert_eq!(scratch_release_target(10.0, Some(10.3)), 10.0);
+        // Голоса нет (пауза/запасной путь) — позиция руки.
+        assert_eq!(scratch_release_target(10.0, None), 10.0);
     }
 
     /// Нейтраль (1.0×) остаётся bit-perfect: обёртки и живого регулятора нет.

@@ -12,7 +12,7 @@ impl App {
         let active = self.states.iter().any(|state| {
             matches!(
                 state.kind,
-                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl
+                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl | WindowKind::VinylDj
             ) && state.window.is_visible() == Some(true)
         });
         if active {
@@ -140,6 +140,14 @@ impl App {
         if state.renderer.set_nota_tracks(tracks) {
             refresh_nota_shape(state);
         }
+        // Вход в режим «Ноты» — всегда обычный микс: защёлки «1-4»/«3-2»
+        // отжимаются, движок возвращается на полный микс, а идущая
+        // сепарация (её могли оставить с прошлого захода) отменяется.
+        state.renderer.nota_reset_stem();
+        self.audio.cancel_stem_job();
+        self.audio.set_stem_mode(StemMode::Mix);
+        self.stem_holds_playback = false;
+        self.stem_paused_deck = false;
         // Музыка могла играть ещё до входа в мини-режим: защёлки «Ноты»
         // подтягиваются к плееру, иначе катушки стоят под музыку, а клавиша
         // Play не подсвечена.
@@ -197,9 +205,29 @@ impl App {
     }
 
     pub(crate) fn exit_kassette_mode(&mut self) {
+        // Уход из мини-режима отпускает взятые в руку пластинки: иначе голос
+        // скретча/«вжуха» остался бы звучать у скрытого окна.
+        self.end_vinyl_scratch(true);
+        self.end_vinyl_dj_scratch();
         // «Нота» — отдельный аппарат: вне мини-режима трек играет с обычной
         // скоростью (19,05 см/с).
         self.audio.set_speed(1.0);
+        // Разделение — свойство режима «Ноты»: выход отменяет идущую задачу
+        // и возвращает обычный микс; деку, поставленную на паузу ради
+        // обработки, снова запускаем.
+        self.audio.cancel_stem_job();
+        self.audio.set_stem_mode(StemMode::Mix);
+        let resume = self.stem_paused_deck;
+        self.stem_holds_playback = false;
+        self.stem_paused_deck = false;
+        for state in &mut self.states {
+            if state.kind == WindowKind::Nota && state.renderer.nota_reset_stem() {
+                state.window.request_redraw();
+            }
+        }
+        if resume {
+            self.play_current();
+        }
         // Регуляторы каналов есть только у магнитофона: в главном окне их нет,
         // поэтому убранный в ноль канал остался бы приглушённым навсегда.
         // Возвращаем полный проход; нарисованные положения ручек запоминаются,
@@ -214,7 +242,7 @@ impl App {
         for state in &mut self.states {
             if matches!(
                 state.kind,
-                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl
+                WindowKind::Kassette | WindowKind::Nota | WindowKind::Vinyl | WindowKind::VinylDj
             ) {
                 state.window.set_visible(false);
             }

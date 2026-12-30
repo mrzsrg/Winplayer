@@ -19,14 +19,16 @@ pub enum NotaTransport {
 ///
 /// «1-4» и «3-2» — взаимоисключающие защёлки выбора стема (вокал или
 /// инструментал), как переключатели дорожек на оригинальном магнитофоне.
-/// Остальные клавиши — чистая механика: только щёлкают (`on_powered_btn.mp3`).
+/// «00» — клавиша сохранения обработанных стемов в «Загрузки» (побочное
+/// действие выполняет приложение, самой защёлки у неё нет). Остальные
+/// клавиши — чистая механика: только щёлкают (`on_powered_btn.mp3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotaKey {
     /// «1-4» — дорожки 1–4: только вокал.
     OneFour,
     /// «3-2» — дорожки 3–2: только инструментал.
     ThreeTwo,
-    /// «00» (слой `oo`).
+    /// «00» (слой `oo`) — сохранить обработанные стемы в «Загрузки».
     ZeroZero,
     /// Канал 1.
     One,
@@ -154,6 +156,24 @@ pub(crate) struct NotaState {
     /// цифру, дробная — насколько она сдвинута к следующей. Счётчик идёт от
     /// правой (принимающей) катушки: вперёд — вверх, при Rewind — назад.
     pub(crate) counter: f32,
+    /// Фоновая сепарация стемов готовит трек («1-4»/«3-2»): катушки «Ноты»
+    /// стоят, а счётчик ведёт обратный отсчёт до завершения сепарации.
+    /// Состояние синхронизирует приложение из атомиков AudioDriver.
+    pub(crate) stem_preparing: bool,
+    /// Целевое значение обратного отсчёта — остаток в секундах (0..999),
+    /// к которому одометром докручивается счётчик ([`nota_stem_gate`]).
+    pub(crate) stem_target: f32,
+    /// Сглаженная цель одометра: к ней тянется пружина счётчика. Сырая
+    /// оценка остатка меняется ступеньками на границах чанков, сглаживание
+    /// убирает рывки скорости.
+    pub(crate) stem_target_smooth: f32,
+    /// Скорость одометра при подготовке стемов (цифр в секунду): вместе с
+    /// `counter` образует состояние критически демпфированной пружины, чтобы
+    /// счётчик плавно разгонялся и тормозил без рывков.
+    pub(crate) stem_velocity: f32,
+    /// Секунды удержания «000» после завершения сепарации: пока не истекли,
+    /// катушки продолжают стоять, а счётчик держит «000».
+    pub(crate) stem_hold: f32,
 }
 
 impl NotaState {
@@ -187,6 +207,11 @@ impl NotaState {
             transport: NotaTransport::None,
             paused: false,
             counter: 0.0,
+            stem_preparing: false,
+            stem_target: 0.0,
+            stem_target_smooth: 0.0,
+            stem_velocity: 0.0,
+            stem_hold: 0.0,
         }
     }
 
@@ -318,8 +343,9 @@ pub(crate) fn nota_apply(nota: &mut NotaState, action: ButtonAction) -> NotaPres
             ButtonAction::NotaKey(key) => {
                 // «1-4» и «3-2» — взаимоисключающие защёлки выбора дорожки:
                 // нажатие активной клавиши отжимает её (возврат к миксу),
-                // нажатие другой перещёлкивает на неё. Остальные маленькие
-                // клавиши — чистая механика и только щёлкают.
+                // нажатие другой перещёлкивает на неё. «00» сохраняет
+                // обработанные стемы (действие в приложении) и, как
+                // остальные маленькие клавиши, только щёлкает здесь.
                 match key {
                     NotaKey::OneFour => {
                         nota.stem = if nota.stem == NotaStem::Vocals {
@@ -609,6 +635,12 @@ pub(crate) fn nota_mechanism_moving(nota: &NotaState) -> bool {
     if nota.recording {
         return true;
     }
+    // Идёт подготовка стемов: катушки стоят, но счётчик докручивается к
+    // остатку — ему нужен тот же кадр, что и вращению (иначе цикл засыпает
+    // до часового тика 250 мс и одометр дёргается 4 раза в секунду).
+    if nota.stem_preparing || nota.stem_hold > 0.0 {
+        return true;
+    }
     let spinning = match nota.transport {
         NotaTransport::Play => !nota.paused,
         NotaTransport::Prev | NotaTransport::Next => true,
@@ -675,7 +707,8 @@ pub(crate) const NOTA_BUTTONS: [ButtonSpec; 18] = [
     },
     // Маленькие клавиши-переключатели: layout тот же, что у остальных кнопок
     // (общее полотно нормального и нажатого слоёв); «1-4» и «3-2» — защёлки
-    // выбора стема (вокал/инструментал), остальные только щёлкают.
+    // выбора стема (вокал/инструментал), «00» — сохранение стемов в
+    // «Загрузки», остальные только щёлкают.
     ButtonSpec {
         rect: [259.0, 2075.0, 91.0, 89.0],
         normal: "nota_key_1_4",
@@ -843,6 +876,16 @@ pub(crate) const NOTA_COUNTER_STRIPS: [(&str, [f32; 4], u32); 3] = [
 pub(crate) const NOTA_COUNTER_LOOP: f32 = 482.0;
 /// Показание счётчика зациклено на 000..999, как у механического счётчика.
 pub(crate) const NOTA_COUNTER_MODULUS: f32 = 1000.0;
+/// Частота критически демпфированной пружины одометра при подготовке стемов,
+/// рад/с. Счётчик плавно разгоняется к остатку и так же плавно тормозит у
+/// цели, без рывка скорости при каждом новом отчёте прогресса.
+pub(crate) const NOTA_STEM_SPRING: f32 = 6.0;
+/// Постоянная сглаживания оценки остатка, с. Прогресс приходит ступеньками
+/// по завершении чанков; экспонента превращает их в плавную цель пружины.
+pub(crate) const NOTA_STEM_TARGET_TAU: f32 = 0.35;
+/// Сколько секунд счётчик держит «000» после завершения сепарации, прежде
+/// чем катушки снова закрутятся: это зримый признак «обработка окончена».
+pub(crate) const NOTA_STEM_HOLD: f32 = 1.2;
 /// Центры цифр на ленте (Y внутри полотна 32×482). Шаг неровный: рисунок
 /// сканировали с реальной ленты, поэтому цифры стоят не строго через 48,2 px.
 /// Интерполяция по этим точкам держит цифру точно в окне без рывков.
@@ -868,6 +911,91 @@ pub(crate) fn nota_counter_offset(position: f32) -> f32 {
     };
     let anchor = from + (to - from) * fraction;
     -(anchor - NOTA_COUNTER_DIGIT_Y[0])
+}
+
+/// Шаг критически демпфированной пружины одометра: точное решение за `dt`
+/// при постоянной цели. Скорость непрерывна, перелёта через цель нет;
+/// у нижней кромки шкалы счётчик не уходит в минус.
+fn nota_stem_spring(counter: &mut f32, velocity: &mut f32, target: f32, dt: f32) {
+    if dt <= 0.0 {
+        return;
+    }
+    let omega = NOTA_STEM_SPRING;
+    let displacement = *counter - target;
+    let decay = (-omega * dt).exp();
+    let impulse = *velocity + omega * displacement;
+    let next_displacement = (displacement + impulse * dt) * decay;
+    let next_velocity = (*velocity - omega * impulse * dt) * decay;
+    let next = target + next_displacement;
+    if next_displacement.abs() < 1e-3 && next_velocity.abs() < 1e-3 {
+        *counter = target;
+        *velocity = 0.0;
+    } else if next <= 0.0 {
+        // У нижней кромки шкалы не даём счётчику уйти в минус: одометр
+        // встаёт на «000», пружина затем сама подтянет его к цели.
+        *counter = 0.0;
+        *velocity = 0.0;
+    } else {
+        // Счётчик не заворачиваем через 1000: одометр едет к цели по прямой
+        // шкале, а у самой кромки нуля не должен «перескочить» на 999.
+        *counter = next.min(NOTA_COUNTER_MODULUS);
+        *velocity = next_velocity;
+    }
+}
+
+/// Гейт подготовки стемов: пока сепарация идёт (и [`NOTA_STEM_HOLD`] секунд
+/// после неё), катушки «Ноты» стоят, а счётчик одометром ведёт **обратный
+/// отсчёт**: от [`NotaState::stem_target`] (остаток в секундах) к «000» по
+/// мере готовности и выдержку «000» после завершения.
+///
+/// Счётчик при этом не замораживается, а именно *докручивается*: ленты
+/// плавно уезжают к нужным цифрам, как у механического одометра. После
+/// удержания катушки оживают, а счётчик продолжает обычный отсчёт от «000».
+///
+/// Возвращает `true`, если катушки можно крутить (подготовки нет).
+pub(crate) fn nota_stem_gate(nota: &mut NotaState, dt_secs: f32) -> bool {
+    let holding = nota.stem_preparing || nota.stem_hold > 0.0;
+    if nota.stem_hold > 0.0 {
+        nota.stem_hold = (nota.stem_hold - dt_secs).max(0.0);
+    }
+    if !holding {
+        return true;
+    }
+    if !nota.stem_preparing && nota.stem_hold <= 0.0 {
+        // Последний кадр удержания: одометр встаёт ровно на «000», и
+        // катушки освобождаются со следующего тика (иначе счётчик застывает
+        // на 0.1 и дробная цифра так и не доходит до окна).
+        nota.counter = 0.0;
+        nota.stem_target = 0.0;
+        nota.stem_target_smooth = 0.0;
+        nota.stem_velocity = 0.0;
+        return false;
+    }
+    let dt = dt_secs.max(0.0);
+    if !nota.stem_preparing {
+        // Удержание «000»: цель уже на месте, гасим остаток скорости.
+        nota.stem_target_smooth = 0.0;
+        nota_stem_spring(&mut nota.counter, &mut nota.stem_velocity, 0.0, dt);
+        return false;
+    }
+    // Сглаживаем цель: оценка остатка приходит ступеньками на границах
+    // чанков. Интегрируем мелкими подшагами, чтобы траектория не зависела
+    // от частоты кадров окна (16 мс против 30 мс и редких подвисаний).
+    const SUBSTEP: f32 = 0.004;
+    let mut remaining = dt;
+    while remaining > 0.0 {
+        let step = remaining.min(SUBSTEP);
+        remaining -= step;
+        let blend = 1.0 - (-step / NOTA_STEM_TARGET_TAU).exp();
+        nota.stem_target_smooth += (nota.stem_target - nota.stem_target_smooth) * blend;
+        nota_stem_spring(
+            &mut nota.counter,
+            &mut nota.stem_velocity,
+            nota.stem_target_smooth,
+            step,
+        );
+    }
+    false
 }
 
 /// Цифры счётчика для текущего показания: `[сотни, десятки, единицы]`.

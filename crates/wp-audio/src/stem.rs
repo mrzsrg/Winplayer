@@ -21,7 +21,7 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,6 +51,10 @@ const OVERLAP: f32 = 0.25;
 const TRIM: usize = N_FFT / 2;
 const CHUNK_SIZE: usize = HOP * (DIM_T - 1);
 const GEN_SIZE: usize = CHUNK_SIZE - 2 * TRIM;
+/// Пауза между DML-чанками (мс): GPU-очереди рендерера и видеовыводу
+/// остаются щели между чанками сепарации, а не сплошная очередь. Цена —
+/// ~40 мс на чанк (~2 с на полный трек).
+const STEM_CHUNK_PAUSE_MS: u64 = 40;
 
 /// Имя модели в кэше и рядом с плеером.
 pub const MODEL_FILE: &str = "UVR-MDX-NET-Voc_FT.onnx";
@@ -136,6 +140,18 @@ pub(crate) struct StemPaths {
     pub(crate) frames: u32,
 }
 
+/// Итог сохранения стемов текущего трека в пользовательскую папку
+/// (например, «Загрузки»).
+#[derive(Clone, Debug)]
+pub struct StemExportResult {
+    /// Исходный трек, стемы которого сохранялись.
+    pub source: PathBuf,
+    /// Пути сохранённых файлов (вокал и инструментал).
+    pub files: Vec<PathBuf>,
+    /// Ошибка сохранения; при успехе `None`.
+    pub error: Option<String>,
+}
+
 fn periodic_hann(n: usize) -> Vec<f32> {
     (0..n)
         .map(|k| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / n as f32).cos())
@@ -197,8 +213,7 @@ impl Stft {
             for t in 0..DIM_T {
                 let start = t * HOP;
                 for (k, slot) in input.iter_mut().enumerate() {
-                    let src =
-                        reflect_index(start as isize + k as isize - pad as isize, CHUNK_SIZE);
+                    let src = reflect_index(start as isize + k as isize - pad as isize, CHUNK_SIZE);
                     *slot = channel[src] * self.window[k];
                 }
                 self.forward
@@ -245,10 +260,7 @@ impl Stft {
             for t in 0..DIM_T {
                 input.fill(Complex32::new(0.0, 0.0));
                 for f in 0..DIM_F {
-                    input[f] = Complex32::new(
-                        spec[[0, c * 2, f, t]],
-                        spec[[0, c * 2 + 1, f, t]],
-                    );
+                    input[f] = Complex32::new(spec[[0, c * 2, f, t]], spec[[0, c * 2 + 1, f, t]]);
                 }
                 // DC и Найквист вещественны: realfft отвергает ненулевую
                 // мнимую часть у крайних бинов.
@@ -280,7 +292,10 @@ impl Stft {
             })
             .collect::<Vec<_>>();
         let mut it = result.into_iter();
-        (it.next().expect("left channel"), it.next().expect("right channel"))
+        (
+            it.next().expect("left channel"),
+            it.next().expect("right channel"),
+        )
     }
 }
 
@@ -326,7 +341,13 @@ impl Worker {
         }
     }
 
-    pub(crate) fn submit(&self, generation: u64, path: PathBuf, cancel: Arc<AtomicBool>, progress: Arc<AtomicU32>) -> std::result::Result<(), String> {
+    pub(crate) fn submit(
+        &self,
+        generation: u64,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<AtomicU32>,
+    ) -> std::result::Result<(), String> {
         let Some(tx) = &self.tx else {
             return Err("фоновый поток разделения не запущен".to_owned());
         };
@@ -363,12 +384,13 @@ fn worker_main(job_rx: Receiver<Job>, result_tx: Sender<JobResult>, shutdown: Ar
     // Сессия ONNX Runtime переживает задачи: модель загружается один раз за
     // жизнь фонового потока, а не на каждый трек.
     let mut session: Option<Session> = None;
+    let mut session_dml = false;
     while let Ok(job) = job_rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_job(&mut session, &job, &shutdown)
+            run_job(&mut session, &mut session_dml, &job, &shutdown)
         }))
         .unwrap_or_else(|_| Err("фоновый поток разделения аварийно завершился".to_owned()));
         let _ = result_tx.send(JobResult {
@@ -396,6 +418,7 @@ fn check_cancel(cancel: &AtomicBool, shutdown: &AtomicBool) -> Result<()> {
 
 fn run_job(
     session: &mut Option<Session>,
+    session_dml: &mut bool,
     job: &Job,
     shutdown: &AtomicBool,
 ) -> std::result::Result<StemPaths, String> {
@@ -405,23 +428,43 @@ fn run_job(
     check_cancel(&job.cancel, shutdown).map_err(|error| format!("{error:#}"))?;
 
     if session.is_none() {
-        *session = Some(
-            load_session(&job.cancel, &job.progress, shutdown).map_err(|e| format!("{e:#}"))?,
-        );
+        let (loaded, is_dml) = load_session(&job.cancel, &job.progress, shutdown, false)
+            .map_err(|e| format!("{e:#}"))?;
+        *session = Some(loaded);
+        *session_dml = is_dml;
     }
     check_cancel(&job.cancel, shutdown).map_err(|error| format!("{error:#}"))?;
-    let session = session.as_mut().expect("session loaded above");
     let (left, right) = decode_input(&job.path, &job.cancel, shutdown, &job.progress)
         .map_err(|error| format!("{error:#}"))?;
-    let (vocals_l, vocals_r) = demix(
-        &left,
-        &right,
-        session,
-        &job.cancel,
-        &job.progress,
-        shutdown,
-    )
-    .map_err(|error| format!("{error:#}"))?;
+    let (vocals_l, vocals_r) = {
+        let s = session.as_mut().expect("session loaded above");
+        match demix(&left, &right, s, &job.cancel, &job.progress, shutdown) {
+            Ok(result) => result,
+            Err(error) => {
+                // Смерть устройства DML (TDR, `887A0005 device removed`)
+                // убивает сессию на середине трека: пересобрать её на CPU
+                // и пройти трек ещё раз — лучше медленно, чем потерять
+                // стемы вовсе. Отменённую задачу и уже CPU-сессию не
+                // ретираим.
+                if !*session_dml || cancelled(&job.cancel, shutdown) {
+                    return Err(format!("{error:#}"));
+                }
+                log::warn!("Stem: DirectML demix failed ({error:#}); rebuilding session on CPU");
+                set_progress(&job.progress, 0.09);
+                // Мёртвая DML-сессия держит свою `Environment`, а среда на
+                // процесс бывает одна: сначала выкинуть сессию, иначе
+                // `init_from` упадёт с «only one environment is allowed».
+                *session = None;
+                let (loaded, _) = load_session(&job.cancel, &job.progress, shutdown, true)
+                    .map_err(|e| format!("{e:#}"))?;
+                *session = Some(loaded);
+                *session_dml = false;
+                let s = session.as_mut().expect("session rebuilt above");
+                demix(&left, &right, s, &job.cancel, &job.progress, shutdown)
+                    .map_err(|error| format!("{error:#}"))?
+            }
+        }
+    };
     write_cache(
         &paths,
         &left,
@@ -456,7 +499,8 @@ fn load_session(
     cancel: &AtomicBool,
     progress: &AtomicU32,
     shutdown: &AtomicBool,
-) -> Result<Session> {
+    force_cpu: bool,
+) -> Result<(Session, bool)> {
     let runtime_dir = find_runtime_dir().ok_or_else(|| {
         anyhow!(
             "не найден runtime ONNX Runtime/DirectML (ожидались onnxruntime.dll и DirectML.dll в assets/ort или WINPLAYER_ORT_DIR)"
@@ -475,22 +519,34 @@ fn load_session(
     check_cancel(cancel, shutdown)?;
     set_progress(progress, 0.06);
     log::info!("Stem: loading model {}", model_path.display());
-    let session = match build_dml_session(&env, &model_path) {
-        Ok(session) => {
-            log::info!("Stem: DirectML session ready");
-            session
-        }
-        Err(error) => {
-            log::warn!(
-                "Stem: DirectML unavailable ({error:#}); falling back to CPU (separation will be slow)"
-            );
-            build_cpu_session(&env, &model_path).context("CPU session")?
+    let (session, is_dml) = if force_cpu {
+        // Пересборка после смерти устройства DML: сразу CPU-сессия.
+        log::info!("Stem: rebuilding session on CPU (DirectML device removed)");
+        (
+            build_cpu_session(&env, &model_path).context("CPU session")?,
+            false,
+        )
+    } else {
+        match build_dml_session(&env, &model_path) {
+            Ok(session) => {
+                log::info!("Stem: DirectML session ready");
+                (session, true)
+            }
+            Err(error) => {
+                log::warn!(
+                    "Stem: DirectML unavailable ({error:#}); falling back to CPU (separation will be slow)"
+                );
+                (
+                    build_cpu_session(&env, &model_path).context("CPU session")?,
+                    false,
+                )
+            }
         }
     };
     set_progress(progress, 0.08);
     // Сессия держит копию Environment, поэтому среда живёт столько же,
     // сколько сессия (см. `SharedSessionInner::_environment`).
-    Ok(session)
+    Ok((session, is_dml))
 }
 
 fn build_dml_session(env: &ort::environment::Environment, model: &Path) -> Result<Session> {
@@ -519,9 +575,9 @@ fn find_runtime_dir() -> Option<PathBuf> {
         candidates.push(PathBuf::from(dir));
     }
     candidates.extend(asset_candidates("ort"));
-    candidates.into_iter().find(|dir| {
-        dir.join("onnxruntime.dll").is_file() && dir.join("DirectML.dll").is_file()
-    })
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("onnxruntime.dll").is_file() && dir.join("DirectML.dll").is_file())
 }
 
 /// Пути вида `<root>/assets/<rel>` рядом с exe, в корне проекта и в cwd.
@@ -570,7 +626,10 @@ fn ensure_model(
     if let Some(explicit) = std::env::var_os("WINPLAYER_STEM_MODEL") {
         let path = PathBuf::from(explicit);
         if !path.is_file() {
-            bail!("модель из WINPLAYER_STEM_MODEL не найдена: {}", path.display());
+            bail!(
+                "модель из WINPLAYER_STEM_MODEL не найдена: {}",
+                path.display()
+            );
         }
         verify_model(&path)?;
         return Ok(path);
@@ -598,8 +657,7 @@ fn ensure_model(
         }
     }
 
-    fs::create_dir_all(&cache_dir)
-        .with_context(|| format!("создание {}", cache_dir.display()))?;
+    fs::create_dir_all(&cache_dir).with_context(|| format!("создание {}", cache_dir.display()))?;
     let tmp = cache_dir.join(format!("{MODEL_FILE}.part-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     log::info!("Stem: downloading model {MODEL_FILE} ({MODEL_SIZE} bytes) from {MODEL_URL}");
@@ -643,18 +701,12 @@ fn verify_model(path: &Path) -> Result<()> {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     if hex != MODEL_SHA256 {
-        bail!(
-            "SHA-256 модели не совпал: получено {hex}, ожидалось {MODEL_SHA256}"
-        );
+        bail!("SHA-256 модели не совпал: получено {hex}, ожидалось {MODEL_SHA256}");
     }
     Ok(())
 }
 
-fn download_model(
-    destination: &Path,
-    cancel: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> Result<()> {
+fn download_model(destination: &Path, cancel: &AtomicBool, shutdown: &AtomicBool) -> Result<()> {
     let dest = destination
         .to_str()
         .ok_or_else(|| anyhow!("путь загрузки не в UTF-8: {}", destination.display()))?;
@@ -717,13 +769,152 @@ fn run_download(
             let _ = child.wait();
             bail!("cancelled");
         }
-        if let Some(status) = child.try_wait().with_context(|| format!("{program}"))? {
+        if let Some(status) = child.try_wait().with_context(|| program.to_string())? {
             break status;
         }
         thread::sleep(Duration::from_millis(50));
     };
     if !status.success() {
         bail!("{program} завершился с ошибкой: {status}");
+    }
+    Ok(())
+}
+
+/// Быстрое декодирование WAV 44,1 кГц напрямую через `hound`, без rodio.
+///
+/// Модель работает именно на 44,1 кГц, поэтому WAV в родной частоте не
+/// нужно прогонять через по-сэмпловый `Decoder` rodio и ресемплер: на
+/// 3,5-минутном треке это экономит ~18 с из ~27 с фоновой задачи.
+/// Поддерживаются mono/stereo и PCM 8/16/24/32 бит и float 32.
+///
+/// Возвращает `Ok(None)`, если файл не WAV 44,1 кГц или формат необычный:
+/// тогда вызывающий идёт общим путём [`AudioPlayer::open_source`].
+fn decode_wav_direct(
+    path: &Path,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+    let is_wav = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"));
+    if !is_wav {
+        return Ok(None);
+    }
+    let file = File::open(path).with_context(|| format!("открытие {}", path.display()))?;
+    let reader = match hound::WavReader::new(BufReader::with_capacity(1 << 20, file)) {
+        Ok(reader) => reader,
+        Err(_) => return Ok(None),
+    };
+    let spec = reader.spec();
+    let supported = matches!(
+        (spec.sample_format, spec.bits_per_sample),
+        (hound::SampleFormat::Float, 32) | (hound::SampleFormat::Int, 8 | 16 | 24 | 32)
+    );
+    if spec.sample_rate != SAMPLE_RATE || !supported || !(1..=2).contains(&spec.channels) {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let channels = spec.channels as usize;
+    let frames = reader.duration() as usize;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Float, 32) => read_wav_pairs(
+            reader,
+            channels,
+            cancel,
+            shutdown,
+            &mut left,
+            &mut right,
+            |sample: f32| sample,
+        )?,
+        (hound::SampleFormat::Int, 8) => read_wav_pairs(
+            reader,
+            channels,
+            cancel,
+            shutdown,
+            &mut left,
+            &mut right,
+            |sample: i8| f32::from(sample) / 128.0,
+        )?,
+        (hound::SampleFormat::Int, 16) => read_wav_pairs(
+            reader,
+            channels,
+            cancel,
+            shutdown,
+            &mut left,
+            &mut right,
+            |sample: i16| f32::from(sample) / 32_768.0,
+        )?,
+        (hound::SampleFormat::Int, 24) => read_wav_pairs(
+            reader,
+            channels,
+            cancel,
+            shutdown,
+            &mut left,
+            &mut right,
+            |sample: i32| sample as f32 / 8_388_608.0,
+        )?,
+        (hound::SampleFormat::Int, 32) => read_wav_pairs(
+            reader,
+            channels,
+            cancel,
+            shutdown,
+            &mut left,
+            &mut right,
+            |sample: i32| sample as f32 / 2_147_483_648.0,
+        )?,
+        _ => unreachable!("формат WAV отфильтрован выше"),
+    }
+    if left.is_empty() {
+        bail!("в файле нет декодируемого звука");
+    }
+    log::info!(
+        "Stem: WAV decoded directly — {} frames in {:.2}s",
+        left.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(Some((left, right)))
+}
+
+/// Читает все сэмплы WAV в два канала, приводя целые к `[-1, 1]`.
+///
+/// Mono дублируется в оба канала; для stereo кадр — пара соседних сэмплов.
+fn read_wav_pairs<S, F>(
+    reader: hound::WavReader<BufReader<File>>,
+    channels: usize,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    left: &mut Vec<f32>,
+    right: &mut Vec<f32>,
+    convert: F,
+) -> Result<()>
+where
+    S: hound::Sample,
+    F: Fn(S) -> f32,
+{
+    let mut samples = reader.into_samples::<S>();
+    loop {
+        let first = match samples.next() {
+            Some(Ok(sample)) => convert(sample),
+            Some(Err(error)) => bail!("чтение WAV: {error}"),
+            None => break,
+        };
+        let second = if channels == 1 {
+            first
+        } else {
+            match samples.next() {
+                Some(Ok(sample)) => convert(sample),
+                Some(Err(error)) => bail!("чтение WAV: {error}"),
+                None => break,
+            }
+        };
+        left.push(first);
+        right.push(second);
+        if left.len().is_multiple_of(65_536) {
+            check_cancel(cancel, shutdown)?;
+        }
     }
     Ok(())
 }
@@ -735,7 +926,12 @@ fn decode_input(
     progress: &AtomicU32,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     set_progress(progress, 0.09);
-    let source = AudioPlayer::open_source(path).with_context(|| format!("декодирование {}", path.display()))?;
+    if let Some(decoded) = decode_wav_direct(path, cancel, shutdown)? {
+        set_progress(progress, 0.10);
+        return Ok(decoded);
+    }
+    let source = AudioPlayer::open_source(path)
+        .with_context(|| format!("декодирование {}", path.display()))?;
     let mut source = convert::adapt(source, Some(SAMPLE_RATE));
     if source.sample_rate() != SAMPLE_RATE {
         bail!(
@@ -807,6 +1003,11 @@ fn demix(
     let total_chunks = mixture_len.div_ceil(step).max(1);
     let mut chunk_index = 0usize;
     let mut i = 0usize;
+    // Пофазная диагностика: stft / сессия модели / istft+микш — одна строка
+    // итогом, чтобы видеть, где на самом деле время (GPU или CPU).
+    let mut phase_stft = 0.0f64;
+    let mut phase_run = 0.0f64;
+    let mut phase_istft = 0.0f64;
     while i < mixture_len {
         check_cancel(cancel, shutdown)?;
         let end = (i + CHUNK_SIZE).min(mixture_len);
@@ -817,7 +1018,10 @@ fn demix(
             part_l[k] = read(left, i + k);
             part_r[k] = read(right, i + k);
         }
+        let t0 = Instant::now();
         let spek = stft.forward(&part_l, &part_r);
+        phase_stft += t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
         let outputs = session
             .run(ort::inputs![
                 "input" => TensorRef::from_array_view(&spek).map_err(ort_error)?
@@ -828,6 +1032,8 @@ fn demix(
             .to_owned()
             .into_dimensionality::<ndarray::Ix4>()
             .map_err(|error| anyhow!("форма выхода модели: {error}"))?;
+        phase_run += t1.elapsed().as_secs_f64();
+        let t2 = Instant::now();
         let (out_l, out_r) = stft.inverse(&pred_owned);
         let window = symmetric_hann(actual);
         for k in 0..actual {
@@ -837,11 +1043,22 @@ fn demix(
             divider_l[i + k] += w;
             divider_r[i + k] += w;
         }
+        phase_istft += t2.elapsed().as_secs_f64();
         chunk_index += 1;
         let fraction = chunk_index as f32 / total_chunks as f32;
         set_progress(progress, 0.10 + 0.87 * fraction);
         i += step;
+        // Дыхание для GPU: между чанками рендерер успевает отправить кадр.
+        if chunk_index < total_chunks && !shutdown.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(STEM_CHUNK_PAUSE_MS));
+        }
     }
+    log::info!(
+        "Stem: demix phases — stft {:.0} ms, model {:.0} ms, istft {:.0} ms",
+        phase_stft * 1000.0,
+        phase_run * 1000.0,
+        phase_istft * 1000.0
+    );
     let mut vocals_l = vec![0.0f32; t_total];
     let mut vocals_r = vec![0.0f32; t_total];
     for k in 0..t_total {
@@ -888,7 +1105,10 @@ fn write_cache(
         for k in 0..mix_l.len() {
             if k % 65_536 == 0 {
                 check_cancel(cancel, shutdown)?;
-                set_progress(progress, 0.97 + 0.025 * (k as f32 / mix_l.len().max(1) as f32));
+                set_progress(
+                    progress,
+                    0.97 + 0.025 * (k as f32 / mix_l.len().max(1) as f32),
+                );
             }
             let vl = vocals_l[k];
             let vr = vocals_r[k];
@@ -995,6 +1215,109 @@ pub(crate) fn cache_paths(source: &Path) -> Option<StemPaths> {
     Some(paths)
 }
 
+/// Сохраняет обработанные стемы `source` в папку `dir` (обычно «Загрузки»).
+///
+/// Файлы кэша — уже готовые WAV 44,1 кГц f32 stereo; они копируются под
+/// понятными именами `<трек> - вокал.wav` и `<трек> - инструментал.wav`.
+/// Существующие файлы не перезаписываются: следующая пара получает суффикс
+/// ` (2)`, ` (3)` и т. д. Копия каждого файла пишется во временный файл рядом
+/// и переименовывается, поэтому недокачанный файл в папке не появляется.
+pub(crate) fn export_to_directory(
+    source: &Path,
+    paths: &StemPaths,
+    dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(dir).with_context(|| format!("создание {}", dir.display()))?;
+    let base = export_base_name(source);
+    let (vocals, instrumental) = export_pair_paths(dir, &base);
+    let mut saved = Vec::with_capacity(2);
+    for (src, dst) in [
+        (&paths.vocals, &vocals),
+        (&paths.instrumental, &instrumental),
+    ] {
+        if let Err(error) = copy_file_atomically(src, dst) {
+            for path in &saved {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        saved.push(dst.clone());
+    }
+    Ok(saved)
+}
+
+/// Имя трека для файлов в «Загрузках»: без расширения и недопустимых в
+/// имени файла символов; пустое имя заменяется на `track`.
+fn export_base_name(source: &Path) -> String {
+    let raw = source
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("track");
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "track".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Свободная пара путей для вокала и инструментала в `dir`.
+fn export_pair_paths(dir: &Path, base: &str) -> (PathBuf, PathBuf) {
+    for index in 1u32..=99_999 {
+        let name = if index == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} ({index})")
+        };
+        let vocals = dir.join(format!("{name} - вокал.wav"));
+        let instrumental = dir.join(format!("{name} - инструментал.wav"));
+        if !vocals.exists() && !instrumental.exists() {
+            return (vocals, instrumental);
+        }
+    }
+    // Практически недостижимо: даже тысячи сохранений одной песни не
+    // исчерпают 99999 суффиксов. Крайний случай всё равно не затирает
+    // существующие файлы.
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let name = format!("{base} ({unique})");
+    (
+        dir.join(format!("{name} - вокал.wav")),
+        dir.join(format!("{name} - инструментал.wav")),
+    )
+}
+
+fn copy_file_atomically(src: &Path, dst: &Path) -> Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = temp_sibling(dst, &format!("{}-{unique}", std::process::id()));
+    let result = fs::copy(src, &tmp)
+        .with_context(|| format!("копирование {} → {}", src.display(), tmp.display()))
+        .and_then(|_| {
+            fs::rename(&tmp, dst)
+                .with_context(|| format!("переименование {} → {}", tmp.display(), dst.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Источник воспроизведения двух синхронных стемов с плавным переключением.
 pub(crate) struct StemSource {
     vocals: hound::WavReader<BufReader<File>>,
@@ -1064,7 +1387,8 @@ impl StemSource {
     }
 
     fn apply_target_gains(&mut self) {
-        let (voice_gain, inst_gain) = StemMode::from_bits(self.mode.load(Ordering::Relaxed)).gains();
+        let (voice_gain, inst_gain) =
+            StemMode::from_bits(self.mode.load(Ordering::Relaxed)).gains();
         self.voice_gain = voice_gain;
         self.inst_gain = inst_gain;
     }
@@ -1096,8 +1420,7 @@ impl Iterator for StemSource {
                 return None;
             }
         };
-        let (target_v, target_i) =
-            StemMode::from_bits(self.mode.load(Ordering::Relaxed)).gains();
+        let (target_v, target_i) = StemMode::from_bits(self.mode.load(Ordering::Relaxed)).gains();
         self.voice_gain += (target_v - self.voice_gain) * self.gain_coeff;
         self.inst_gain += (target_i - self.inst_gain) * self.gain_coeff;
         if (target_v - self.voice_gain).abs() < 1e-6 {
@@ -1259,6 +1582,99 @@ mod tests {
     }
 
     #[test]
+    fn direct_wav_decode_reads_float_stereo_and_pcm_mono() {
+        let dir = temp_dir("wav-direct");
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+
+        // Float 32 stereo: значения переносятся без изменений.
+        let stereo = dir.join("float.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&stereo, spec).unwrap();
+        for frame in 0..4_i32 {
+            writer.write_sample(frame as f32 / 8.0).unwrap();
+            writer.write_sample(-(frame as f32) / 8.0).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (left, right) = decode_wav_direct(&stereo, &cancel, &shutdown)
+            .unwrap()
+            .expect("WAV 44,1 кГц должен идти быстрым путём");
+        assert_eq!(left.len(), 4);
+        for frame in 0..4_i32 {
+            assert_eq!(left[frame as usize], frame as f32 / 8.0);
+            assert_eq!(right[frame as usize], -(frame as f32) / 8.0);
+        }
+
+        // PCM 16 mono: дублируется в оба канала, шкала [-1, 1).
+        let mono = dir.join("mono16.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&mono, spec).unwrap();
+        for sample in [0_i16, 16_384, -32_768, 8_192] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (left, right) = decode_wav_direct(&mono, &cancel, &shutdown)
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, vec![0.0, 0.5, -1.0, 0.25]);
+        assert_eq!(left, right);
+
+        // PCM 24 stereo: hound отдаёт знаковое 24-битное значение в i32.
+        let pcm24 = dir.join("stereo24.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&pcm24, spec).unwrap();
+        writer.write_sample(4_194_304_i32).unwrap();
+        writer.write_sample(-2_097_152_i32).unwrap();
+        writer.finalize().unwrap();
+        let (left, right) = decode_wav_direct(&pcm24, &cancel, &shutdown)
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, vec![0.5]);
+        assert_eq!(right, vec![-0.25]);
+
+        // Другая частота и не-WAV — отдаём общему декодеру.
+        let other_rate = dir.join("48k.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&other_rate, spec).unwrap();
+        writer.write_sample(0.25_f32).unwrap();
+        writer.write_sample(0.25_f32).unwrap();
+        writer.finalize().unwrap();
+        assert!(
+            decode_wav_direct(&other_rate, &cancel, &shutdown)
+                .unwrap()
+                .is_none()
+        );
+        let flac = dir.join("track.flac");
+        assert!(
+            decode_wav_direct(&flac, &cancel, &shutdown)
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stem_cache_paths_are_created_for_existing_source_and_validated() {
         let dir = temp_dir("cache-paths");
         let source = dir.join("track.wav");
@@ -1290,8 +1706,7 @@ mod tests {
         let track = std::env::var_os("WINPLAYER_STEM_E2E_TRACK")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../target/stemtest/test_20s.wav")
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stemtest/test_20s.wav")
             });
         assert!(track.is_file(), "нет тестового трека: {}", track.display());
 
@@ -1325,7 +1740,74 @@ mod tests {
         assert_eq!(found.frames, paths.frames);
         // Оба стема декодируются и имеют одинаковую длину.
         for path in [&paths.vocals, &paths.instrumental] {
-            assert!(valid_wav_frames(path).is_some(), "битый кэш {}", path.display());
+            assert!(
+                valid_wav_frames(path).is_some(),
+                "битый кэш {}",
+                path.display()
+            );
         }
+    }
+
+    #[test]
+    fn export_stems_copies_both_to_target_without_overwriting() {
+        let root = temp_dir("export");
+        let source = root.join("Песня: тест.wav");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let paths = StemPaths {
+            vocals: cache.join("v.wav"),
+            instrumental: cache.join("i.wav"),
+            frames: 128,
+        };
+        write_test_stem(&paths.vocals, 0.25, 0.5, 128);
+        write_test_stem(&paths.instrumental, -0.25, -0.5, 128);
+
+        let downloads = root.join("Downloads");
+        let first = export_to_directory(&source, &paths, &downloads).unwrap();
+        assert_eq!(
+            first,
+            vec![
+                downloads.join("Песня_ тест - вокал.wav"),
+                downloads.join("Песня_ тест - инструментал.wav"),
+            ]
+        );
+        assert_eq!(
+            valid_wav_frames(&first[0]),
+            Some(128),
+            "вокал сохранился как валидный WAV"
+        );
+        assert_eq!(
+            fs::read(&first[0]).unwrap(),
+            fs::read(&paths.vocals).unwrap()
+        );
+        assert_eq!(
+            fs::read(&first[1]).unwrap(),
+            fs::read(&paths.instrumental).unwrap()
+        );
+
+        // Повторное сохранение не затирает прежнюю пару.
+        let second = export_to_directory(&source, &paths, &downloads).unwrap();
+        assert_eq!(
+            second,
+            vec![
+                downloads.join("Песня_ тест (2) - вокал.wav"),
+                downloads.join("Песня_ тест (2) - инструментал.wav"),
+            ]
+        );
+        assert!(first.iter().all(|path| path.is_file()));
+        assert!(second.iter().all(|path| path.is_file()));
+
+        // Ошибка на втором файле откатывает уже скопированный первый.
+        fs::remove_file(&paths.instrumental).unwrap();
+        assert!(export_to_directory(&source, &paths, &downloads).is_err());
+        assert!(!downloads.join("Песня_ тест (3) - вокал.wav").exists());
+        assert!(
+            !downloads
+                .join("Песня_ тест (3) - инструментал.wav")
+                .exists()
+        );
+        assert!(second.iter().all(|path| path.is_file()));
+
+        let _ = fs::remove_dir_all(root);
     }
 }

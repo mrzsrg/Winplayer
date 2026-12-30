@@ -34,6 +34,18 @@ impl App {
         // запрошена, а автозапуск должен пережить неудачное открытие звука.
         self.silence_requested = false;
         self.silent_autoplay = autoplay;
+        // Стемы не переносим на новый трек: движок уходит на обычный микс
+        // (команда встаёт в очередь перед `Open`, который и сбросит задачу
+        // разделения), защёлки «1-4»/«3-2» «Ноты» отжимаются, а пауза ради
+        // сепарации — отписывается.
+        self.audio.set_stem_mode(StemMode::Mix);
+        self.stem_holds_playback = false;
+        self.stem_paused_deck = false;
+        for state in &mut self.states {
+            if state.kind == WindowKind::Nota && state.renderer.nota_reset_stem() {
+                state.window.request_redraw();
+            }
+        }
         // Отправляем асинхронную команду на аудиопоток.
         self.audio.open(&entry.path);
         // Видео декодируется отдельным потоком: SourceReader сам решит,
@@ -1063,6 +1075,16 @@ impl App {
             return;
         }
         log::info!("Track ended, handling repeat/shuffle");
+        // Обработанный стем-трек закончился: «Нота» жмёт Stop — защёлка
+        // транспорта отщёлкивается со щелчком, механика опускается. Стем
+        // на следующий трек не переносится: плейлист идёт обычным миксом.
+        if self.audio.stem_mode() != StemMode::Mix {
+            log::info!("Stem: track ended, stopping nota transport");
+            self.stem_holds_playback = false;
+            self.stem_paused_deck = false;
+            self.audio.set_stem_mode(StemMode::Mix);
+            self.stop_nota_transport();
+        }
         if self.playlist.repeat() == RepeatMode::One {
             log::info!("Repeat mode: One, restarting current track");
             self.audio.restart();

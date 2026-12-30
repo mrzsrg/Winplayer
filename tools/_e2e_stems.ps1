@@ -74,6 +74,11 @@ $VinylPlatter = @(954.0, 936.0, 10.0, 10.0)
 $NotaPlay = @(518.0, 1545.0, 130.0, 248.0)
 $NotaKey14 = @(259.0, 2075.0, 91.0, 89.0)
 $NotaKey32 = @(259.0, 2213.0, 91.0, 89.0)
+# Окно лент счётчика «Ноты» (NOTA_COUNTER_FRAME) и левая катушка (внутри
+# диска, вокруг оси 633,633): на них проверяется «счётчик едет, катушки
+# стоят» во время подготовки стемов.
+$NotaCounterRect = @(1156.0, 1085.0, 191.0, 58.0)
+$NotaReelRect = @(433.0, 433.0, 400.0, 400.0)
 
 function Get-AppWindows {
     param([int]$ProcessId)
@@ -105,6 +110,9 @@ function Wait-Window {
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     while ((Get-Date) -lt $deadline) {
         $windows = Get-AppWindows -ProcessId $ProcessId
+        # Точное имя важнее префикса: рядом с «WINPLAYER VINYL» теперь
+        # открывается «WINPLAYER VINYL DJ», и оба начинаются одинаково.
+        if ($windows.ContainsKey($Prefix)) { return $windows[$Prefix] }
         foreach ($title in $windows.Keys) {
             if ($title.StartsWith($Prefix)) { return $windows[$title] }
         }
@@ -155,6 +163,9 @@ function Send-DesignClick {
 function Get-ClientBitmap {
     param([IntPtr]$Hwnd, [int]$Width, [int]$Height)
 
+    if ($Width -le 0 -or $Height -le 0) {
+        throw "invalid client size ${Width}x$Height for hwnd $($Hwnd.ToInt64())"
+    }
     $bitmap = [System.Drawing.Bitmap]::new($Width, $Height)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $hdc = $graphics.GetHdc()
@@ -203,8 +214,21 @@ function Compare-Pixels {
 function Get-DesignFrame {
     param([IntPtr]$Hwnd, [double[]]$Rect, [double[]]$Design)
 
-    $size = Get-ClientSize -Hwnd $Hwnd
-    $bitmap = Get-ClientBitmap -Hwnd $Hwnd -Width $size[0] -Height $size[1]
+    # Во время шторма (TDR, пересоздание swapchain'а) окно на миг может
+    # отдать нулевой клиентский размер — Bitmap тогда падает с «Parameter
+    # is not valid». Ждём живой размер до пяти попыток.
+    $bitmap = $null
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $size = Get-ClientSize -Hwnd $Hwnd
+        if ($size[0] -gt 0 -and $size[1] -gt 0) {
+            $bitmap = Get-ClientBitmap -Hwnd $Hwnd -Width $size[0] -Height $size[1]
+            break
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    if ($null -eq $bitmap) {
+        throw "client size stayed zero for hwnd $($Hwnd.ToInt64())"
+    }
     try {
         $scaleX = $bitmap.Width / $Design[0]
         $scaleY = $bitmap.Height / $Design[1]
@@ -330,8 +354,48 @@ try {
     } else {
         Write-Host '  ??  DirectML недоступен — смотрим, не упала ли сепарация на CPU'
     }
+    # Прогресс пошёл: катушки «Ноты» замирают, а счётчик одометром
+    # докручивается к проценту подготовки. В логе «preparing… N%» —
+    # многоточие U+2026, поэтому в паттерне любые символы (устойчиво и к
+    # кодировке файла).
+    $prog = Wait-LogLine -Path $script:logPath -Pattern 'preparing.{1,3}50%' -TimeoutMs ($SeparateTimeoutSec * 1000)
+    if (-not $prog) {
+        Add-Failure 'прогресс сепарации не дошёл до 50%'
+    } else {
+        $c1 = Get-DesignFrame -Hwnd $nota -Rect $NotaCounterRect -Design $NotaDesign
+        $r1 = Get-DesignFrame -Hwnd $nota -Rect $NotaReelRect -Design $NotaDesign
+        Start-Sleep -Milliseconds 2500
+        $c2 = Get-DesignFrame -Hwnd $nota -Rect $NotaCounterRect -Design $NotaDesign
+        $r2 = Get-DesignFrame -Hwnd $nota -Rect $NotaReelRect -Design $NotaDesign
+        $cd = Compare-Pixels -First $c1 -Second $c2 -Limit $Tolerance
+        $rd = Compare-Pixels -First $r1 -Second $r2 -Limit $Tolerance
+        if ($cd -lt $MinDiff) {
+            Add-Failure ("счётчик не докручивается во время подготовки ({0} px)" -f $cd)
+        } else {
+            Write-Host ("  ok  счётчик докручивается: {0} px" -f $cd)
+        }
+        if ($rd -gt $MinDiff) {
+            Add-Failure ("катушки крутятся во время подготовки ({0} px)" -f $rd)
+        } else {
+            Write-Host ("  ok  катушки замерли: {0} px" -f $rd)
+        }
+    }
     Expect-Log 'Stem: separated' ($SeparateTimeoutSec * 1000) 'Stem: separated' | Out-Null
     Expect-Log 'Stem: (switched to separated stems|opened ready stems)' 30000 'Stem: switched/opened stems' | Out-Null
+    # Обработка шла без звука: по готовности дека снимается с паузы и
+    # трек продолжает играть уже стемами.
+    Expect-Log 'Stem: separation finished, resuming playback' 30000 'Stem: deck resumes after separation' | Out-Null
+    # После удержания счётчика катушки должны раскрутиться.
+    Start-Sleep -Milliseconds 1800
+    $r3 = Get-DesignFrame -Hwnd $nota -Rect $NotaReelRect -Design $NotaDesign
+    Start-Sleep -Milliseconds 1200
+    $r4 = Get-DesignFrame -Hwnd $nota -Rect $NotaReelRect -Design $NotaDesign
+    $rd2 = Compare-Pixels -First $r3 -Second $r4 -Limit $Tolerance
+    if ($rd2 -lt $MinDiff) {
+        Add-Failure ("катушки не раскрутились после сепарации ({0} px)" -f $rd2)
+    } else {
+        Write-Host ("  ok  катушки раскрутились после сепарации: {0} px" -f $rd2)
+    }
 
     # ── «3-2»: инструментал из готового кэша ───────────────────────────────
     Write-Host ''

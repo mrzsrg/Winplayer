@@ -260,7 +260,12 @@ impl App {
             .window
             .outer_position()
             .unwrap_or(PhysicalPosition::new(0, 0));
-        let attached = if kind == WindowKind::Main {
+        // Главное окно тянет за собой пристыкованный плейлист, а основная
+        // вертушка «винила» — примкнутую DJ-вертушку: вместе они двигаются
+        // как одна группа. Саму DJ-вертушку тянем отдельно: при захвате она
+        // отлипает от основной, а при отпускании рядом с ней снова
+        // примагничивается (`end_window_drag` → `snap_group`).
+        let attached = if kind == WindowKind::Main || kind == WindowKind::Vinyl {
             self.attached_group(kind)
         } else {
             vec![kind]

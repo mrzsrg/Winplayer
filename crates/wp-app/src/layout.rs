@@ -52,6 +52,12 @@ pub(crate) fn window_layout(kind: WindowKind) -> (LogicalPosition<f64>, LogicalS
             LogicalPosition::new(10.0, 10.0),
             LogicalSize::new(width as f64, height as f64),
         ),
+        // DJ-вертушка встаёт рядом с основным «винилом»; точную позицию
+        // ставит open_vinyl_view.
+        WindowKind::VinylDj => (
+            LogicalPosition::new(10.0, 10.0),
+            LogicalSize::new(width as f64, height as f64),
+        ),
     }
 }
 
@@ -64,6 +70,7 @@ pub(crate) fn sprite_dir(kind: WindowKind) -> &'static str {
         WindowKind::Kassette => "assets/sprites/kassettes",
         WindowKind::Nota => "assets/sprites/nota_203",
         WindowKind::Vinyl => "assets/sprites/vinyl_record_player",
+        WindowKind::VinylDj => "assets/sprites/vinyl_dj_player",
     }
 }
 
@@ -219,6 +226,42 @@ pub(crate) fn asset_root() -> PathBuf {
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Папка «Загрузки» текущего пользователя.
+///
+/// Нужна кнопке сохранения стемов «Ноты»: обработанные вокал и инструментал
+/// автоматически копируются туда без диалога. Сначала спрашиваем системную
+/// известную папку `FOLDERID_Downloads` (она учитывает перенос «Загрузок» на
+/// другой диск и OneDrive), затем откатываемся на `%USERPROFILE%\Downloads`,
+/// а в крайнем случае — на `%LOCALAPPDATA%\Winplayer\Downloads`.
+pub(crate) fn downloads_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dir) = windows_downloads_dir() {
+        return dir;
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads");
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Winplayer")
+        .join("Downloads")
+}
+
+#[cfg(windows)]
+fn windows_downloads_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY: `SHGetKnownFolderPath` выдаёт строку, выделенную COM-аллокатором;
+    // читаем её до освобождения через `CoTaskMemFree`.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let path = raw.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+        path
+    }
 }
 
 /// Показывает пользователю сообщение в отдельном потоке, не блокируя UI.

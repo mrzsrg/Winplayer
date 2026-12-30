@@ -26,7 +26,7 @@ pub use graphics::state::PlaylistRow;
 pub(crate) use graphics::*;
 pub(crate) use kassette::*;
 pub(crate) use nota::*;
-pub use nota::{NotaKey, NotaPress, NotaStem, NotaStatus, NotaTransport};
+pub use nota::{NotaKey, NotaPress, NotaStatus, NotaStem, NotaTransport};
 pub use renderer::{Renderer, VideoNotice};
 // Скорость пластинки нужна приложению «винила»: скретч переводит поворот
 // диска в руке в секунды позиции по этой же скорости (паритет с PWA).
@@ -34,8 +34,8 @@ pub(crate) use shape::*;
 pub(crate) use text::*;
 pub(crate) use texture::*;
 pub use video::{VideoControlHit, VideoSurface};
-pub use vinyl::VINYL_DISK_SPEED;
 pub(crate) use vinyl::*;
+pub use vinyl::{VINYL_DISK_SPEED, VINYL_PITCH_NEUTRAL};
 
 /// Общий GPU-контекст: один Instance, один Adapter, один Device и одна Queue
 /// на все окна приложения. Создаётся один раз при старте, чтобы не дублировать

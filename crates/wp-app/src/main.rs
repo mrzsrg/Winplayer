@@ -18,11 +18,11 @@ use winit::platform::windows::WindowAttributesExtWindows;
 
 use wp_audio::{
     AudioDriver, AudioPlaylist, PlaybackState as AudioPlaybackState, PlaylistEntry, RepeatMode,
-    StemMode,
+    StemMode, StemStatus,
 };
 use wp_core::WindowKind;
 use wp_ui::{
-    ButtonAction, GpuContext, NotaKey, NotaPress, NotaStem, NotaStatus, NotaTransport, PlaylistRow,
+    ButtonAction, GpuContext, NotaKey, NotaPress, NotaStatus, NotaStem, NotaTransport, PlaylistRow,
     PowerState, RenderError, Renderer, VINYL_DISK_SPEED, VideoControlHit, VideoNotice,
     VideoSurface,
 };
@@ -47,8 +47,8 @@ use session::{Session, load_session};
 use smtc::Smtc;
 
 pub(crate) use layout::{
-    SNAP_DISTANCE, asset_root, pin_window_origin, recordings_dir, resize_zone, show_message,
-    snap_candidates, sprite_dir, video_controls_dir, window_layout,
+    SNAP_DISTANCE, asset_root, downloads_dir, pin_window_origin, recordings_dir, resize_zone,
+    show_message, snap_candidates, sprite_dir, video_controls_dir, window_layout,
 };
 pub(crate) use library::{
     LibraryFolder, expand_media_paths, is_media_path, load_library_cache, music_folder,
@@ -89,15 +89,22 @@ const FULLSCREEN_CONTROLS_ZONE: f64 = 0.80;
 const DROP_DELAY: Duration = Duration::from_millis(120);
 const SEEK_THROTTLE: Duration = Duration::from_millis(100);
 
-/// Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
-/// в руке (удержание левой кнопки). Аудиодвижок делает seek этой частотой — звук
-/// следует за рукой; между seek'ами плеер доигрывает текущий кусок на 1×.
-/// Паритет: `VINYL_SCRATCH_SEEK_MS` в `mobile/nota/src/vinyl.ts`.
-/// Оговорка: в веб-«Ноте-203» на iPhone этим интервалом ограничены только
-/// далёкие догоняющие seek'и — звук там ведёт переменный `playbackRate`
-/// буферного источника (намеренное расхождение, см. CHANGELOG, раздел
-/// «Мобильная версия»); Windows-версия по-прежнему шлёт только позицию.
+/// Скретч «винила»: как часто позиция уходит в аудиодвижок в запасном пути
+/// через seek (без готового буфера, длинный трек). Звук с готовым буфером
+/// ведёт переменный голос, а этот интервал ограничивает только далёкие
+/// уточняющие seek'и. Паритет: `VINYL_SCRATCH_SEEK_MS` в
+/// `mobile/nota/src/vinyl.ts`.
 const VINYL_SCRATCH_SEEK_INTERVAL: Duration = Duration::from_millis(25);
+/// Скретч «винила»: постоянная сглаживания скорости руки, с. Паритет:
+/// `VINYL_SCRATCH_RATE_TAU` в `mobile/nota/src/vinyl.ts`.
+const VINYL_SCRATCH_RATE_TAU: f64 = 0.025;
+/// Скретч «винила»: предел скорости руки относительно 1× в обе стороны.
+/// Паритет: `VINYL_SCRATCH_RATE_MAX` в `mobile/nota/src/vinyl.ts`.
+const VINYL_SCRATCH_RATE_MAX: f32 = 8.0;
+/// Скретч «винила»: порог нулевой скорости — ниже него рука считается
+/// замершей, чтобы звук не тянулся на остатках фильтра. Паритет:
+/// `VINYL_SCRATCH_RATE_EPS` в `mobile/nota/src/vinyl.ts`.
+const VINYL_SCRATCH_RATE_EPS: f64 = 0.02;
 /// Скретч «винила»: рука замерла дольше этого — позиция закрепляется
 /// (столл): звук так же замирает, как пластинка под рукой. Паритет:
 /// `VINYL_SCRATCH_STALL_MS` в `mobile/nota/src/vinyl.ts`.
@@ -105,6 +112,13 @@ const VINYL_SCRATCH_STALL_DELAY: Duration = Duration::from_millis(120);
 /// Скретч «винила»: отступ от конца ленты, чтобы дотягивание руки до самого
 /// конца не обрывало трек посреди скретча — конец придёт после отпускания.
 const VINYL_SCRATCH_END_MARGIN: f64 = 0.01;
+/// Скретч «винила»: период тика скорости руки. Индикаторы «Ноты» и «винила»
+/// идут раз в 30 мс, но скорость голоса должна следовать за рукой гладко
+/// (~60 Гц, как кадр на iPhone): иначе «вжух-вжух» ступенится по 30 мс.
+const VINYL_SCRATCH_FRAME: Duration = Duration::from_millis(16);
+/// Период кадра, пока счётчик «Ноты» ведёт обратный отсчёт подготовки стемов:
+/// одометр должен ехать плавно, а не рывками общего тика индикаторов.
+const NOTA_STEM_FRAME: Duration = Duration::from_millis(16);
 
 /// Шаг громкости: одна цифра индикатора «VOL LVL» (0..10).
 const VOLUME_STEP: f32 = 0.1;
@@ -367,6 +381,9 @@ struct App {
     /// звука идут за курсором (см. `start_vinyl_scratch`). `None` — пластинка
     /// не в руке.
     vinyl_scratch: Option<VinylScratch>,
+    /// Ручное вращение DJ-пластинки: угол диска и скорость голоса DJ. Позиция и
+    /// вывод основного трека при этом не трогаются.
+    vinyl_dj_scratch: Option<VinylDjScratch>,
     /// Кнопка «ЗАПИСЬ» нажата и команда запуска записи уже отправлена, но
     /// аудиопоток мог её ещё не обработать. Нужно, чтобы Stop/выключение
     /// питания не потерялись из-за гонки с запуском.
@@ -375,6 +392,16 @@ struct App {
     /// отложенный результат прошлой записи не должен снимать защёлку REC
     /// у уже начатой следующей.
     record_outstanding: usize,
+    /// Намерение «поставить деку на паузу ради сепарации»: нажата «1-4»/«3-2»,
+    /// тиковый синхронизатор подтвердит паузу, как только движок заявит
+    /// `Preparing` (команда `SetStemMode` ещё могла не дойти до потока).
+    stem_holds_playback: bool,
+    /// Деку фактически поставила на паузу сепарация: по готовности
+    /// (`Ready`/`Failed`) её нужно снова запустить.
+    stem_paused_deck: bool,
+    /// Момент перехода движка в `Preparing` — по нему тиковый синхронизатор
+    /// оценивает остаток сепарации для обратного отсчёта счётчика «Ноты».
+    stem_job_started: Option<Instant>,
     /// Последние применённые громкость и баланс — по их изменению включается
     /// временный показ показаний. `None` до первой синхронизации.
     last_volume: Option<f64>,
@@ -420,6 +447,44 @@ struct VinylScratch {
     /// Момент последней отправки позиции: отправки троттлятся
     /// `VINYL_SCRATCH_SEEK_INTERVAL`.
     last_seek: Instant,
+    /// Столл уже закреплён: рука замерла, позиция дослана один раз, а вывод
+    /// заморожен (запасной путь без голоса). Повторные seek'и идут только
+    /// после нового движения руки. Паритет: `stalled` в `mobile/nota/src/app.ts`.
+    stalled: bool,
+    /// Вывод сейчас заморожен нашим `SetScratchFreeze(true)` — его нужно
+    /// разморозить при движении руки или отпускании пластинки.
+    frozen: bool,
+    /// Сглаженная скорость руки (секунд трека за секунду, знак — направление):
+    /// каждый тик уходит в голос скретча, как `scratchRate` на iPhone.
+    rate: f32,
+    /// Момент предыдущего тика оценки скорости руки.
+    last_tick: Instant,
+    /// Позиция звука на предыдущем тике (для производной скорости).
+    last_tick_position: f64,
+    /// Звук ведёт переменный голос `ScratchVoice` (буфер трека готов в
+    /// движке). `false` — запасной путь через seek и заморозку вывода.
+    voice: bool,
+}
+
+/// Состояние ручного вращения DJ-пластинки: угол диска, скорость руки и
+/// признак готовности независимого голоса скретча текущего трека. Позиция
+/// основного трека здесь не хранится — её голос DJ не сбивает.
+#[derive(Clone, Copy, Debug)]
+struct VinylDjScratch {
+    /// Угол курсора в момент захвата (рад).
+    last_angle: f32,
+    /// Накопленный поворот руки (рад).
+    accumulated: f32,
+    /// Угол DJ-диска в момент захвата (рад).
+    disc_angle: f32,
+    /// Сглаженная скорость руки (оборотов в секунду относительно 33⅓).
+    rate: f32,
+    /// Момент предыдущего тика оценки скорости.
+    last_tick: Instant,
+    /// Накопленный угол на предыдущем тике.
+    last_tick_angle: f32,
+    /// Звучит ли уже отдельный голос DJ-скретча (буфер трека готов).
+    voice: bool,
 }
 
 impl HoldRepeat {
@@ -663,8 +728,12 @@ impl App {
             silence_requested: false,
             vinyl_pending_start: false,
             vinyl_scratch: None,
+            vinyl_dj_scratch: None,
             record_requested: false,
             record_outstanding: 0,
+            stem_holds_playback: false,
+            stem_paused_deck: false,
+            stem_job_started: None,
             last_volume: None,
             last_balance: None,
         }
@@ -831,7 +900,7 @@ impl App {
     /// Применяет изменения UI к аудиодвижку (громкость, баланс, seek, тембр).
     fn sync_ui_to_audio(&mut self, window_id: WindowId, force_seek: bool) {
         let can_seek = force_seek || self.last_seek.elapsed() >= SEEK_THROTTLE;
-        let (kind, volume, balance, seek, bass, treble, pitch) = {
+        let (kind, volume, balance, seek, bass, treble, pitch, pitch_level) = {
             let Some(state) = self.state_mut(window_id) else {
                 return;
             };
@@ -848,7 +917,17 @@ impl App {
             // Темп «винила»: множитель ручки строуба. Для остальных окон он
             // равен 1.0 (ручки там нет).
             let pitch = state.renderer.vinyl_pitch();
-            (kind, volume, balance, seek, bass, treble, pitch)
+            let pitch_level = state.renderer.vinyl_pitch_level();
+            (
+                kind,
+                volume,
+                balance,
+                seek,
+                bass,
+                treble,
+                pitch,
+                pitch_level,
+            )
         };
         match kind {
             WindowKind::Main => {
@@ -879,14 +958,32 @@ impl App {
             }
             WindowKind::Playlist | WindowKind::Library => {}
             WindowKind::Kassette => {}
-            WindowKind::Vinyl => {
+            WindowKind::Vinyl | WindowKind::VinylDj => {
                 // У «винила» два регулятора: бегунок громкости и ручка
                 // строуба. Баланс и тембр здесь не трогаем, иначе положение
                 // ручек главного окна сбрасывалось бы дефолтами.
-                self.audio.set_volume(volume);
+                //
+                // Громкость у окон независимая: основной «винил» ведёт
+                // громкость трека, DJ-вертушка — громкость своего голоса,
+                // поэтому ручка DJ не глушит музыку, а ручка основного окна
+                // не меняет эффект.
+                if kind == WindowKind::Vinyl {
+                    self.audio.set_volume(volume);
+                } else {
+                    self.audio.set_dj_volume(volume);
+                }
                 // Скорость пластинки и звука — один и тот же множитель:
                 // ±8 % как у Technics SL-1210 MK7.
                 self.audio.set_speed(pitch);
+                // Ручка строуба остаётся одной на обе вертушки.
+                for state in &mut self.states {
+                    if state.kind != kind
+                        && matches!(state.kind, WindowKind::Vinyl | WindowKind::VinylDj)
+                        && state.renderer.set_vinyl_pitch_level(pitch_level)
+                    {
+                        state.window.request_redraw();
+                    }
+                }
             }
             WindowKind::Nota => {
                 // Регуляторы «СПРОИЗВЕДЕНИЕ» магнитофона — уровни каналов

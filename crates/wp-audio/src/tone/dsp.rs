@@ -45,7 +45,7 @@ pub(crate) struct DspSource {
 /// Баланс сводит каналы к одному (как регулятор BALANCE главного окна), а
 /// уровни каналов «Ноты» ослабляют каждый канал отдельно: 1.0 — полная
 /// громкость, 0.0 — канал молчит.
-pub(super) fn channel_gains(
+pub(crate) fn channel_gains(
     volume: f32,
     balance: f32,
     left_level: f32,

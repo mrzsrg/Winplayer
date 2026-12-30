@@ -48,6 +48,19 @@ impl Renderer {
         changed_skin
     }
 
+    /// Катушки «кассеты» замирают на время подготовки стемов (см.
+    /// [`Renderer::set_nota_stem_preparing`]): рендерер перестаёт грузить
+    /// GPU кадрами катушек ровно тогда, когда их отбирает сепарация.
+    /// Возвращает `true`, если состояние изменилось.
+    pub fn set_stem_preparing(&mut self, preparing: bool) -> bool {
+        if self.stem_preparing != preparing {
+            self.stem_preparing = preparing;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Прокручивает катушки (только во время воспроизведения).
     ///
     /// Возвращает `true`, если катушки действительно повернулись и окно нужно
@@ -56,7 +69,7 @@ impl Renderer {
         let Some(state) = self.kassette.as_mut() else {
             return false;
         };
-        if !spinning || state.specs.is_empty() {
+        if !spinning || self.stem_preparing || state.specs.is_empty() {
             return false;
         }
         state.angle_1 = (state.angle_1 + dt_secs * KASSETTE_LEFT_WHEEL_SPEED) % TAU;

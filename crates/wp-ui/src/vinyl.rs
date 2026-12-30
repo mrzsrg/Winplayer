@@ -32,6 +32,70 @@ pub(crate) const VINYL_TRACK_TITLE: [f32; 4] = [765.0, 1024.0, 386.0, 129.0];
 /// пыль в PSD смещают прямоугольник слоя, и вращение вокруг его центра давало
 /// бы заметное биение пластинки относительно шпинделя и неподвижного блика.
 pub(crate) const VINYL_DISK_PIVOT: [f32; 2] = [953.0, 937.5];
+
+/// Геометрия DJ-вертушки (`vinyl_dj_player.psd`). Панель, платтер, ручки и
+/// кнопки совпадают с основным «винилом»; отличаются диск, блик, ось и
+/// готовый слой тонарма `tonarm_on` (широкое полотно, лежащее на пластинке).
+/// Этикетка DJ-диска без площадки названия трека (`vinyl_track_title`).
+pub(crate) const DJ_DISK: [f32; 4] = [251.0, 236.0, 1402.0, 1402.0];
+pub(crate) const DJ_DISK_GLINT: [f32; 4] = [250.0, 236.0, 1405.0, 1404.0];
+pub(crate) const DJ_DISK_PIVOT: [f32; 2] = [952.0, 937.0];
+pub(crate) const DJ_TONARM_ON: [f32; 4] = [1163.0, 177.0, 1025.0, 1409.0];
+/// Радиусы зоны захвата бороздок DJ-пластинки (полотно 1402×1402): кромка
+/// этикетки ≈ 251 px, край диска ≈ 700 px.
+pub(crate) const DJ_SCRATCH_R_INNER: f32 = 251.0;
+pub(crate) const DJ_SCRATCH_R_OUTER: f32 = 700.0;
+
+/// Принадлежит ли окно семейству «винила» (основное или DJ).
+pub(crate) fn is_vinyl_kind(kind: WindowKind) -> bool {
+    matches!(kind, WindowKind::Vinyl | WindowKind::VinylDj)
+}
+
+/// Ось вращения пластинки для конкретного окна семейства «винила».
+pub(crate) fn vinyl_disk_pivot_for(kind: WindowKind) -> [f32; 2] {
+    if kind == WindowKind::VinylDj {
+        DJ_DISK_PIVOT
+    } else {
+        VINYL_DISK_PIVOT
+    }
+}
+
+/// Прямоугольник площадки названия: только у основного «винила».
+/// У DJ-вертушки площадки `vinyl_track_title` и текста на этикетке нет.
+pub(crate) fn vinyl_title_rect_for(kind: WindowKind) -> Option<[f32; 4]> {
+    if kind != WindowKind::Vinyl {
+        return None;
+    }
+    let track = VINYL_TRACK_TITLE;
+    let width = track[2] * 0.74;
+    let center_x = vinyl_disk_pivot_for(kind)[0];
+    Some([
+        center_x - width * 0.5,
+        track[1] + track[3] * 0.15,
+        width,
+        track[3] * 0.50,
+    ])
+}
+
+/// Попадает ли точка в кольцо бороздок пластинки конкретного окна.
+pub(crate) fn vinyl_scratch_hit_for(kind: WindowKind, point: [f32; 2]) -> bool {
+    let pivot = vinyl_disk_pivot_for(kind);
+    let (inner, outer) = if kind == WindowKind::VinylDj {
+        (DJ_SCRATCH_R_INNER, DJ_SCRATCH_R_OUTER)
+    } else {
+        (VINYL_SCRATCH_R_INNER, VINYL_SCRATCH_R_OUTER)
+    };
+    let dx = point[0] - pivot[0];
+    let dy = point[1] - pivot[1];
+    let dist2 = dx * dx + dy * dy;
+    (inner * inner..=outer * outer).contains(&dist2)
+}
+
+/// Угол точки относительно оси пластинки конкретного окна (рад).
+pub(crate) fn vinyl_scratch_angle_for(kind: WindowKind, point: [f32; 2]) -> f32 {
+    let pivot = vinyl_disk_pivot_for(kind);
+    (point[1] - pivot[1]).atan2(point[0] - pivot[0])
+}
 pub(crate) const VINYL_SPINDLE: [f32; 4] = [928.0, 912.0, 46.0, 46.0];
 pub(crate) const VINYL_MECHANISM: [f32; 4] = [1615.0, 166.0, 662.0, 697.0];
 pub(crate) const VINYL_TONARM: [f32; 4] = [1659.0, 145.0, 411.0, 1653.0];
@@ -85,7 +149,7 @@ pub(crate) const VINYL_SEEK_SPEED_FACTOR: f32 = 10.0;
 pub(crate) const VINYL_PITCH_RANGE: f32 = 0.08;
 
 /// Нейтральное положение ручки (0 %): середина полного хода.
-pub(crate) const VINYL_PITCH_NEUTRAL: f32 = 0.5;
+pub const VINYL_PITCH_NEUTRAL: f32 = 0.5;
 
 /// Полный угол поворота ручки от −8 % до +8 %. Ход в 240° оставляет ручку
 /// читаемой и хорошо заметной на фоне панели.
@@ -156,19 +220,17 @@ pub(crate) fn vinyl_platter_hit(point: [f32; 2]) -> bool {
 /// Попадает ли точка в кольцо бороздок пластинки (зона «диджейского» захвата):
 /// чёрная область между этикеткой и краем диска. Паритет: `vinylScratchHit`
 /// в `mobile/nota/src/vinyl.ts`.
+#[cfg(test)]
 pub(crate) fn vinyl_scratch_hit(point: [f32; 2]) -> bool {
-    let dx = point[0] - VINYL_DISK_PIVOT[0];
-    let dy = point[1] - VINYL_DISK_PIVOT[1];
-    let dist2 = dx * dx + dy * dy;
-    (VINYL_SCRATCH_R_INNER * VINYL_SCRATCH_R_INNER..=VINYL_SCRATCH_R_OUTER * VINYL_SCRATCH_R_OUTER)
-        .contains(&dist2)
+    vinyl_scratch_hit_for(WindowKind::Vinyl, point)
 }
 
 /// Угол точки относительно оси пластинки (рад): отсчёт для руки во время
 /// скретча — рука «берёт» пластинку под этим углом и водит её вокруг оси.
 /// Паритет: `vinylScratchAngle` в `mobile/nota/src/vinyl.ts`.
+#[cfg(test)]
 pub(crate) fn vinyl_scratch_angle(point: [f32; 2]) -> f32 {
-    (point[1] - VINYL_DISK_PIVOT[1]).atan2(point[0] - VINYL_DISK_PIVOT[0])
+    vinyl_scratch_angle_for(WindowKind::Vinyl, point)
 }
 
 /// Центр пластинки: вокруг него вращаются диск, площадка названия и текст.
@@ -176,6 +238,7 @@ pub(crate) fn vinyl_scratch_angle(point: [f32; 2]) -> f32 {
 /// Ось берётся из центра отверстия этикетки ([`VINYL_DISK_PIVOT`]), а не из
 /// центра bbox слоя: у переработанного PSD прозрачные поля слоя `disk`
 /// несимметричны, и по bbox пластинка «била» бы при вращении.
+#[cfg(test)]
 pub(crate) fn vinyl_disk_pivot() -> [f32; 2] {
     VINYL_DISK_PIVOT
 }
@@ -221,15 +284,9 @@ pub(crate) fn vinyl_pitch_drag_level(start_level: f32, dy: f32) -> f32 {
 /// сегмента, чтобы длинная строка не вылезла за его сужающийся низ. Тот же
 /// прямоугольник используют растеризация текста и поворот текстового квада
 /// (надпись написана на пластинке и крутится с ней).
+#[cfg(test)]
 pub(crate) fn vinyl_title_rect() -> [f32; 4] {
-    let width = VINYL_TRACK_TITLE[2] * 0.74;
-    let center_x = VINYL_DISK_PIVOT[0];
-    [
-        center_x - width * 0.5,
-        VINYL_TRACK_TITLE[1] + VINYL_TRACK_TITLE[3] * 0.15,
-        width,
-        VINYL_TRACK_TITLE[3] * 0.50,
-    ]
+    vinyl_title_rect_for(WindowKind::Vinyl).expect("у основного винила есть площадка названия")
 }
 
 /// Кнопки панели «винила». Функции — как в главном окне: питание,

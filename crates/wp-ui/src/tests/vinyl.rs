@@ -5,9 +5,21 @@ fn vinyl_sprites() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sprites/vinyl_record_player")
 }
 
+/// Папка спрайтов DJ-вертушки.
+fn vinyl_dj_sprites() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sprites/vinyl_dj_player")
+}
+
 /// Полотно PNG спрайта «винила».
 fn vinyl_canvas(name: &str) -> (u32, u32) {
     let path = vinyl_sprites().join(format!("{name}.png"));
+    image::image_dimensions(&path)
+        .unwrap_or_else(|error| panic!("size of {}: {error}", path.display()))
+}
+
+/// Полотно PNG спрайта DJ-вертушки.
+fn vinyl_dj_canvas(name: &str) -> (u32, u32) {
+    let path = vinyl_dj_sprites().join(format!("{name}.png"));
     image::image_dimensions(&path)
         .unwrap_or_else(|error| panic!("size of {}: {error}", path.display()))
 }
@@ -472,6 +484,120 @@ fn vinyl_scratch_zone_covers_the_grooves_but_not_the_label() {
     const {
         assert!(VINYL_SCRATCH_R_INNER > 250.0);
     };
+}
+
+#[test]
+fn vinyl_dj_sprites_match_their_draw_rects() {
+    // DJ-вертушка собрана из своего PSD: общие с основным «винилом» панели
+    // и кнопки имеют те же прямоугольники, а диск, блик, этикетка и готовый
+    // тонарм на пластинке — собственную геометрию.
+    let layers: [(&str, [f32; 4]); 11] = [
+        ("vinyl_platter", VINYL_PLATTER),
+        ("speed_control_light_off", VINYL_SPEED_CONTROL),
+        ("speed_control_light_on", VINYL_SPEED_CONTROL),
+        ("vinyl_strobe_knob", VINYL_STROBE_KNOB),
+        ("vinyl_strobe_knob_glint", VINYL_STROBE_KNOB_GLINT),
+        ("vinyl_disk", DJ_DISK),
+        ("vinyl_disk_glint", DJ_DISK_GLINT),
+        ("vinyl_spindle", VINYL_SPINDLE),
+        ("vinyl_mechanism", VINYL_MECHANISM),
+        ("vinyl_tonarm", VINYL_TONARM),
+        ("vinyl_tonarm_on", DJ_TONARM_ON),
+    ];
+    for (name, rect) in layers {
+        assert_eq!(
+            vinyl_dj_canvas(name),
+            (rect[2] as u32, rect[3] as u32),
+            "{name}: полотно PNG DJ не совпадает с draw-rect {rect:?}"
+        );
+    }
+    for name in [
+        "vinyl_under_tonarm",
+        "vinyl_fixator_open",
+        "vinyl_fixator_closed",
+        "vinyl_volume_thumb",
+    ] {
+        let (width, height) = vinyl_dj_canvas(name);
+        let (main_width, main_height) = vinyl_canvas(name);
+        assert_eq!(
+            (width, height),
+            (main_width, main_height),
+            "{name}: DJ-слой отличается от общего слоя"
+        );
+    }
+    for button in &VINYL_BUTTONS {
+        for name in [button.normal, button.hover, button.pressed] {
+            assert_eq!(
+                vinyl_dj_canvas(name),
+                (button.rect[2] as u32, button.rect[3] as u32),
+                "{name}: полотно PNG DJ не совпадает с зоной кнопки {:?}",
+                button.rect
+            );
+        }
+    }
+    assert_eq!(
+        WindowKind::VinylDj.design_size(),
+        WindowKind::Vinyl.design_size(),
+        "DJ-окно должно иметь ту же design-геометрию панели"
+    );
+    assert_eq!(
+        WindowKind::VinylDj.base_size(),
+        WindowKind::Vinyl.base_size(),
+        "DJ-окно должно масштабироваться как основной винил"
+    );
+}
+
+#[test]
+fn vinyl_dj_disk_and_scratch_zone_match_the_export() {
+    // Ось диска DJ — центр блика и отверстия этикетки.
+    let glint_center = [
+        DJ_DISK_GLINT[0] + DJ_DISK_GLINT[2] * 0.5,
+        DJ_DISK_GLINT[1] + DJ_DISK_GLINT[3] * 0.5,
+    ];
+    assert!(
+        (DJ_DISK_PIVOT[0] - glint_center[0]).abs() <= 3.0
+            && (DJ_DISK_PIVOT[1] - glint_center[1]).abs() <= 3.0,
+        "ось DJ-диска {:?} не совпадает с центром блика {glint_center:?}",
+        DJ_DISK_PIVOT
+    );
+    assert!(vinyl_scratch_hit_for(
+        WindowKind::VinylDj,
+        [DJ_DISK_PIVOT[0] + 500.0, DJ_DISK_PIVOT[1]]
+    ));
+    assert!(!vinyl_scratch_hit_for(WindowKind::VinylDj, DJ_DISK_PIVOT));
+    assert!(!vinyl_scratch_hit_for(
+        WindowKind::VinylDj,
+        [
+            DJ_DISK_PIVOT[0] + DJ_SCRATCH_R_OUTER + 1.0,
+            DJ_DISK_PIVOT[1]
+        ]
+    ));
+    assert!(DJ_SCRATCH_R_OUTER <= DJ_DISK[2].min(DJ_DISK[3]) * 0.5);
+    // У DJ-вертушки нет площадки названия на этикетке: надпись печатается
+    // только у основного «винила», а спрайт `vinyl_track_title` в DJ-окно
+    // не загружается и не рисуется.
+    assert!(
+        vinyl_title_rect_for(WindowKind::VinylDj).is_none(),
+        "у DJ-вертушки не должно быть площадки названия трека"
+    );
+    assert!(
+        vinyl_title_rect_for(WindowKind::Vinyl).is_some(),
+        "у основного «винила» площадка названия должна остаться"
+    );
+}
+
+#[test]
+fn vinyl_dj_mode_has_no_motor_and_keeps_tonearm_on_record() {
+    // DJ-вертушка не крутится сама: при включении диск стоит, тонарм сразу
+    // лежит на пластинке (слой tonarm_on), а при выключении уходит домой.
+    assert_eq!(vinyl_disk_pivot_for(WindowKind::VinylDj), DJ_DISK_PIVOT);
+    assert_eq!(vinyl_disk_pivot_for(WindowKind::Vinyl), VINYL_DISK_PIVOT);
+    let kind = WindowKind::VinylDj;
+    assert_eq!(
+        kind.background_asset(),
+        "assets/sprites/vinyl_dj_player/vinyl_background.png"
+    );
+    assert_eq!(kind.title(), "WINPLAYER VINYL DJ");
 }
 
 #[test]

@@ -59,6 +59,7 @@ impl App {
             ButtonAction::NotaKey(NotaKey::OneFour | NotaKey::ThreeTwo) => {
                 self.nota_apply_stem(press.status)
             }
+            ButtonAction::NotaKey(NotaKey::ZeroZero) => self.nota_save_stems(),
             ButtonAction::NotaStop
             | ButtonAction::NotaPrev
             | ButtonAction::NotaPlay
@@ -204,9 +205,10 @@ impl App {
     /// Клавиши дорожек «1-4» (вокал) и «3-2» (инструментал): передаёт
     /// выбранный стем в аудиодвижок.
     ///
-    /// Если стемы ещё не готовы, движок продолжает играть полный микс и
-    /// запускает фоновое разделение; по готовности источник переключается
-    /// кроссфейдом. Лог `Nota: stem ...` — по нему e2e-скрипт проверяет,
+    /// Если стемы ещё не готовы, движок запускает фоновое разделение, а
+    /// деку на время обработки ставит на паузу тиковый синхронизатор
+    /// (`stem_holds_playback`): намерение подтверждается по `Preparing`,
+    /// по готовности дека снимается с паузы. Лог `Nota: stem ...` — по нему e2e-скрипт проверяет,
     /// что нажатие дошло.
     pub(crate) fn nota_apply_stem(&mut self, status: NotaStatus) {
         let mode = match status.stem {
@@ -215,6 +217,21 @@ impl App {
             NotaStem::Instrumental => StemMode::Instrumental,
         };
         self.audio.set_stem_mode(mode);
+        if mode != StemMode::Mix {
+            // Обработка идёт без звука: паузу поставит тиковый
+            // синхронизатор, как только движок заявит `Preparing`.
+            self.stem_holds_playback = true;
+        } else {
+            // Вернулись на микс до готовности: идущая сепарация продолжается
+            // в фоне (результат попадёт в кэш), но деку больше не держим.
+            self.stem_holds_playback = false;
+            if self.stem_paused_deck {
+                self.stem_paused_deck = false;
+                log::info!("Stem: back to mix, resuming playback");
+                self.play_current();
+                self.set_playback_ui();
+            }
+        }
         log::info!(
             "Nota: stem {}",
             match mode {
@@ -223,6 +240,43 @@ impl App {
                 StemMode::Instrumental => "instrumental",
             }
         );
+    }
+
+    /// Клавиша «00» под «1-4»/«3-2»: сохраняет обработанные стемы текущего
+    /// трека (вокал и инструментал) в папку «Загрузки» без диалога.
+    ///
+    /// Если разделение ещё идёт, движок сам дождётся готовности и сохранит
+    /// файлы; если для трека его ещё не запускали — запустит и сохранит.
+    /// Ошибка сохранения приходит из аудиопотока и показывается сообщением
+    /// (`poll_stem_export_result`).
+    pub(crate) fn nota_save_stems(&mut self) {
+        let dir = downloads_dir();
+        log::info!("Nota: save stems to {}", dir.display());
+        self.audio.export_stems(&dir);
+    }
+
+    /// Забирает итоги фонового сохранения стемов в «Загрузки»: успех
+    /// остаётся в журнале, ошибка показывается пользователю сообщением.
+    pub(crate) fn poll_stem_export_result(&mut self) -> bool {
+        let Some(result) = self.audio.take_stem_export_result() else {
+            return false;
+        };
+        if let Some(error) = result.error {
+            log::error!("Nota: stems save failed: {error}");
+            show_message(
+                "WINPLAYER — сохранение стемов",
+                &format!("Не удалось сохранить стемы: {error}"),
+            );
+        } else {
+            let files = result
+                .files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!("Nota: stems saved: {files}");
+        }
+        true
     }
 
     pub(crate) fn nota_sound_path(&self, name: &str) -> PathBuf {
@@ -493,6 +547,11 @@ impl App {
                 }
             }
             NotaTransport::None => {
+                // Stop: намерение «пауза ради сепарации» отписывается, чтобы
+                // готовая дека не снимала паузу насильно. Сама сепарация
+                // (если шла) доделывается в фоне и попадёт в кэш.
+                self.stem_holds_playback = false;
+                self.stem_paused_deck = false;
                 self.cancel_nota_rewind(false);
                 self.audio.pause();
             }

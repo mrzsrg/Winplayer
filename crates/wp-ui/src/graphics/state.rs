@@ -239,7 +239,7 @@ pub(crate) fn button_specs(kind: WindowKind) -> &'static [ButtonSpec] {
         WindowKind::Playlist => &PLAYLIST_BUTTONS,
         WindowKind::Library => &LIBRARY_BUTTONS,
         WindowKind::Kassette => &[],
-        WindowKind::Vinyl => &VINYL_BUTTONS,
+        WindowKind::Vinyl | WindowKind::VinylDj => &VINYL_BUTTONS,
         WindowKind::Nota => &NOTA_BUTTONS,
     }
 }

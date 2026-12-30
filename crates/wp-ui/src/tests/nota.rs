@@ -964,3 +964,153 @@ fn nota_silhouette_drops_reels_without_tape() {
         masks.with_reels.row(row)
     );
 }
+
+#[test]
+fn stem_gate_holds_reels_and_counts_down_to_completion() {
+    // Подготовка стемов: катушки стоят, счётчик одометром ведёт обратный
+    // отсчёт к остатку в секундах, затем держит «000» `NOTA_STEM_HOLD`
+    // секунд и отпускает.
+    let mut nota = NotaState::new();
+    nota.counter = 312.0;
+    nota.stem_preparing = true;
+    nota.stem_target = 55.0;
+    nota.stem_target_smooth = nota.counter;
+
+    // Первый кадр: катушки заперты, счётчик поехал к 55 (обратный отсчёт).
+    assert!(!nota_stem_gate(&mut nota, 0.1));
+    assert!(nota.counter < 312.0 && nota.counter > 55.0);
+    for _ in 0..60 {
+        nota_stem_gate(&mut nota, 0.1);
+    }
+    assert!(
+        (nota.counter - 55.0).abs() < 0.01,
+        "счётчик встал на {}",
+        nota.counter
+    );
+
+    // Завершение сепарации: «000» держат `NOTA_STEM_HOLD` секунд.
+    nota.stem_preparing = false;
+    nota.stem_hold = NOTA_STEM_HOLD;
+    assert!(!nota_stem_gate(&mut nota, 0.1));
+    // 200 кадров по 0.01 с — дольше удержания, но счётчик успевает доехать.
+    for _ in 0..200 {
+        nota_stem_gate(&mut nota, 0.01);
+    }
+    assert!(
+        nota.counter.abs() < 0.01,
+        "удержание не довело до «000»: {}",
+        nota.counter
+    );
+
+    // Удержание истекло: катушки свободны, гейт счётчик больше не трогает.
+    let before = nota.counter;
+    assert!(nota_stem_gate(&mut nota, 0.1));
+    assert_eq!(nota.counter, before);
+}
+
+#[test]
+fn stem_counter_glides_smoothly_and_independent_of_frame_rate() {
+    // Счётчик едет к цели пружиной: без скачков за кадр, монотонно, и
+    // траектория почти не зависит от частоты кадров (16 мс против 33 мс).
+    let simulate = |dt: f32, steps: usize| -> (Vec<f32>, f32, f32) {
+        let mut nota = NotaState::new();
+        nota.counter = 100.0;
+        nota.stem_preparing = true;
+        nota.stem_target = 100.0;
+        nota.stem_target_smooth = 100.0;
+        // Дали счётчику устояться и резко сменили оценку остатка.
+        nota.stem_target = 30.0;
+        let mut max_step = 0.0f32;
+        let mut previous = nota.counter;
+        let mut samples = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            assert!(!nota_stem_gate(&mut nota, dt));
+            let step = (nota.counter - previous).abs();
+            max_step = max_step.max(step);
+            // Назад (вверх) счётчик не откатывается: цель всё время ниже.
+            assert!(nota.counter <= previous + 1e-5);
+            previous = nota.counter;
+            samples.push(nota.counter);
+        }
+        (samples, max_step, nota.stem_velocity)
+    };
+    let (fast, fast_step, _) = simulate(1.0 / 60.0, 240);
+    let (slow, slow_step, _) = simulate(1.0 / 30.0, 120);
+    // За один 16-мс кадр счётчик сдвигается плавно, не прыгает на десятки.
+    assert!(
+        fast_step < 4.0,
+        "слишком большой шаг счётчика за кадр: {fast_step}"
+    );
+    assert!(slow_step < 8.0);
+    // Через четыре секунды оба режима пришли к одной точке.
+    let fast_end = *fast.last().unwrap();
+    let slow_end = *slow.last().unwrap();
+    assert!(
+        (fast_end - 30.0).abs() < 0.01 && (slow_end - 30.0).abs() < 0.01,
+        "не доехали до цели: {fast_end} / {slow_end}"
+    );
+    // Промежуточные точки тоже близки (разница не больше доли цифры).
+    for (i, slow_value) in slow.iter().enumerate() {
+        // Один кадр 30 Гц — ровно два кадра 60 Гц.
+        let fast_value = fast[i * 2 + 1];
+        assert!(
+            (fast_value - slow_value).abs() < 0.1,
+            "кадры {i}: 60 Гц {fast_value}, 30 Гц {slow_value}"
+        );
+    }
+}
+
+#[test]
+fn stem_counter_damps_staircase_target_without_reversing() {
+    // Прогресс приходит ступеньками: оценка остатка то подрастает, то
+    // падает, но сглаженная цель и пружина ведут счётчик плавно, без
+    // рывков скорости на каждой ступеньке.
+    let mut nota = NotaState::new();
+    nota.counter = 80.0;
+    nota.stem_preparing = true;
+    nota.stem_target = 80.0;
+    nota.stem_target_smooth = 80.0;
+    let mut previous = nota.counter;
+    let mut previous_step = 0.0f32;
+    let mut reversals = 0;
+    for frame in 0..180 {
+        // Каждые ~0.4 с оценка скачет вниз на 4 с, между скачками чуть растёт.
+        if frame % 24 == 0 {
+            nota.stem_target -= 4.0;
+        } else {
+            nota.stem_target += 0.05;
+        }
+        assert!(!nota_stem_gate(&mut nota, 1.0 / 60.0));
+        let step = nota.counter - previous;
+        // Ускорение ограничено: разница шагов соседних кадров мала.
+        assert!(
+            (step - previous_step).abs() < 1.0,
+            "рывок скорости на кадре {frame}: {previous_step} → {step}"
+        );
+        if step > 1e-4 {
+            reversals += 1;
+        }
+        previous_step = step;
+        previous = nota.counter;
+    }
+    assert!(reversals <= 1, "счётчик дёргался назад {reversals} раз");
+}
+
+#[test]
+fn nota_mechanism_moves_while_stem_counter_counts() {
+    // Пока идёт подготовка стемов (и удержание «000»), окно «Ноты» должно
+    // просыпаться на кадр счётчика, даже если транспорт стоит на паузе.
+    let mut nota = NotaState::new();
+    nota.power_on = true;
+    nota.has_tracks = true;
+    nota.transport = NotaTransport::Play;
+    nota.paused = true;
+    assert!(!nota_mechanism_moving(&nota));
+    nota.stem_preparing = true;
+    assert!(nota_mechanism_moving(&nota));
+    nota.stem_preparing = false;
+    nota.stem_hold = NOTA_STEM_HOLD;
+    assert!(nota_mechanism_moving(&nota));
+    nota.stem_hold = 0.0;
+    assert!(!nota_mechanism_moving(&nota));
+}

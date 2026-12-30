@@ -21,9 +21,9 @@ impl Renderer {
             // «Ноту» тоже тянем за любое свободное место: кнопки
             // обрабатываются раньше, поэтому клик по ним не начинает drag.
             WindowKind::Nota => f32::INFINITY,
-            // «Винил» тянем за любое свободное место: бегунок громкости
-            // и кнопки обрабатываются раньше.
-            WindowKind::Vinyl => f32::INFINITY,
+            // «Винил» и DJ-вертушку тянем за любое свободное место: бегунок
+            // громкости, ручка строуба и кнопки обрабатываются раньше.
+            WindowKind::Vinyl | WindowKind::VinylDj => f32::INFINITY,
         };
         point[1] < limit
     }
@@ -95,7 +95,9 @@ impl Renderer {
         // его в состояние окна (`Renderer::set_vinyl_power`), поэтому у этого
         // рендерера поле `power` всегда Off — берём состояние из vinyl.
         let powered = match self.kind {
-            WindowKind::Vinyl => self.vinyl.as_ref().is_some_and(|vinyl| vinyl.power_on),
+            WindowKind::Vinyl | WindowKind::VinylDj => {
+                self.vinyl.as_ref().is_some_and(|vinyl| vinyl.power_on)
+            }
             _ => self.power_is_on(),
         };
         // На выключенном приборе горит только лампочка самой кнопки питания:

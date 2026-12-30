@@ -617,8 +617,10 @@ impl Renderer {
                     }
                 }
             }
-            WindowKind::Vinyl => {
+            WindowKind::Vinyl | WindowKind::VinylDj => {
+                let dj = self.kind == WindowKind::VinylDj;
                 if let Some(vinyl) = self.vinyl.as_ref() {
+                    let disk_pivot = vinyl_disk_pivot_for(self.kind);
                     // Опорный диск виден и без пластинки: это вертушка
                     // проигрывателя, её ничего не закрывает. Диск вращается
                     // вместе с пластинкой (тот же угол и ось шпинделя).
@@ -629,7 +631,7 @@ impl Renderer {
                         self.design_size,
                         "vinyl_platter".to_owned(),
                         VINYL_PLATTER,
-                        vinyl_disk_pivot(),
+                        disk_pivot,
                         vinyl.angle,
                     );
                     // Регулятор скорости (OFF/33/45) стоит на панели рядом с
@@ -674,14 +676,13 @@ impl Renderer {
                     // Пластинка лежит на опорном диске и крутится вокруг
                     // шпинделя; без диска в плейлисте её нет вовсе.
                     if vinyl.has_tracks {
-                        let disk_pivot = vinyl_disk_pivot();
                         push_sprite_alpha_rotated(
                             &mut draws,
                             &mut vertices,
                             &self.sprites,
                             self.design_size,
                             "vinyl_disk".to_owned(),
-                            VINYL_DISK,
+                            if dj { DJ_DISK } else { VINYL_DISK },
                             disk_pivot,
                             vinyl.angle,
                         );
@@ -695,21 +696,24 @@ impl Renderer {
                             &self.sprites,
                             self.design_size,
                             "vinyl_disk_glint".to_owned(),
-                            VINYL_DISK_GLINT,
+                            if dj { DJ_DISK_GLINT } else { VINYL_DISK_GLINT },
                         );
-                        // Площадка названия — часть этикетки: надпись написана
-                        // на пластинке, поэтому площадка и текст поверх неё
-                        // крутятся вместе с диском вокруг шпинделя.
-                        push_sprite_alpha_rotated(
-                            &mut draws,
-                            &mut vertices,
-                            &self.sprites,
-                            self.design_size,
-                            "vinyl_track_title".to_owned(),
-                            VINYL_TRACK_TITLE,
-                            disk_pivot,
-                            vinyl.angle,
-                        );
+                        // Площадка названия — часть этикетки основного
+                        // «винила»: надпись написана на пластинке, поэтому
+                        // площадка и текст поверх неё крутятся вместе с диском
+                        // вокруг шпинделя. У DJ-вертушки этикетка без названия.
+                        if !dj {
+                            push_sprite_alpha_rotated(
+                                &mut draws,
+                                &mut vertices,
+                                &self.sprites,
+                                self.design_size,
+                                "vinyl_track_title".to_owned(),
+                                VINYL_TRACK_TITLE,
+                                disk_pivot,
+                                vinyl.angle,
+                            );
+                        }
                     }
                     // Шпиндель держит пластинку, поэтому лежит поверх диска.
                     push_sprite_alpha(
@@ -742,16 +746,42 @@ impl Renderer {
                             VINYL_FIXATOR_OPEN,
                         );
                     }
-                    push_sprite_alpha_rotated(
-                        &mut draws,
-                        &mut vertices,
-                        &self.sprites,
-                        self.design_size,
-                        "vinyl_tonarm".to_owned(),
-                        VINYL_TONARM,
-                        VINYL_TONEARM_PIVOT,
-                        vinyl.arm_angle,
-                    );
+                    if dj {
+                        if vinyl.power_on {
+                            // DJ: готовый слой тонарма на пластинке (без
+                            // поворота — он уже нарисован в этом положении).
+                            push_sprite_alpha(
+                                &mut draws,
+                                &mut vertices,
+                                &self.sprites,
+                                self.design_size,
+                                "vinyl_tonarm_on".to_owned(),
+                                DJ_TONARM_ON,
+                            );
+                        } else {
+                            push_sprite_alpha_rotated(
+                                &mut draws,
+                                &mut vertices,
+                                &self.sprites,
+                                self.design_size,
+                                "vinyl_tonarm".to_owned(),
+                                VINYL_TONARM,
+                                VINYL_TONEARM_PIVOT,
+                                0.0,
+                            );
+                        }
+                    } else {
+                        push_sprite_alpha_rotated(
+                            &mut draws,
+                            &mut vertices,
+                            &self.sprites,
+                            self.design_size,
+                            "vinyl_tonarm".to_owned(),
+                            VINYL_TONARM,
+                            VINYL_TONEARM_PIVOT,
+                            vinyl.arm_angle,
+                        );
+                    }
                     push_sprite_alpha(
                         &mut draws,
                         &mut vertices,
@@ -844,7 +874,7 @@ impl Renderer {
         // по пропорциям и центрируется внутри зоны — как и раньше.
         let by_alpha = matches!(
             self.kind,
-            WindowKind::Main | WindowKind::Nota | WindowKind::Vinyl
+            WindowKind::Main | WindowKind::Nota | WindowKind::Vinyl | WindowKind::VinylDj
         );
         for index in 0..self.buttons.len() {
             let button = self.buttons[index];

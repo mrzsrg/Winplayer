@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// Оценка остатка сепарации в секундах по прогрессу demix (`0.10..0.97`)
+/// и времени, прошедшему с начала demix. `None` — достоверной оценки ещё
+/// нет (загрузка модели, декодирование, запись кэша).
+pub(crate) fn stem_remaining_estimate(elapsed_secs: f32, progress: f32) -> Option<f32> {
+    if progress <= 0.11 {
+        return None;
+    }
+    let done = (progress - 0.10).max(1e-4);
+    let remaining = (0.97 - progress).max(0.0);
+    Some((elapsed_secs * remaining / done).clamp(0.0, 999.0))
+}
+
 impl ApplicationHandler<AppEvent> for App {
     /// Результат диалога выбора файлов, пришедший из фонового потока.
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -195,7 +207,11 @@ impl ApplicationHandler<AppEvent> for App {
         // `handle_track_end`: если трек кончился, игла уже снята с диска —
         // пластинка отпускается на этом же тике.
         self.tick_vinyl_scratch(now);
+        self.tick_vinyl_dj_scratch(now);
         if self.poll_recording_result() {
+            redraw = true;
+        }
+        if self.poll_stem_export_result() {
             redraw = true;
         }
         // Изменение размера применяется с троттлингом: доводим его до
@@ -346,6 +362,70 @@ impl ApplicationHandler<AppEvent> for App {
             if self.nota_rewind.is_some() && self.tick_nota_rewind(dt) {
                 redraw = true;
             }
+            // Фоновая сепарация стемов — свойство режима «Ноты»: обработка
+            // идёт без звука (дека на паузе), катушки «кассеты» и «Ноты»
+            // замирают — рендерер перестаёт грузить GPU кадрами катушек
+            // ровно на время, когда их отбирает сепарация, — а счётчик
+            // «Ноты» ведёт обратный отсчёт до готовности. Состояние
+            // берётся из атомиков AudioDriver, тик 30 мс.
+            let status = self.audio.stem_status();
+            // Вернувшись на микс, пользователь снова слушает обычный трек:
+            // фоновая сепарация может доделываться для кэша, но катушки и
+            // счётчик её больше не ждут.
+            let stem_preparing =
+                status == StemStatus::Preparing && self.audio.stem_mode() != StemMode::Mix;
+            let progress = self.audio.stem_progress();
+            // Обратный отсчёт в секундах: из пройденной доли и темпа
+            // восстанавливается остаток (demix идёт почти линейно, поэтому
+            // оценка честная). Прогресс 0.03..0.10 — загрузка модели и
+            // декодирование: до начала demix (0.10) оценку не строим, а
+            // счётчик ждёт на месте. Дальше demix занимает 0.10..0.97.
+            // До первого отчёта прогресса — потолок 999.
+            if !stem_preparing || progress < 0.10 {
+                self.stem_job_started = None;
+            } else if self.stem_job_started.is_none() {
+                self.stem_job_started = Some(Instant::now());
+            }
+            let stem_target = self.stem_job_started.and_then(|started| {
+                stem_remaining_estimate(started.elapsed().as_secs_f32(), progress)
+            });
+            if self.stem_holds_playback {
+                if stem_preparing {
+                    // Команда `SetStemMode` дошла: пока нейросеть делит
+                    // трек, дека стоит на паузе.
+                    if !self.stem_paused_deck && self.audio.state() == AudioPlaybackState::Playing {
+                        self.audio.pause();
+                        self.stem_paused_deck = true;
+                        self.set_playback_ui();
+                    }
+                } else if self.stem_paused_deck {
+                    // Обработка закончилась (или упала): источник уже со
+                    // стемами — снимаем деку с паузы.
+                    self.stem_paused_deck = false;
+                    self.stem_holds_playback = false;
+                    log::info!("Stem: separation finished, resuming playback");
+                    self.play_current();
+                    // защёлку транспорта «Ноты» не ждём от часов: катушки
+                    // должны ожить в этом же тике.
+                    self.set_playback_ui();
+                } else if status != StemStatus::Idle {
+                    // Тёплый кэш: паузу не ставили, намерение отписано.
+                    // `Idle` — команда ещё в очереди, ждём подтверждения.
+                    self.stem_holds_playback = false;
+                }
+            }
+            for state in &mut self.states {
+                let changed = match state.kind {
+                    WindowKind::Kassette => state.renderer.set_stem_preparing(stem_preparing),
+                    WindowKind::Nota => state
+                        .renderer
+                        .set_nota_stem_preparing(stem_preparing, stem_target),
+                    _ => false,
+                };
+                if changed {
+                    redraw = true;
+                }
+            }
             for state in &mut self.states {
                 if state.window.is_visible() != Some(true) {
                     continue;
@@ -355,14 +435,24 @@ impl ApplicationHandler<AppEvent> for App {
                     WindowKind::Nota => state.renderer.tick_nota(dt, nota_vu_left, nota_vu_right),
                     // Пластинка «винила» крутится под музыку и на паузе, а
                     // тонарм плавно идёт к цели — кадр нужен каждый тик.
-                    WindowKind::Vinyl => state.renderer.advance_vinyl(dt),
+                    WindowKind::Vinyl | WindowKind::VinylDj => state.renderer.advance_vinyl(dt),
                     _ => false,
                 };
                 if changed {
                     redraw = true;
                 }
             }
-            self.next_spectrum = now + SPECTRUM_INTERVAL;
+            let stem_counting = self.states.iter().any(|state| {
+                state.window.is_visible() == Some(true) && state.renderer.nota_stem_counting()
+            });
+            // Счётчик подготовки стемов двигается как одометр: 16-мс кадр
+            // даёт плавный ход лент, как у скретча «винила».
+            self.next_spectrum = now
+                + if stem_counting {
+                    NOTA_STEM_FRAME
+                } else {
+                    SPECTRUM_INTERVAL
+                };
         }
         // Удержание NEXT/PREV в мини-режиме «винил» ускоряет диск с
         // пластинкой до скорости перемотки; состояние актуально после
@@ -375,6 +465,7 @@ impl ApplicationHandler<AppEvent> for App {
             let position = self.audio.position_secs();
             let duration = self.audio.duration_secs();
             let volume = self.audio.volume();
+            let dj_volume = self.audio.dj_volume();
             let balance = self.audio.balance();
             // Часы идут 4 раза в секунду: пока трек играет, обновляется
             // позиция и стрелка seek, а на паузе показания не меняются.
@@ -396,9 +487,13 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     clock_changed = true;
                 }
-                // Бегунок «винила» едет по шкале за уровнем из аудиодвижка:
-                // значение могут менять главное окно и клавиатура.
+                // Бегунки «винила» едут по шкале за своими уровнями из
+                // аудиодвижка: основной — за громкостью трека (её меняют
+                // главное окно и клавиатура), DJ — за своей громкостью «вжуха».
                 if state.kind == WindowKind::Vinyl && state.renderer.set_vinyl_volume(volume) {
+                    clock_changed = true;
+                }
+                if state.kind == WindowKind::VinylDj && state.renderer.set_vinyl_volume(dj_volume) {
                     clock_changed = true;
                 }
             }
@@ -495,6 +590,12 @@ impl ApplicationHandler<AppEvent> for App {
             // Пока окно тянется за угол, просыпаемся на каждый шаг троттлинга:
             // последнее положение курсора должно примениться без задержки.
             wake = wake.min(Instant::now() + RESIZE_STEP);
+        }
+        if self.vinyl_scratch.is_some() || self.vinyl_dj_scratch.is_some() {
+            // Рука держит пластинку: скорость голоса пересчитывается чаще
+            // общего тика индикаторов, даже если курсор на миг замер (тогда
+            // скорость должна плавно уйти в ноль).
+            wake = wake.min(Instant::now() + VINYL_SCRATCH_FRAME);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
@@ -711,7 +812,7 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         // У «винила» есть бегунок громкости: клавиатура шагает
                         // им так же, как в главном окне.
-                        WindowKind::Vinyl => match key {
+                        WindowKind::Vinyl | WindowKind::VinylDj => match key {
                             Key::Named(NamedKey::ArrowUp) => {
                                 state.renderer.nudge_volume(step);
                                 changed = true;
@@ -741,6 +842,13 @@ impl ApplicationHandler<AppEvent> for App {
                         state.cursor = position;
                     }
                     self.move_vinyl_scratch(window_id);
+                    return;
+                }
+                if self.vinyl_dj_scratch.is_some() {
+                    if let Some(state) = self.state_mut(window_id) {
+                        state.cursor = position;
+                    }
+                    self.move_vinyl_dj_scratch(window_id);
                     return;
                 }
                 let (window_dragging, window_resizing) = self
@@ -794,6 +902,9 @@ impl ApplicationHandler<AppEvent> for App {
                 if self.vinyl_scratch.is_some() {
                     self.end_vinyl_scratch(true);
                 }
+                if self.vinyl_dj_scratch.is_some() {
+                    self.end_vinyl_dj_scratch();
+                }
                 self.hold = None;
                 if let Some(state) = self.state_mut(window_id)
                     && state.drag.is_none()
@@ -838,6 +949,9 @@ impl ApplicationHandler<AppEvent> for App {
                                 }
                                 return;
                             }
+                            // У DJ-окна нет перехода в «Ноту»: правый клик
+                            // просто не обрабатываем.
+                            Some(WindowKind::VinylDj) => return,
                             // Возврат к основному интерфейсу — правый клик по
                             // табличке «НОТА» на корпусе магнитофона.
                             Some(WindowKind::Nota) => {
@@ -889,7 +1003,8 @@ impl ApplicationHandler<AppEvent> for App {
                     // Скретч «винила»: удержание левой кнопки на кольце бороздок
                     // берёт пластинку в руку — жест важнее перетаскивания окна и
                     // обычных хит-тестов, поэтому проверяем его первым.
-                    if self.start_vinyl_scratch(window_id) {
+                    if self.start_vinyl_scratch(window_id) || self.start_vinyl_dj_scratch(window_id)
+                    {
                         self.hold = None;
                         return;
                     }
@@ -939,17 +1054,19 @@ impl ApplicationHandler<AppEvent> for App {
                         let pressed =
                             self.state_mut(window_id)
                                 .and_then(|state| match state.kind {
-                                    WindowKind::Nota | WindowKind::Vinyl => state
-                                        .renderer
-                                        .pressed_action()
-                                        .map(|action| (state.kind, action)),
+                                    WindowKind::Nota | WindowKind::Vinyl | WindowKind::VinylDj => {
+                                        state
+                                            .renderer
+                                            .pressed_action()
+                                            .map(|action| (state.kind, action))
+                                    }
                                     _ => None,
                                 });
                         match pressed {
                             Some((WindowKind::Nota, action)) => {
                                 self.nota_press_down(window_id, action);
                             }
-                            Some((WindowKind::Vinyl, _)) => {
+                            Some((WindowKind::Vinyl, _)) | Some((WindowKind::VinylDj, _)) => {
                                 self.play_vinyl_button_sound();
                             }
                             _ => {}
@@ -964,6 +1081,10 @@ impl ApplicationHandler<AppEvent> for App {
                     // мотору; позиция уже догнана тиком, досылаем последнюю.
                     if self.vinyl_scratch.is_some() {
                         self.end_vinyl_scratch(true);
+                        return;
+                    }
+                    if self.vinyl_dj_scratch.is_some() {
+                        self.end_vinyl_dj_scratch();
                         return;
                     }
                     // Если автоповтор уже срабатывал, шаг от самого клика не
@@ -1096,6 +1217,16 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
+            // Окно потеряло фокус посреди удержания пластинки (Alt+Tab):
+            // отпускаем руку, чтобы скретч/«вжух» не застряли.
+            WindowEvent::Focused(false) => {
+                if self.vinyl_scratch.is_some() {
+                    self.end_vinyl_scratch(true);
+                }
+                if self.vinyl_dj_scratch.is_some() {
+                    self.end_vinyl_dj_scratch();
+                }
+            }
             WindowEvent::Resized(event_size) => {
                 if let Some(state) = self.state_mut(window_id) {
                     // Размер берём у самого окна, а не из события: winit
@@ -1158,11 +1289,16 @@ impl ApplicationHandler<AppEvent> for App {
                 let state = &mut self.states[index];
                 match state.render_frame() {
                     Ok(()) => {}
-                    Err(RenderError::Lost | RenderError::Outdated) => {
+                    // `Validation` — невалидная текстура swapchain'а: так
+                    // отвечает поверхность, когда GPU-устройство снято
+                    // драйвером (TDR после тяжёлой сессии DirectML) и ждёт
+                    // пересоздания. Лечится тем же resize; без него окно
+                    // сыплет кадрами в мёртвую поверхность на каждом тике
+                    // (спам в лог + подтормаживание анимации).
+                    Err(RenderError::Lost | RenderError::Outdated | RenderError::Validation) => {
                         state.renderer.resize(state.window.inner_size());
                         state.window.request_redraw();
                     }
-                    Err(error) => log::warn!("render error: {error:?}"),
                 }
             }
             _ => {}

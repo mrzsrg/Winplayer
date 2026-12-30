@@ -21,7 +21,15 @@ impl Renderer {
             let Some(nota) = self.nota.as_mut() else {
                 return false;
             };
-            if nota_advance_reels(nota, dt_secs) {
+            // Пока стемы готовятся (и `NOTA_STEM_HOLD` секунд после),
+            // катушки стоят, а счётчик одометром докручивается до процента
+            // подготовки; движение счётчика — само по себе повод для кадра.
+            let counter_before = nota.counter;
+            let reels_free = nota_stem_gate(nota, dt_secs);
+            if nota.counter != counter_before {
+                dirty = true;
+            }
+            if reels_free && nota_advance_reels(nota, dt_secs) {
                 dirty = true;
             }
             let (signal, source) = if nota.power_on && nota.recording {
@@ -88,6 +96,81 @@ impl Renderer {
     /// Текущее состояние защёлок «Ноты».
     pub fn nota_status(&self) -> Option<NotaStatus> {
         self.nota.as_ref().map(NotaState::status)
+    }
+
+    /// Снимает защёлки «1-4»/«3-2»: режим «Ноты» и каждый новый трек
+    /// начинаются с обычного микса.
+    ///
+    /// Возвращает `true`, если защёлка была и спрайты пересобраны.
+    pub fn nota_reset_stem(&mut self) -> bool {
+        if self.kind != WindowKind::Nota {
+            return false;
+        }
+        let Some(nota) = self.nota.as_mut() else {
+            return false;
+        };
+        if nota.stem != NotaStem::Mix {
+            nota.stem = NotaStem::Mix;
+            self.rebuild_sprites();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Синхронизирует состояние фоновой сепарации стемов: катушки «Ноты»
+    /// замирают, счётчик ведёт обратный отсчёт до завершения (`target_secs`
+    /// — остаток в секундах, оценивается приложением по темпу обработки;
+    /// `None` — достоверной оценки ещё нет, счётчик ждёт на месте).
+    ///
+    /// Вызывается из тика приложения по атомикам `AudioDriver`.
+    /// Переход `подготовка → готово` заводит удержание [`NOTA_STEM_HOLD`]:
+    /// счётчик доводит обратный отсчёт до «000» и держит его — это зримый
+    /// признак завершения, после которого катушки оживают. Возвращает
+    /// `true`, если состояние изменилось и окно нужно перерисовать.
+    pub fn set_nota_stem_preparing(&mut self, preparing: bool, target_secs: Option<f32>) -> bool {
+        if self.kind != WindowKind::Nota {
+            return false;
+        }
+        let Some(nota) = self.nota.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if preparing && !nota.stem_preparing {
+            nota.stem_preparing = true;
+            // До первого реального продвижения сепарации оценка остатка
+            // неизвестна: якорим счётчик на текущем показании, чтобы он не
+            // летел к «999» и потом не возвращался.
+            nota.stem_target = nota.counter;
+            nota.stem_target_smooth = nota.counter;
+            nota.stem_velocity = 0.0;
+            changed = true;
+        } else if !preparing && nota.stem_preparing {
+            nota.stem_preparing = false;
+            nota.stem_hold = NOTA_STEM_HOLD;
+            nota.stem_target = 0.0;
+            nota.stem_target_smooth = 0.0;
+            changed = true;
+        }
+        if preparing && let Some(target) = target_secs {
+            let target = target.clamp(0.0, 999.0);
+            if (target - nota.stem_target).abs() >= 1e-3 {
+                nota.stem_target = target;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Идёт ли сейчас отсчёт счётчика подготовки стемов (или удержание
+    /// «000»): окну «Ноты» нужен более частый кадр, чем общий тик
+    /// индикаторов, иначе одометр дёргается.
+    pub fn nota_stem_counting(&self) -> bool {
+        self.kind == WindowKind::Nota
+            && self
+                .nota
+                .as_ref()
+                .is_some_and(|nota| nota.stem_preparing || nota.stem_hold > 0.0)
     }
 
     /// Включает/выключает питание окна «Ноты».

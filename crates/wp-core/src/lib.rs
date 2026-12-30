@@ -32,6 +32,10 @@ pub enum WindowKind {
     /// «кассета → винил → нота». Открывается правым кликом по кассете,
     /// переход дальше — правым кликом по опорному диску.
     Vinyl,
+    /// Второе окно «винила» — DJ-пластинка рядом с основным проигрывателем:
+    /// транспорт и синхронизация общие, ручное вращение даёт эффект «вжух»
+    /// поверх трека, не сбивая его позицию.
+    VinylDj,
     /// Библиотека папок с аудиофайлами. Использует раскладку и спрайты
     /// плейлиста, но со своим фоном и списком каталогов.
     Library,
@@ -54,7 +58,7 @@ impl WindowKind {
             // Полотно PSD «Нота-203» 2564×2656 / 5.
             Self::Nota => [512.8, 531.2],
             // Полотно PSD «винила» 2338×1940 / DESIGN_SCALE.
-            Self::Vinyl => [584.5, 485.0],
+            Self::Vinyl | Self::VinylDj => [584.5, 485.0],
         }
     }
 
@@ -65,6 +69,7 @@ impl WindowKind {
             Self::Kassette => "WINPLAYER CASSETTE",
             Self::Nota => "WINPLAYER NOTA-203",
             Self::Vinyl => "WINPLAYER VINYL",
+            Self::VinylDj => "WINPLAYER VINYL DJ",
             Self::Library => "WINPLAYER LIBRARY",
         }
     }
@@ -83,6 +88,8 @@ impl WindowKind {
             Self::Nota => "assets/sprites/nota_203/nota_background.png",
             // Панель «винила» — слой `vinyl_background` PSD, динамические узлы — спрайты.
             Self::Vinyl => "assets/sprites/vinyl_record_player/vinyl_background.png",
+            // DJ-вертушка — отдельный экспорт из `vinyl_dj_player.psd`.
+            Self::VinylDj => "assets/sprites/vinyl_dj_player/vinyl_background.png",
         }
     }
 
@@ -96,7 +103,7 @@ impl WindowKind {
             // Непрозрачная часть полотна nota.psd после обрезки полей.
             Self::Nota => [2564.0, 2656.0],
             // Полотно PSD vinyl_record_player.psd целиком.
-            Self::Vinyl => [2338.0, 1940.0],
+            Self::Vinyl | Self::VinylDj => [2338.0, 1940.0],
         }
     }
 }

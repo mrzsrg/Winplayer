@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -35,6 +35,7 @@ mod mf_source;
 mod player;
 mod playlist;
 mod recorder;
+mod scratch;
 mod silence;
 mod state;
 mod stem;
@@ -42,6 +43,9 @@ mod symphonia_source;
 mod tone;
 
 use effects::{EffectData, EffectMixer, EffectsSource};
+use scratch::{
+    ScratchBuffer, ScratchCache, ScratchKey, decode_buffer_cancellable, decode_wav_cancellable,
+};
 pub use tone::{
     BASS_FREQ_HZ, Biquad, NOISE_MAX_DB, NOISE_SHELF_HZ, SpectrumWindow, TONE_MAX_DB,
     TREBLE_FREQ_HZ, Tone, ToneParams,
@@ -63,7 +67,7 @@ pub use playlist::{AudioPlaylist, PlaylistEntry, RepeatMode};
 pub use recorder::RecordingResult;
 pub(crate) use state::PlayerSink;
 pub use state::{AudioReader, AudioState};
-pub use stem::{StemMode, StemStatus};
+pub use stem::{StemExportResult, StemMode, StemStatus};
 
 /// Расширения файлов, которые плеер умеет открыть (звук, видео или картинка).
 ///

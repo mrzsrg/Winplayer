@@ -17,6 +17,41 @@ impl Renderer {
     ///
     /// Возвращает `true`, если что-то двинулось и окно нужно перерисовать.
     pub fn advance_vinyl(&mut self, dt_secs: f32) -> bool {
+        if self.kind == WindowKind::VinylDj {
+            // DJ-вертушка не имеет своего мотора: при включении пластинка
+            // стоит, а тонарм сразу лежит на ней (готовый слой `tonarm_on`).
+            // Угол диска меняет только рука во время скретча.
+            let Some(vinyl) = self.vinyl.as_mut() else {
+                return false;
+            };
+            let mut dirty = false;
+            let target = if vinyl.power_on {
+                VINYL_TONEARM_ON_ANGLE
+            } else {
+                0.0
+            };
+            if (vinyl.arm_angle - target).abs() > f32::EPSILON {
+                vinyl.arm_angle = target;
+                dirty = true;
+            }
+            let fixator_open = vinyl.power_on;
+            if vinyl.fixator_open != fixator_open {
+                vinyl.fixator_open = fixator_open;
+                dirty = true;
+            }
+            vinyl.fixator_delay = 0.0;
+            if vinyl.spin != 0.0 {
+                vinyl.spin = 0.0;
+                dirty = true;
+            }
+            if dirty {
+                self.rebuild_sprites();
+                if let Some(bytes) = self.vinyl_text_quad() {
+                    self.queue.write_buffer(&self.text_buffer, 0, &bytes);
+                }
+            }
+            return dirty;
+        }
         let Some(vinyl) = self.vinyl.as_mut() else {
             return false;
         };
@@ -150,12 +185,34 @@ impl Renderer {
     ///
     /// Возвращает `true`, если что-то сдвинулось и окно нужно перерисовать.
     pub fn vinyl_snap_mechanics(&mut self) -> bool {
-        if self.kind != WindowKind::Vinyl {
+        if !is_vinyl_kind(self.kind) {
             return false;
         }
         let Some(vinyl) = self.vinyl.as_mut() else {
             return false;
         };
+        if self.kind == WindowKind::VinylDj {
+            let target = if vinyl.power_on {
+                VINYL_TONEARM_ON_ANGLE
+            } else {
+                0.0
+            };
+            let mut moved = false;
+            if (vinyl.arm_angle - target).abs() > f32::EPSILON {
+                vinyl.arm_angle = target;
+                moved = true;
+            }
+            if vinyl.fixator_open != vinyl.power_on {
+                vinyl.fixator_open = vinyl.power_on;
+                moved = true;
+            }
+            vinyl.fixator_delay = 0.0;
+            vinyl.spin = 0.0;
+            if moved {
+                self.rebuild_sprites();
+            }
+            return moved;
+        }
         let mut moved = false;
         let target = vinyl.arm_target(self.playback);
         if (vinyl.arm_angle - target).abs() > f32::EPSILON {
@@ -187,7 +244,7 @@ impl Renderer {
     /// опорный диск со шпинделем, а этикетка с названием трека исчезает.
     /// Возвращает `true`, если состояние изменилось и спрайты пересобраны.
     pub fn set_vinyl_tracks(&mut self, tracks: bool) -> bool {
-        if self.kind != WindowKind::Vinyl {
+        if !is_vinyl_kind(self.kind) {
             return false;
         }
         let changed = match self.vinyl.as_mut() {
@@ -210,12 +267,21 @@ impl Renderer {
     /// вращение диска и положение тонарма. Возвращает `true`, если
     /// состояние изменилось.
     pub fn set_vinyl_power(&mut self, on: bool) -> bool {
-        if self.kind != WindowKind::Vinyl {
+        if !is_vinyl_kind(self.kind) {
             return false;
         }
+        let dj = self.kind == WindowKind::VinylDj;
         let changed = match self.vinyl.as_mut() {
             Some(vinyl) if vinyl.power_on != on => {
                 vinyl.power_on = on;
+                if dj {
+                    // DJ: при включении тонарм сразу на пластинке, при
+                    // выключении — возвращается в штатное положение.
+                    vinyl.arm_angle = if on { VINYL_TONEARM_ON_ANGLE } else { 0.0 };
+                    vinyl.fixator_open = on;
+                    vinyl.fixator_delay = 0.0;
+                    vinyl.spin = 0.0;
+                }
                 true
             }
             _ => false,
@@ -226,8 +292,9 @@ impl Renderer {
         changed
     }
 
-    /// Название трека на площадке `track_title`. Возвращает `true`, если
-    /// текст изменился и слой нужно пересобрать.
+    /// Название трека на площадке `track_title` основного «винила».
+    /// У DJ-вертушки названия на этикетке нет: для неё метод ничего не делает.
+    /// Возвращает `true`, если текст изменился и слой нужно пересобрать.
     pub fn set_vinyl_title(&mut self, title: &str) -> bool {
         if self.kind != WindowKind::Vinyl {
             return false;
@@ -249,7 +316,7 @@ impl Renderer {
     /// менять главное окно и клавиатура. Возвращает `true`, если шкала
     /// сдвинулась и окно нужно перерисовать.
     pub fn set_vinyl_volume(&mut self, volume: f64) -> bool {
-        if self.kind != WindowKind::Vinyl {
+        if !is_vinyl_kind(self.kind) {
             return false;
         }
         let volume = volume.clamp(0.0, 1.0) as f32;
@@ -270,16 +337,16 @@ impl Renderer {
     /// скретча (удержание левой кнопки). Требуется надетый диск: по пустому
     /// шпинделю пластинку не схватишь.
     pub fn vinyl_scratch_at(&self, position: PhysicalPosition<f64>) -> bool {
-        self.kind == WindowKind::Vinyl
+        is_vinyl_kind(self.kind)
             && self.vinyl.as_ref().is_some_and(|vinyl| vinyl.has_tracks)
-            && vinyl_scratch_hit(self.design_point(position))
+            && vinyl_scratch_hit_for(self.kind, self.design_point(position))
     }
 
     /// Угол курсора относительно оси пластинки (рад): отсчёт руки во время
     /// скретча. Считается всегда — во время скретча рука может уйти за край
     /// окна (winit держит захват), и угол всё равно должен считаться.
     pub fn vinyl_scratch_angle(&self, position: PhysicalPosition<f64>) -> f32 {
-        vinyl_scratch_angle(self.design_point(position))
+        vinyl_scratch_angle_for(self.kind, self.design_point(position))
     }
 
     /// Текущий угол пластинки (рад): точка отсчёта руки в момент захвата.
@@ -370,7 +437,7 @@ impl Renderer {
 
     /// Попадает ли точка в ручку строуба (design-пространство).
     pub(crate) fn vinyl_pitch_at(&self, point: [f32; 2]) -> bool {
-        self.kind == WindowKind::Vinyl && point_in_rect(VINYL_STROBE_KNOB, point)
+        is_vinyl_kind(self.kind) && point_in_rect(VINYL_STROBE_KNOB, point)
     }
 
     /// Ставит положение ручки строуба (0..1); спрайт повернётся в отрисовке.
@@ -380,9 +447,30 @@ impl Renderer {
         }
     }
 
+    /// Текущее положение ручки строуба (0..1).
+    pub fn vinyl_pitch_level(&self) -> f32 {
+        self.vinyl
+            .as_ref()
+            .map_or(VINYL_PITCH_NEUTRAL, |vinyl| vinyl.pitch_level)
+    }
+
+    /// Синхронно выставляет ручку строуба из другого окна «винила».
+    pub fn set_vinyl_pitch_level(&mut self, level: f32) -> bool {
+        let level = level.clamp(0.0, 1.0);
+        let Some(vinyl) = self.vinyl.as_mut() else {
+            return false;
+        };
+        if (vinyl.pitch_level - level).abs() <= f32::EPSILON {
+            return false;
+        }
+        vinyl.pitch_level = level;
+        self.rebuild_sprites();
+        true
+    }
+
     /// Перетаскивается ли бегунок громкости в точке design-пространства.
     pub(crate) fn vinyl_volume_at(&self, point: [f32; 2]) -> bool {
-        self.kind == WindowKind::Vinyl && point_in_rect(VINYL_VOL_ZONE, point)
+        is_vinyl_kind(self.kind) && point_in_rect(VINYL_VOL_ZONE, point)
     }
 
     /// Ставит громкость по y-координате курсора: бегунок привязан к шкале

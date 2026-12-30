@@ -16,6 +16,7 @@
 #     assets\sprites\kassettes\...
 #     assets\sprites\nota_203\...
 #     assets\sprites\vinyl_record_player\...
+#     assets\sprites\vinyl_dj_player\...     (DJ-вертушка «винила»)
 #     assets\sprites\audio_nota_203\...      (mp3-эффекты клавиш «Ноты»)
 #     assets\sprites\audio_vinyl\...         (mp3-эффект кнопок «винила»)
 #     assets\ort\...                         (onnxruntime.dll + DirectML.dll
@@ -93,7 +94,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README-dist.txt') -Destination 
 # (в списке каталогов ниже их папок нет, поэтому они и не копируются).
 $spriteDirs = @(
     'main_window', 'playlist', 'library', 'kassettes', 'nota_203',
-    'vinyl_record_player', 'video_control', 'audio_nota_203', 'audio_vinyl'
+    'vinyl_record_player', 'vinyl_dj_player', 'video_control', 'audio_nota_203', 'audio_vinyl'
 )
 foreach ($dir in $spriteDirs) {
     $src = Join-Path $root "assets\sprites\$dir"
@@ -103,7 +104,7 @@ foreach ($dir in $spriteDirs) {
     }
     $dst = Join-Path $Destination "assets\sprites\$dir"
     Get-ChildItem -LiteralPath $src -Recurse -File |
-        Where-Object { $_.Extension -in '.png', '.txt', '.mp3' } |
+        Where-Object { $_.Extension -in '.png', '.txt', '.mp3', '.wav' } |
         ForEach-Object {
             $target = Join-Path $dst $_.FullName.Substring($src.Length).TrimStart('\')
             New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null

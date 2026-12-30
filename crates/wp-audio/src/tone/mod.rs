@@ -34,7 +34,7 @@ mod filter;
 mod params;
 mod spectrum;
 
-pub(crate) use dsp::DspSource;
+pub(crate) use dsp::{DspSource, channel_gains};
 pub use filter::Tone;
 pub use params::{Biquad, ToneParams};
 pub use spectrum::SpectrumWindow;

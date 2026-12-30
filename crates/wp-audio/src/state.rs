@@ -78,6 +78,9 @@ pub struct AudioState {
     pub(crate) shared_for_capture: AtomicBool,
 
     pub volume_bits: Arc<AtomicU32>,
+    /// Громкость DJ-вертушки: отдельная от громкости основного трека ручка
+    /// окна `WINPLAYER VINYL DJ`, которой подчиняется голос DJ.
+    pub dj_volume_bits: Arc<AtomicU32>,
     pub balance_bits: Arc<AtomicU32>,
     /// Уровни каналов: регуляторы «СПРОИЗВЕДЕНИЕ» I и II канала магнитофона
     /// «Нота-202». Отдельная пара ручек поверх общей громкости, поэтому по
@@ -103,6 +106,8 @@ pub struct AudioState {
     pub(crate) record_meter_r: Arc<AtomicU32>,
     /// Итоги завершённых записей; UI забирает их по одному.
     recording_results: Mutex<VecDeque<RecordingResult>>,
+    /// Итоги фонового сохранения стемов в «Загрузки».
+    stem_export_results: Mutex<VecDeque<StemExportResult>>,
 
     pub current_path: Mutex<Option<PathBuf>>,
     pub current_info: Mutex<Option<TrackInfo>>,
@@ -118,6 +123,8 @@ pub struct AudioState {
     pub(crate) effect_sink: Mutex<Option<Sink>>,
     /// Кэш декодированных эффектов по пути.
     pub(crate) effect_cache: Mutex<HashMap<PathBuf, Arc<EffectData>>>,
+    /// Буфер текущего трека для скретча «винила» (фоновое декодирование).
+    pub(crate) scratch_cache: Arc<Mutex<ScratchCache>>,
 
     pub spectrum: Arc<SpectrumWindow>,
 
@@ -233,6 +240,18 @@ impl AudioState {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f64
     }
 
+    /// Устанавливает громкость DJ-вертушки (0.0..1.0).
+    pub fn set_dj_volume(&self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0) as f32;
+        self.dj_volume_bits
+            .store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Возвращает текущую громкость DJ-вертушки.
+    pub fn dj_volume(&self) -> f64 {
+        f32::from_bits(self.dj_volume_bits.load(Ordering::Relaxed)) as f64
+    }
+
     /// Есть ли загруженный трек (в том числе после Stop).
     pub fn has_track(&self) -> bool {
         self.current_path.lock_ok().is_some()
@@ -341,6 +360,16 @@ impl AudioState {
         self.recording_results.lock_ok().pop_front()
     }
 
+    /// Забирает итог очередного сохранения стемов (один раз).
+    pub fn take_stem_export_result(&self) -> Option<StemExportResult> {
+        self.stem_export_results.lock_ok().pop_front()
+    }
+
+    /// Публикует итог фонового сохранения стемов для UI.
+    pub(crate) fn finish_stem_export(&self, result: StemExportResult) {
+        self.stem_export_results.lock_ok().push_back(result);
+    }
+
     /// Подготавливает состояние к новой записи.
     pub(crate) fn begin_recording(&self) {
         self.record_meter_l.store(0, Ordering::Relaxed);
@@ -364,7 +393,19 @@ impl AudioState {
     }
 
     /// Текущая позиция в секундах (с учётом времени от начала воспроизведения).
+    ///
+    /// Пока звучит голос скретча «винила», часы идут за его фактической
+    /// позицией: основной вывод на это время стоит на паузе, а рука ведёт
+    /// пластинку переменной скоростью.
     pub fn position_secs(&self) -> f64 {
+        let mixer = self
+            .effect_mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(position) = mixer.scratch_position() {
+            return position;
+        }
+        drop(mixer);
         self.compute_position()
     }
 
@@ -389,6 +430,19 @@ impl AudioState {
     /// Длительность трека в секундах.
     pub fn duration_secs(&self) -> f64 {
         *self.duration_secs.lock_ok()
+    }
+
+    /// Готов ли декодированный буфер скретча для текущего трека.
+    ///
+    /// Пока буфера нет (декодирование ещё идёт, трек длиннее лимита или не
+    /// декодировался), скретч на Windows работает прежним путём через seek.
+    pub fn scratch_ready(&self) -> bool {
+        let current = self.current_path.lock_ok().clone();
+        let cache = self.scratch_cache.lock_ok();
+        cache
+            .ready
+            .as_ref()
+            .is_some_and(|(key, _)| current.as_deref() == Some(key.path.as_path()))
     }
 
     /// Прогресс воспроизведения (0.0..1.0).
@@ -545,6 +599,27 @@ impl AudioState {
         let tone_params = tone.params().clone();
         let tone = Arc::new(Mutex::new(tone));
 
+        let volume_bits = Arc::new(AtomicU32::new(0.7f32.to_bits()));
+        let dj_volume_bits = Arc::new(AtomicU32::new(0.7f32.to_bits()));
+        let balance_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let left_level_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let right_level_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut effect_mixer = EffectMixer::new();
+        effect_mixer.bind_scratch_controls(
+            Arc::clone(&volume_bits),
+            Arc::clone(&balance_bits),
+            Arc::clone(&left_level_bits),
+            Arc::clone(&right_level_bits),
+        );
+        effect_mixer.bind_dj_scratch_controls(
+            Arc::clone(&dj_volume_bits),
+            Arc::clone(&balance_bits),
+            Arc::clone(&left_level_bits),
+            Arc::clone(&right_level_bits),
+        );
+        let effect_mixer = Arc::new(Mutex::new(effect_mixer));
+        let scratch_cache = Arc::new(Mutex::new(ScratchCache::new()));
+
         AudioState {
             sink: Mutex::new(None),
             stream_handle: Mutex::new(None),
@@ -568,10 +643,11 @@ impl AudioState {
             duration_secs: Mutex::new(0.0),
             shared_for_capture: AtomicBool::new(false),
 
-            volume_bits: Arc::new(AtomicU32::new(0.7f32.to_bits())),
-            balance_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
-            left_level_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            right_level_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            volume_bits,
+            dj_volume_bits,
+            balance_bits,
+            left_level_bits,
+            right_level_bits,
             speed_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             live_speed: Mutex::new(None),
             meter_l: Arc::new(AtomicU32::new(0)),
@@ -583,13 +659,15 @@ impl AudioState {
             record_meter_l: Arc::new(AtomicU32::new(0)),
             record_meter_r: Arc::new(AtomicU32::new(0)),
             recording_results: Mutex::new(VecDeque::new()),
+            stem_export_results: Mutex::new(VecDeque::new()),
 
             current_path: Mutex::new(None),
             current_info: Mutex::new(None),
 
-            effect_mixer: Arc::new(Mutex::new(EffectMixer::new())),
+            effect_mixer,
             effect_sink: Mutex::new(None),
             effect_cache: Mutex::new(HashMap::new()),
+            scratch_cache,
 
             spectrum: Arc::new(SpectrumWindow::new(SPECTRUM_WINDOW_SAMPLES)),
 
