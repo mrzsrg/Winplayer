@@ -759,6 +759,109 @@ describe("iOS: декодер темпа берёт байты трека из �
   });
 });
 
+describe("iOS: переключение источника и стемы", () => {
+  it("loadAt переключает источник с сохранением позиции и паузы", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let decodes = 0;
+    context.decodeHandler = async () => {
+      decodes += 1;
+      return { duration: 120 } as AudioBuffer;
+    };
+
+    engine.load("blob:mix", true);
+    await flushMicrotasks();
+    expect(decodes).toBe(1);
+    foreground(engine).currentTime = 42;
+
+    // Вокал: позиция ждёт метаданных, звук продолжается с 42-й секунды.
+    engine.loadAt("blob:vocals", true, 42, "track", null, false);
+    expect(foreground(engine).src).toBe("blob:vocals");
+    expect(background(engine).src).toBe("blob:vocals");
+    await flushMicrotasks();
+    expect(foreground(engine).currentTime).toBe(42);
+    expect(foreground(engine).paused).toBe(false);
+    expect(engine.playing).toBe(true);
+    // Большой WAV-стем заранее целиком не декодируется.
+    expect(decodes).toBe(1);
+
+    // Инструментал на паузе: позиция применяется, но звук не запускается.
+    engine.loadAt("blob:instrumental", false, 10, "track", null, false);
+    await flushMicrotasks();
+    expect(foreground(engine).currentTime).toBe(10);
+    expect(foreground(engine).paused).toBe(true);
+    expect(engine.playing).toBe(false);
+    expect(decodes).toBe(1);
+
+    // Тот же источник: просто seek и намерение играть/пауза.
+    engine.loadAt("blob:instrumental", true, 5);
+    expect(foreground(engine).currentTime).toBe(5);
+    expect(foreground(engine).paused).toBe(false);
+    expect(engine.playing).toBe(true);
+    engine.loadAt("blob:instrumental", false, 7);
+    expect(foreground(engine).currentTime).toBe(7);
+    expect(foreground(engine).paused).toBe(true);
+  });
+
+  it("стем декодируется по требованию при скорости не 1×", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    let decodes = 0;
+    context.decodeHandler = async () => {
+      decodes += 1;
+      return { duration: 120 } as AudioBuffer;
+    };
+
+    engine.loadAt("blob:vocals", true, 10, "track", null, false);
+    await flushMicrotasks();
+    expect(decodes).toBe(0);
+    expect(foreground(engine).paused).toBe(false);
+
+    engine.setRate(0.5);
+    await flushMicrotasks();
+    expect(decodes).toBe(1);
+  });
+
+  it("decodeForStems отдаёт декодеру копию байтов, не трогая текущий трек", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    const decoder = { duration: 60 } as AudioBuffer;
+    const seen: ArrayBuffer[] = [];
+    context.decodeHandler = async (data) => {
+      seen.push(data);
+      return seen.length === 1 ? ({ duration: 120 } as AudioBuffer) : decoder;
+    };
+
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    const bytes = new Uint8Array(64).fill(3).buffer;
+    const buffer = await engine.decodeForStems(bytes);
+
+    expect(buffer).toBe(decoder);
+    expect(seen).toHaveLength(2);
+    expect(seen[1].byteLength).toBe(64);
+    expect(seen[1]).not.toBe(bytes);
+    // Текущий источник и намерение играть не изменились.
+    expect(foreground(engine).src).toBe("blob:track-1");
+    expect(engine.playing).toBe(true);
+  });
+
+  it("decodeForStems без Web Audio сообщает об ошибке", async () => {
+    const engine = new AudioEngine();
+    engine.unlock();
+    expect(engine.ready).toBe(false);
+    await expect(engine.decodeForStems(new ArrayBuffer(8))).rejects.toThrow(
+      "Web Audio недоступен",
+    );
+  });
+});
+
 describe("громкость, темп и перемотка «винила»", () => {
   it("общая громкость применяется к GainNode графа (iOS игнорирует volume элемента)", () => {
     vi.stubGlobal("window", {

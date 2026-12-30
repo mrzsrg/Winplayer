@@ -72,6 +72,13 @@ import { CardsUI } from "./cards-ui";
 import { attachPinchZoom, type PinchZoom } from "./pinch";
 import { describeError, diagClear, diagFormat, diagLog } from "./diag";
 import { singleFlight } from "./single-flight";
+import {
+  STEM_MAX_SECONDS,
+  StemCancelledError,
+  renderStems,
+  stemExportBaseName,
+  type StemPair,
+} from "./stems";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
 const REWIND_SPEED = 16;
@@ -80,10 +87,10 @@ const CURRENT_KEY = "nota203.current";
 const VISITED_KEY = "nota203.visited";
 
 /** Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
- * в руке. На iOS звук тянется за рукой переменной скоростью буферного
- * источника (`setScratchRate`), поэтому seek лишь уточняет позицию и
- * закрепляет столл; без готового буфера и на остальных платформах позиция
- * по-прежнему доводится seek'ами, как в Windows. Паритет по позиции:
+ * в руке. На iOS (и в Windows с готовым буфером) звук тянется за рукой
+ * переменной скоростью голоса (`setScratchRate`), поэтому seek лишь уточняет
+ * позицию и закрепляет столл; без готового буфера позиция по-прежнему
+ * доводится seek'ами. Паритет по позиции:
  * `VINYL_SCRATCH_SEEK_INTERVAL` в `crates/wp-app/src/main.rs`. */
 const VINYL_SCRATCH_SEEK_MS = 25;
 /** Скретч «винила»: рука замерла дольше этого — позиция закрепляется
@@ -135,11 +142,28 @@ interface Settings {
   volume: number;
 }
 
+/** Подготовленные стемы текущего трека: Blob-ы для сохранения и их
+ * blob-ссылки для переключения источника. */
+interface StemCache {
+  trackId: string;
+  pair: StemPair;
+  vocalsUrl: string | null;
+  instrumentalUrl: string | null;
+}
+
+interface StemTask {
+  trackId: string;
+  generation: number;
+  progress: number;
+  cancelled: boolean;
+  promise: Promise<StemPair | null>;
+}
+
 /** Состояние пластинки «винила» в руке («диджейский» скретч): угол диска и
- * позиция звука следуют за пальцем. Паритет позиции: `VinylScratch` в
+ * позиция звука следуют за пальцем. Паритет: `VinylScratch` в
  * `crates/wp-app/src/main.rs`; оценка скорости руки (`rate`, `lastTick`,
- * `lastTickPosition`) — мобильное развитие: на iOS скорость становится
- * `playbackRate` буферного источника, поэтому звук не ступеньками seek'ов. */
+ * `lastTickPosition`) ведёт голос скретча (`playbackRate` буферного
+ * источника на iOS, `ScratchVoice` в Windows). */
 interface VinylScratchState {
   /** Угол пальца в момент захвата (рад): точка отсчёта для развёртки. */
   lastAngle: number;
@@ -244,6 +268,16 @@ export class NotaApp {
   /** Запись запускается или сохраняется: защищает от повторных нажатий REC. */
   private recordStarting = false;
   private recordStopping = false;
+  /** Стемы текущего трека и задача их подготовки. */
+  private stemCache: StemCache | null = null;
+  private stemTask: StemTask | null = null;
+  private stemGeneration = 0;
+  /** Какой источник сейчас загружен в звук: микс или один из стемов. */
+  private stemSource: "mix" | "vocals" | "instrumental" = "mix";
+  /** Деку поставила на паузу подготовка стемов: после готовности или
+   * отмены вернуть звук, если транспорт всё ещё Play. */
+  private stemPausedDeck = false;
+  private stemSaving = false;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -405,7 +439,7 @@ export class NotaApp {
     }
     const current = this.tracks[this.currentIndex];
     if (current && current.id === track.id) {
-      this.loadTrack(current, this.freshUrl(current), this.isPlaying());
+      this.reloadCurrentSource(current);
     }
     this.showToast(
       `Трек «${track.name}» не читался — данные восстановлены из памяти`,
@@ -438,7 +472,7 @@ export class NotaApp {
     }
     const current = this.tracks[this.currentIndex];
     if (current && current.id === track.id) {
-      this.loadTrack(current, this.freshUrl(current), this.isPlaying());
+      this.reloadCurrentSource(current);
       diagLog("info", "звук: ссылка трека пересоздана", {
         track: track.name,
         id: track.id,
@@ -447,6 +481,16 @@ export class NotaApp {
       });
     }
     return true;
+  }
+
+  /** Пересоздаёт ссылку текущего источника после сбоя: для стема — свежий
+   * blob-адрес стема с той же позиции, для микса — свежий адрес трека. */
+  private reloadCurrentSource(track: TrackRecord): void {
+    if (this.stemSource !== "mix" && this.stemCache?.trackId === track.id) {
+      this.switchStemSource(this.stemSource);
+      return;
+    }
+    this.loadTrack(track, this.freshUrl(track), this.isPlaying());
   }
 
   /**
@@ -610,6 +654,7 @@ export class NotaApp {
         hidden: document.hidden,
         playing,
       });
+      this.cancelStemTask();
       this.engine.shutdown();
       if ("mediaSession" in navigator) {
         navigator.mediaSession.playbackState = "none";
@@ -828,6 +873,14 @@ export class NotaApp {
     this.refreshPowerVisuals();
     this.updatePlate();
     this.showPlate();
+    // «1-4» и «3-2» — защёлки стемов, «00» — сохранение стемов. Звук нажатия
+    // уже прозвучал выше; сама работа (разделение, переключение источника)
+    // асинхронная, поэтому не задерживает щелчок и возврат из onAction.
+    if (action === "key:oneFour" || action === "key:threeTwo") {
+      void this.applyStemMode();
+    } else if (action === "key:zeroZero") {
+      void this.saveStems();
+    }
     // Сброс счётчика — механическая кнопка (как `NotaCounterReset` в
     // nota.rs): работает и при выключенном питании. Кадр перерисовывает
     // ленты только пока вращаются катушки, а без питания (и на паузе) они
@@ -836,6 +889,397 @@ export class NotaApp {
       this.paintCounter();
     }
     this.kick();
+  }
+
+  // ── Стемы: вокал / инструментал ─────────────────────────────────────────
+
+  private currentTrack(): TrackRecord | undefined {
+    return this.tracks[this.currentIndex];
+  }
+
+  private stemReadyFor(track: TrackRecord): boolean {
+    return this.stemCache !== null && this.stemCache.trackId === track.id;
+  }
+
+  /** Отменяет идущее разделение (если есть) и сбрасывает паузу ради него. */
+  private cancelStemTask(): void {
+    this.stemGeneration += 1;
+    if (this.stemTask) {
+      this.stemTask.cancelled = true;
+      this.stemTask = null;
+    }
+    this.stemPausedDeck = false;
+  }
+
+  /** Полный сброс стемов текущего трека: защёлки, кэш и blob-ссылки. */
+  private resetStemState(): void {
+    this.cancelStemTask();
+    this.state.stem = "mix";
+    this.stemSource = "mix";
+    if (this.stemCache) {
+      if (this.stemCache.vocalsUrl) {
+        URL.revokeObjectURL(this.stemCache.vocalsUrl);
+      }
+      if (this.stemCache.instrumentalUrl) {
+        URL.revokeObjectURL(this.stemCache.instrumentalUrl);
+      }
+      this.stemCache = null;
+    }
+  }
+
+  /** Blob-ссылка на готовый стем; создаётся один раз и переиспользуется. */
+  private stemUrlFor(mode: "vocals" | "instrumental"): string {
+    const cache = this.stemCache;
+    const track = this.currentTrack();
+    if (!cache || !track || cache.trackId !== track.id) {
+      return "";
+    }
+    const key = mode === "vocals" ? "vocalsUrl" : "instrumentalUrl";
+    if (!cache[key]) {
+      cache[key] = URL.createObjectURL(cache.pair[mode]);
+    }
+    return cache[key];
+  }
+
+  /** Свежая blob-ссылка на стем: WebKit на iOS не открывает старый адрес
+   * повторно после смены src. */
+  private freshStemUrl(mode: "vocals" | "instrumental"): string {
+    const cache = this.stemCache;
+    const track = this.currentTrack();
+    if (!cache || !track || cache.trackId !== track.id) {
+      return "";
+    }
+    const key = mode === "vocals" ? "vocalsUrl" : "instrumentalUrl";
+    const previous = cache[key];
+    if (previous) {
+      URL.revokeObjectURL(previous);
+      cache[key] = null;
+    }
+    const url = URL.createObjectURL(cache.pair[mode]);
+    cache[key] = url;
+    return url;
+  }
+
+  /** Ошибка/невозможность стемов: отжимаем защёлку и сообщаем причину. */
+  private revertStemLatch(message: string): void {
+    this.cancelStemTask();
+    this.state.stem = "mix";
+    this.stemSource = "mix";
+    this.refreshButtons();
+    this.updatePlate();
+    this.showToast(message);
+    this.kick();
+  }
+
+  /** Пауза на время разделения: как `stem_holds_playback` в wp-app. */
+  private holdDeckForStems(): void {
+    if (this.stemPausedDeck || !this.isPlaying()) {
+      return;
+    }
+    this.stemPausedDeck = true;
+    this.engine.pause();
+  }
+
+  /** Переключает источник текущего трека с сохранением позиции и намерения
+   * играть (микс ↔ вокал ↔ инструментал). */
+  private switchStemSource(mode: "mix" | "vocals" | "instrumental"): void {
+    const track = this.currentTrack();
+    if (!track) {
+      return;
+    }
+    const position = this.engine.currentTime;
+    const autoplay = this.isPlaying();
+    if (mode === "mix") {
+      if (this.stemSource === "mix") {
+        this.engine.seek(position);
+        if (autoplay) {
+          this.engine.play();
+        } else {
+          this.engine.pause();
+        }
+        return;
+      }
+      const url = this.freshUrl(track);
+      this.stemSource = "mix";
+      this.engine.loadAt(
+        url,
+        autoplay,
+        position,
+        track.name,
+        this.trackBytes.get(track.id) ?? null,
+        true,
+      );
+      this.prepareTrack(track);
+      return;
+    }
+    const cache = this.stemCache;
+    if (!cache || cache.trackId !== track.id) {
+      return;
+    }
+    const url = this.freshStemUrl(mode);
+    this.stemSource = mode;
+    this.engine.loadAt(url, autoplay, position, track.name, null, false);
+  }
+
+  /** Запускает (или находит уже идущее) разделение текущего трека. */
+  private ensureStems(track: TrackRecord): Promise<StemPair | null> {
+    if (this.stemCache && this.stemCache.trackId === track.id) {
+      return Promise.resolve(this.stemCache.pair);
+    }
+    if (this.stemTask && this.stemTask.trackId === track.id) {
+      return this.stemTask.promise;
+    }
+    this.cancelStemTask();
+    const generation = this.stemGeneration;
+    const task: StemTask = {
+      trackId: track.id,
+      generation,
+      progress: 0,
+      cancelled: false,
+      promise: Promise.resolve(null),
+    };
+    this.stemTask = task;
+    task.promise = this.runStemTask(track, task);
+    return task.promise;
+  }
+
+  private isStemTaskStale(task: StemTask): boolean {
+    return (
+      task.cancelled ||
+      task.generation !== this.stemGeneration ||
+      this.stemTask !== task
+    );
+  }
+
+  private async runStemTask(
+    track: TrackRecord,
+    task: StemTask,
+  ): Promise<StemPair | null> {
+    let pair: StemPair | null = null;
+    let errorMessage: string | null = null;
+    try {
+      const bytes = await this.rememberTrackBytes(track);
+      if (this.isStemTaskStale(task)) {
+        return null;
+      }
+      if (!bytes) {
+        throw new Error("не удалось прочитать файл трека");
+      }
+      const buffer = await this.engine.decodeForStems(bytes);
+      if (this.isStemTaskStale(task)) {
+        return null;
+      }
+      if (buffer.duration > STEM_MAX_SECONDS + 0.05) {
+        throw new Error("трек длиннее 10 минут — разделение недоступно");
+      }
+      const rendered = await renderStems(buffer, {
+        onProgress: (fraction) => {
+          if (this.isStemTaskStale(task)) {
+            return;
+          }
+          task.progress = fraction;
+          this.updateStemProgress();
+        },
+        isCancelled: () => this.isStemTaskStale(task),
+      });
+      if (this.isStemTaskStale(task)) {
+        return null;
+      }
+      pair = rendered;
+    } catch (error) {
+      if (error instanceof StemCancelledError || this.isStemTaskStale(task)) {
+        return null;
+      }
+      console.warn("stems", error);
+      diagLog("error", "стемы: разделение не удалось", describeError(error));
+      errorMessage =
+        error instanceof Error ? error.message : "не удалось разделить трек";
+    }
+    if (this.isStemTaskStale(task)) {
+      return null;
+    }
+    this.stemTask = null;
+    const wasHolding = this.stemPausedDeck;
+    this.stemPausedDeck = false;
+    if (pair === null) {
+      // Ошибка: откатываем защёлку на микс (если она была на стеме) и
+      // возвращаем звук, если дека стояла на паузе ради обработки.
+      if (this.state.stem !== "mix") {
+        this.state.stem = "mix";
+        this.stemSource = "mix";
+        this.refreshButtons();
+      }
+      if (wasHolding && this.isPlaying()) {
+        this.engine.play();
+      }
+      this.updatePlate();
+      this.showToast(errorMessage ?? "Не удалось разделить трек на стемы");
+      this.kick();
+      return null;
+    }
+    // Успех: кэшируем стемы и переключаем источник на выбранную защёлку
+    // (если пользователь успел вернуться на микс — просто оставляем микс).
+    this.stemCache = {
+      trackId: track.id,
+      pair,
+      vocalsUrl: null,
+      instrumentalUrl: null,
+    };
+    if (this.state.stem !== "mix") {
+      this.switchStemSource(this.state.stem);
+    } else if (wasHolding && this.isPlaying()) {
+      this.engine.play();
+    }
+    this.syncPlaybackState();
+    this.refreshButtons();
+    this.updatePlate();
+    this.kick();
+    return pair;
+  }
+
+  private updateStemProgress(): void {
+    if (this.state.recording || !this.stemTask) {
+      return;
+    }
+    this.showPlate();
+    this.updateProgress();
+  }
+
+  /** Клавиши «1-4»/«3-2»: защёлка уже переключена механикой; здесь —
+   * подготовка стемов и переключение звука. */
+  private async applyStemMode(): Promise<void> {
+    const mode = this.state.stem;
+    if (mode === "mix") {
+      const holding = this.stemPausedDeck;
+      this.cancelStemTask();
+      if (this.stemSource !== "mix") {
+        this.switchStemSource("mix");
+      } else if (holding && this.isPlaying()) {
+        this.engine.play();
+      }
+      this.syncPlaybackState();
+      this.refreshButtons();
+      this.updatePlate();
+      this.kick();
+      return;
+    }
+    const track = this.currentTrack();
+    if (!track) {
+      this.revertStemLatch("Нет трека для разделения на стемы");
+      return;
+    }
+    if (track.duration > STEM_MAX_SECONDS) {
+      this.revertStemLatch("Трек длиннее 10 минут — стемы недоступны");
+      return;
+    }
+    if (!this.engine.ready) {
+      this.revertStemLatch("Разделение недоступно: нет Web Audio");
+      return;
+    }
+    if (this.stemReadyFor(track)) {
+      this.switchStemSource(mode);
+      this.syncPlaybackState();
+      this.refreshButtons();
+      this.updatePlate();
+      this.kick();
+      return;
+    }
+    // Не готово: пока идёт разделение, дека молчит (позиция сохранится).
+    // Сначала запускаем задачу: `ensureStems` сбрасывает паузу прошлой
+    // задачи, и только потом ставим деку на паузу ради новой.
+    const promise = this.ensureStems(track);
+    this.holdDeckForStems();
+    this.refreshButtons();
+    this.updatePlate();
+    this.showPlate();
+    this.kick();
+    await promise;
+  }
+
+  /** Клавиша «00»: сохраняет вокал и инструментал текущего трека. */
+  private async saveStems(): Promise<void> {
+    if (this.stemSaving) {
+      return;
+    }
+    const track = this.currentTrack();
+    if (!track) {
+      this.showToast("Лента пуста — сохранять нечего");
+      return;
+    }
+    if (track.duration > STEM_MAX_SECONDS) {
+      this.showToast("Трек длиннее 10 минут — стемы недоступны");
+      return;
+    }
+    if (!this.engine.ready) {
+      this.showToast("Сохранение стемов недоступно: нет Web Audio");
+      return;
+    }
+    this.stemSaving = true;
+    try {
+      const cached =
+        this.stemCache && this.stemCache.trackId === track.id
+          ? this.stemCache.pair
+          : null;
+      if (cached) {
+        // Готовые стемы — сразу в системное «Поделиться», пока живо касание.
+        await this.deliverStems(track, cached);
+        return;
+      }
+      this.showToast("Готовлю стемы…");
+      const promise = this.ensureStems(track);
+      this.updatePlate();
+      this.showPlate();
+      this.kick();
+      const pair = await promise;
+      if (!pair) {
+        return;
+      }
+      // Пока шло разделение, трек могли сменить — чужие стемы не сохраняем.
+      const current = this.currentTrack();
+      if (!current || current.id !== track.id) {
+        return;
+      }
+      await this.deliverStems(track, pair);
+    } finally {
+      this.stemSaving = false;
+    }
+  }
+
+  private async deliverStems(track: TrackRecord, pair: StemPair): Promise<void> {
+    const base = stemExportBaseName(track.name);
+    const vocals = new File([pair.vocals], `${base} - вокал.wav`, {
+      type: "audio/wav",
+    });
+    const instrumental = new File([pair.instrumental], `${base} - инструментал.wav`, {
+      type: "audio/wav",
+    });
+    const files = [vocals, instrumental];
+    try {
+      if (navigator.share && navigator.canShare?.({ files })) {
+        await navigator.share({
+          files,
+          title: `${base}: вокал и инструментал`,
+        });
+      } else {
+        this.downloadBackup({ blob: pair.vocals, name: vocals.name });
+        this.downloadBackup({ blob: pair.instrumental, name: instrumental.name });
+      }
+      this.showToast("Стемы сохранены в «Файлы»");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      console.warn("share stems", error);
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        // Лист «Поделиться» требует свежего касания: стемы уже в кэше,
+        // повторное нажатие «00» откроет его без ожидания.
+        this.showToast("Стемы готовы — нажмите «00» ещё раз");
+        return;
+      }
+      this.downloadBackup({ blob: pair.vocals, name: vocals.name });
+      this.downloadBackup({ blob: pair.instrumental, name: instrumental.name });
+      this.showToast("Стемы скачаны в «Файлы»");
+    }
   }
 
   /** Открыть встроенное судоку (вызов — клавиша key:one). Дека уменьшается
@@ -1475,8 +1919,8 @@ export class NotaApp {
    * буфера), досылает позицию с троттлингом, а при замершей руке закрепляет
    * её одним seek'ом (столл). Если предусловия захвата потеряны (стоп,
    * обесточивание, тонарм уехал), отпускает пластинку. Паритет позиции:
-   * `tick_vinyl_scratch` в `crates/wp-app/src/vinyl.rs`; скорость руки —
-   * мобильное развитие (в Rust её нет). */
+   * `tick_vinyl_scratch` в `crates/wp-app/src/vinyl.rs`, включая скорость
+   * руки (`vinyl_scratch_rate_step`). */
   private tickVinylScratch(now: number): void {
     const scratch = this.vinylScratch;
     if (scratch === null) {
@@ -2036,6 +2480,7 @@ export class NotaApp {
     window.clearTimeout(this.clearTimer);
     this.clearButton.textContent = "Очистить";
     this.cancelVinylPendingStart();
+    this.resetStemState();
     this.engine.pause();
     this.engine.stopRewind();
     this.rewind = null;
@@ -2070,16 +2515,20 @@ export class NotaApp {
     this.trackBytes.delete(track.id);
     this.readingBytes.delete(track.id);
     const removedIndex = this.tracks.findIndex((item) => item.id === track.id);
+    const wasCurrent = removedIndex === this.currentIndex;
+    if (wasCurrent || this.tracks.length <= 1) {
+      this.resetStemState();
+    }
     this.tracks = await listTracks();
     this.state.hasTracks = this.tracks.length > 0;
     if (this.tracks.length === 0) {
+      this.resetStemState();
       this.currentIndex = 0;
       this.state.transport = "none";
       this.state.paused = false;
       this.engine.pause();
       this.engine.load("", false);
     } else {
-      const wasCurrent = removedIndex === this.currentIndex;
       if (removedIndex < this.currentIndex) {
         this.currentIndex -= 1;
       } else if (wasCurrent) {
@@ -2106,6 +2555,10 @@ export class NotaApp {
     const length = this.tracks.length;
     const next = ((index % length) + length) % length;
     this.currentIndex = next;
+    // Как `open_entry` в wp-app: смена трека сбрасывает защёлки стемов,
+    // отменяет разделение и отпускает прежние blob-ссылки стемов.
+    this.resetStemState();
+    this.refreshButtons();
     // Новый выбор трека — новая попытка самолечения, если элемент снова залип.
     this.healing.delete(this.tracks[next].id);
     try {
@@ -2137,6 +2590,15 @@ export class NotaApp {
     if (!this.state.hasTracks || !this.tracks[this.currentIndex]) {
       return;
     }
+    // Дека на паузе ради разделения стемов: не запускаем микс поверх
+    // обработки — готовый стем сам продолжит с сохранённой позиции.
+    if (
+      this.stemPausedDeck &&
+      this.stemTask !== null &&
+      this.state.stem !== "mix"
+    ) {
+      return;
+    }
     const url = this.urlForCurrent();
     if (url === "") {
       this.showToast(
@@ -2163,6 +2625,23 @@ export class NotaApp {
     // отпускания пластинки.
     if (this.vinylScratch !== null) {
       return;
+    }
+    // Стемы на конце трека: как `handle_track_end` в wp-app — возвращаем
+    // микс, отжимаем защёлки «1-4»/«3-2» и жмём Stop (со щелчком), затем
+    // обычная логика перехода. Стем на следующий трек не переносится.
+    const hadStem = this.state.stem !== "mix" || this.stemSource !== "mix";
+    if (hadStem) {
+      this.resetStemState();
+      this.refreshButtons();
+      this.refreshPowerVisuals();
+      if (this.currentIndex + 1 < this.tracks.length) {
+        // Автопереход идёт через select() — он освободит старый кэш стемов.
+        this.engine.playEffect("stop");
+        this.select(this.currentIndex + 1, true);
+        this.updatePlate();
+        this.kick();
+        return;
+      }
     }
     if (this.currentIndex + 1 < this.tracks.length) {
       this.select(this.currentIndex + 1, true);
@@ -2259,17 +2738,52 @@ export class NotaApp {
 
   private freshUrlForCurrent(): string {
     const track = this.tracks[this.currentIndex];
-    return track ? this.freshUrl(track) : "";
+    if (!track) {
+      return "";
+    }
+    // Самолечение должно вернуть свежий адрес того источника, который сейчас
+    // в движке: если играет стем, пересоздаём его blob-ссылку, а не микса.
+    if (this.stemSource !== "mix") {
+      const stemUrl = this.freshStemUrl(this.stemSource);
+      if (stemUrl !== "") {
+        return stemUrl;
+      }
+    }
+    return this.freshUrl(track);
   }
 
   private urlForCurrent(): string {
     const track = this.tracks[this.currentIndex];
-    return track ? this.urlFor(track) : "";
+    if (!track) {
+      return "";
+    }
+    // Выбран стем и уже готов — держим его и при повторном Play/Stop/Play;
+    // пока разделение идёт, звучит исходный микс.
+    if (this.state.stem !== "mix") {
+      const stemUrl = this.stemUrlFor(this.state.stem);
+      if (stemUrl !== "") {
+        return stemUrl;
+      }
+    }
+    return this.urlFor(track);
+  }
+
+  private isStemUrl(url: string): boolean {
+    const cache = this.stemCache;
+    return (
+      cache !== null &&
+      (cache.vocalsUrl === url || cache.instrumentalUrl === url)
+    );
   }
 
   /** Загружает трек в движок: байты из памяти (если уже прочитаны) уходят
-   * декодеру, а остальные подтягиваются в фоне. */
+   * декодеру, а остальные подтягиваются в фоне. Стемы — большие WAV,
+   * поэтому их не декодируем заранее и не подменяем байтами оригинала. */
   private loadTrack(track: TrackRecord, url: string, autoplay: boolean): void {
+    if (this.isStemUrl(url)) {
+      this.engine.load(url, autoplay, track.name, false, null, false, false);
+      return;
+    }
     this.engine.load(
       url,
       autoplay,
@@ -2559,6 +3073,10 @@ export class NotaApp {
         return this.state.speed19;
       case "noise":
         return this.state.noiseOn;
+      case "key:oneFour":
+        return this.state.stem === "vocals";
+      case "key:threeTwo":
+        return this.state.stem === "instrumental";
       default:
         return false;
     }
@@ -2612,6 +3130,10 @@ export class NotaApp {
     if (!this.state.hasTracks) {
       return "НОТА → добавить музыку";
     }
+    if (this.stemTask) {
+      const percent = Math.round(this.stemTask.progress * 100);
+      return `Обработка… ${percent}%`;
+    }
     if (!this.state.powerOn) {
       return "Включите СЕТЬ";
     }
@@ -2622,7 +3144,14 @@ export class NotaApp {
       if (this.state.paused) {
         return "Пауза";
       }
-      return this.state.speed19 ? "Играет · 19,05 см/с" : "Играет · 9,53 см/с";
+      const speed = this.state.speed19 ? "19,05" : "9,53";
+      const stem =
+        this.state.stem === "vocals"
+          ? " · только вокал"
+          : this.state.stem === "instrumental"
+            ? " · только инструментал"
+            : "";
+      return `Играет · ${speed} см/с${stem}`;
     }
     return "Нажмите Play";
   }
@@ -2630,6 +3159,12 @@ export class NotaApp {
   private updateProgress(): void {
     if (this.state.recording) {
       this.plateBar.style.width = "0%";
+      this.plateMeta.textContent = this.plateHint();
+      return;
+    }
+    if (this.stemTask) {
+      const percent = Math.round(this.stemTask.progress * 100);
+      this.plateBar.style.width = `${Math.min(100, percent)}%`;
       this.plateMeta.textContent = this.plateHint();
       return;
     }

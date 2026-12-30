@@ -224,15 +224,7 @@ describe("транспорт", () => {
     const state = new NotaState();
     notaApply(state, "play");
     const before = state.status();
-    const keys: NotaKey[] = [
-      "oneFour",
-      "threeTwo",
-      "zeroZero",
-      "one",
-      "two",
-      "three",
-      "four",
-    ];
+    const keys: NotaKey[] = ["zeroZero", "one", "two", "three", "four"];
 
     for (const key of keys) {
       const press = notaApply(state, `key:${key}`);
@@ -243,6 +235,46 @@ describe("транспорт", () => {
       expect(press.changed, `${key}: защёлки не меняются`).toBe(false);
       expect(press.status, `${key}: состояние изменилось`).toEqual(before);
     }
+  });
+
+  it("клавиши стемов защёлкиваются взаимоисключающе", () => {
+    const state = new NotaState();
+    notaApply(state, "play");
+
+    // «1-4» защёлкивает вокал.
+    const vocals = notaApply(state, "key:oneFour");
+    expect(vocals.status.stem).toBe("vocals");
+    expect(vocals.onPowered).toBe(true);
+    expect(vocals.pressed).toBe(false);
+    expect(vocals.stop).toBe(false);
+    expect(vocals.changed).toBe(true);
+
+    // «3-2» сразу перещёлкивает на инструментал.
+    const inst = notaApply(state, "key:threeTwo");
+    expect(inst.status.stem).toBe("instrumental");
+    expect(inst.onPowered).toBe(true);
+    expect(inst.changed).toBe(true);
+
+    // Повторное нажатие активной клавиши отжимает её — возврат к миксу.
+    const mix = notaApply(state, "key:threeTwo");
+    expect(mix.status.stem).toBe("mix");
+    expect(mix.onPowered).toBe(true);
+    expect(mix.changed).toBe(true);
+
+    // Свободная клавиша снова включает вокал, а чужая маленькая клавиша
+    // защёлку не трогает.
+    const back = notaApply(state, "key:oneFour");
+    expect(back.status.stem).toBe("vocals");
+    const other = notaApply(state, "key:two");
+    expect(other.status.stem).toBe("vocals");
+    expect(other.onPowered).toBe(true);
+    expect(other.changed).toBe(false);
+
+    // Транспорт и питание защёлку стема не сбрасывают.
+    notaApply(state, "stop");
+    expect(state.status().stem).toBe("vocals");
+    notaApply(state, "power");
+    expect(state.status().stem).toBe("vocals");
   });
 
   it("без питания клавиши остаются механическими", () => {

@@ -276,6 +276,10 @@ export class AudioEngine {
   /** Байты текущего трека в памяти: декодер берёт их вместо `fetch`
    * blob-ссылки, который на iOS падает с «Load failed». */
   private currentBytes: ArrayBuffer | null = null;
+  /** Разрешено ли заранее декодировать текущий источник целиком для
+   * скорости/скретча. Для стемов (большие WAV) декодер запускается только
+   * по необходимости — при скорости не 1× или скретче «винила». */
+  private decodeAllowed = true;
   /** Передний план сейчас играет буфером (а не медиаэлементом). */
   private bufferRoute = false;
   private bufferSource: AudioBufferSourceNode | null = null;
@@ -450,7 +454,11 @@ export class AudioEngine {
         this.foregroundPending = null;
         this.setPosition(audio, position);
         this.bufferOffset = position;
-        this.startForeground(position);
+        // Пауза во время загрузки (в т.ч. из фона) не должна запускать звук
+        // после метаданных: позиция применена, но играем только по намерению.
+        if (this.wantedPlay) {
+          this.startForeground(position);
+        }
       }
       if (audio === this.activeElement) {
         this.onLoadedMetadata?.();
@@ -635,7 +643,7 @@ export class AudioEngine {
         }
         return;
       }
-      this.ensureDecoded(this.currentUrl);
+      this.ensureDecoded(this.currentUrl, true);
     }
     if (this.bufferRoute && this.canUseDecodedBuffer()) {
       // После скретча источник ещё играет: если рука отпустила пластинку
@@ -661,7 +669,9 @@ export class AudioEngine {
    * `bytes` — содержимое трека в памяти: декодер темпа возьмёт его вместо
    * `fetch` blob-ссылки.
    * `keepRetries` — не сбрасывать счётчик самолечения: свежий адрес того же
-   * трека не должен выдавать бесконечный запас попыток. */
+   * трека не должен выдавать бесконечный запас попыток.
+   * `decode` — разрешить заранее декодировать трек целиком для темпа и
+   * скретча: большие WAV-стемы так не декодируются, только по необходимости. */
   load(
     url: string,
     autoplay: boolean,
@@ -669,6 +679,7 @@ export class AudioEngine {
     force = false,
     bytes: ArrayBuffer | null = null,
     keepRetries = false,
+    decode = true,
   ): void {
     this.unlock();
     if (url === "") {
@@ -677,6 +688,7 @@ export class AudioEngine {
         this.currentUrl = null;
         this.mediaRetries = 0;
         this.currentBytes = null;
+        this.decodeAllowed = true;
         this.resetBufferState();
         for (const audio of [this.element, this.background]) {
           audio.removeAttribute("src");
@@ -710,6 +722,9 @@ export class AudioEngine {
       }
       this.resetBufferState();
       this.currentBytes = bytes;
+      // Самолечение перезагружает тот же источник — сохраняем его политику
+      // декодирования (стемы не должны внезапно начать декодироваться целиком).
+      this.decodeAllowed = keepRetries ? this.decodeAllowed : decode;
       // Оба элемента грузят один и тот же трек. Фоновому хватает метаданных:
       // так при сворачивании позиция восстанавливается seek-ом сразу, ещё до
       // того, как iOS подвесит JavaScript вкладки, а не «дождётся событий».
@@ -755,6 +770,94 @@ export class AudioEngine {
       // ошибки не должен выдавать себе новый запас попыток.
       this.startPlayback();
     }
+  }
+
+  /**
+   * Переключает источник текущего трека (микс ↔ вокал ↔ инструментал) с
+   * сохранением позиции и намерения играть. В отличие от `load()` позиция
+   * ждёт метаданных нового источника: seek до них на iOS ставится в очередь
+   * и рвёт запуск. `decode = false` нужен для больших WAV-стемов: заранее
+   * целиком их не декодируем, только при скорости не 1× или скретче.
+   */
+  loadAt(
+    url: string,
+    autoplay: boolean,
+    position: number,
+    name?: string,
+    bytes: ArrayBuffer | null = null,
+    decode = true,
+  ): void {
+    this.unlock();
+    if (url === "") {
+      this.load("", false);
+      return;
+    }
+    const start = Number.isFinite(position) ? Math.max(0, position) : 0;
+    if (this.currentUrl === url) {
+      this.currentTime = start;
+      if (autoplay) {
+        this.play();
+      } else {
+        this.pause();
+      }
+      return;
+    }
+    this.currentUrl = url;
+    this.mediaRetries = 0;
+    this.resetBufferState();
+    this.currentBytes = bytes;
+    this.decodeAllowed = decode;
+    this.backgroundRetries = 0;
+    this.backgroundUrl = url;
+    this.fallbackTime = start;
+    this.bufferOffset = start;
+    this.wantedPlay = autoplay;
+    this.meter = [0, 0];
+    this.meterTime = 0;
+    for (const audio of [this.element, this.background]) {
+      this.assignSource(audio, url);
+    }
+    diagLog("info", "звук: источник переключён", {
+      url,
+      name: name ?? "",
+      position: Math.round(start * 10) / 10,
+      autoplay,
+      background: this.backgroundActive,
+    });
+    if (this.backgroundActive) {
+      this.foregroundPending = null;
+      this.startBackground(start, autoplay);
+    } else {
+      this.backgroundPending = null;
+      this.foregroundPending = start;
+    }
+    this.applyRate();
+    if (
+      decode &&
+      this.iosPitchSafe &&
+      this.context &&
+      !this.backgroundActive
+    ) {
+      this.ensureDecoded(this.currentUrl);
+    }
+  }
+
+  /**
+   * Декодирует переданные байты трека для разделения на стемы. Не трогает
+   * текущее воспроизведение и буфер темпа; вызывающий сам отпустит буфер
+   * после рендера. `decodeAudioData` забирает ArrayBuffer, поэтому отдаём
+   * копию.
+   */
+  async decodeForStems(bytes: ArrayBuffer): Promise<AudioBuffer> {
+    this.unlock();
+    const context = this.context;
+    if (!context) {
+      throw new Error("Web Audio недоступен — разделение на стемы невозможно");
+    }
+    if (bytes.byteLength > BUFFER_MAX_BYTES) {
+      throw new Error("трек слишком большой для разделения на стемы");
+    }
+    return context.decodeAudioData(bytes.slice(0));
   }
 
   /**
@@ -844,7 +947,7 @@ export class AudioEngine {
       return;
     }
     if (this.iosPitchSafe && this.context && this.currentUrl !== null) {
-      this.ensureDecoded(this.currentUrl);
+      this.ensureDecoded(this.currentUrl, this.targetRate() !== 1);
     }
     // Повторный play() на уже играющем буфере — no-op, как у элемента:
     // иначе seek()+play() в конце живой перемотки перезапускал бы источник.
@@ -1012,6 +1115,7 @@ export class AudioEngine {
     this.bufferOffset = 0;
     this.currentUrl = null;
     this.currentBytes = null;
+    this.decodeAllowed = true;
     for (const audio of [this.element, this.background]) {
       audio.removeAttribute("src");
       audio.load();
@@ -1040,7 +1144,7 @@ export class AudioEngine {
     // рука возьмёт пластинку, он уже готов и seek пойдёт буферным
     // источником (на iOS seek графового элемента звука не даёт).
     if (on) {
-      this.ensureDecoded(this.currentUrl);
+      this.ensureDecoded(this.currentUrl, true);
     }
   }
 
@@ -1059,7 +1163,7 @@ export class AudioEngine {
       // До первой команды скорости пластинка едет с обычного темпа — звук
       // входит в скретч без рывка.
       this.scratchRate = this.clampScratchRate(this.targetRate());
-      this.ensureDecoded(this.currentUrl);
+      this.ensureDecoded(this.currentUrl, true);
       if (
         this.iosPitchSafe &&
         this.context &&
@@ -1097,7 +1201,7 @@ export class AudioEngine {
       return;
     }
     if (!this.canUseDecodedBuffer()) {
-      this.ensureDecoded(this.currentUrl);
+      this.ensureDecoded(this.currentUrl, true);
       return;
     }
     if (this.enterScratchVoice()) {
@@ -2033,7 +2137,7 @@ export class AudioEngine {
             this.applyScratchRate(this.scratchRate);
           }
         } else {
-          this.ensureDecoded(this.currentUrl);
+          this.ensureDecoded(this.currentUrl, true);
         }
         return;
       }
@@ -2047,7 +2151,7 @@ export class AudioEngine {
             this.playBufferAt(this.element.currentTime || 0);
           }
         } else {
-          this.ensureDecoded(this.currentUrl);
+          this.ensureDecoded(this.currentUrl, true);
         }
       }
       return;
@@ -2096,8 +2200,11 @@ export class AudioEngine {
     );
   }
 
-  private ensureDecoded(url: string | null): void {
+  private ensureDecoded(url: string | null, force = false): void {
     if (!this.iosPitchSafe || !this.context || url === null) {
+      return;
+    }
+    if (!this.decodeAllowed && !force) {
       return;
     }
     if (
@@ -2178,6 +2285,10 @@ export class AudioEngine {
   }
 
   private resetBufferState(): void {
+    // При смене источника прежние флаги «не декодировать» и «не удалось»
+    // относятся к старому URL и мешать новому не должны.
+    this.decodeFailed = null;
+    this.decodeSkipped = null;
     this.haltBufferSource();
     this.bufferRoute = false;
     this.bufferOffset = 0;

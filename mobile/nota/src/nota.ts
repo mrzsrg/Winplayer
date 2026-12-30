@@ -40,6 +40,9 @@ export const VU_ATTACK = 0.3;
 export const VU_RELEASE = 0.05;
 
 export type Transport = "none" | "prev" | "play" | "next";
+/** Защёлки дорожек «1-4» / «3-2»: только вокал, только инструментал или
+ * обычный полный микс, когда обе клавиши отжаты. */
+export type NotaStem = "mix" | "vocals" | "instrumental";
 export type NotaKey =
   | "oneFour"
   | "threeTwo"
@@ -79,6 +82,7 @@ export interface NotaStatus {
   paused: boolean;
   speed19: boolean;
   noise: boolean;
+  stem: NotaStem;
 }
 
 export interface NotaPress {
@@ -106,6 +110,7 @@ const EMPTY_PRESS: NotaPress = {
     paused: false,
     speed19: true,
     noise: false,
+    stem: "mix",
   },
   changed: false,
 };
@@ -129,6 +134,7 @@ export class NotaState {
   recording = false;
   transport: Transport = "none";
   paused = false;
+  stem: NotaStem = "mix";
   counter = 0;
 
   status(): NotaStatus {
@@ -139,6 +145,7 @@ export class NotaState {
       paused: this.paused,
       speed19: this.speed19,
       noise: this.noiseOn,
+      stem: this.stem,
     };
   }
 
@@ -196,7 +203,8 @@ function sameStatus(a: NotaStatus, b: NotaStatus): boolean {
     a.transport === b.transport &&
     a.paused === b.paused &&
     a.speed19 === b.speed19 &&
-    a.noise === b.noise
+    a.noise === b.noise &&
+    a.stem === b.stem
   );
 }
 
@@ -257,6 +265,15 @@ export function notaApply(state: NotaState, action: NotaAction): NotaPress {
       press.stop = true;
       press.pressed = true;
     }
+  } else if (action === "key:oneFour") {
+    // «1-4» и «3-2» — взаимоисключающие защёлки выбора дорожки: нажатие
+    // активной клавиши отжимает её (возврат к миксу), нажатие другой
+    // перещёлкивает на неё. «00» и остальные клавиши — только щелчок.
+    state.stem = state.stem === "vocals" ? "mix" : "vocals";
+    press.onPowered = true;
+  } else if (action === "key:threeTwo") {
+    state.stem = state.stem === "instrumental" ? "mix" : "instrumental";
+    press.onPowered = true;
   } else if (action.startsWith("key:")) {
     // Маленькие клавиши — чистая механика.
     press.onPowered = true;
