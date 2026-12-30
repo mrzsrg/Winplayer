@@ -89,6 +89,8 @@ const REWIND_SPEED = 16;
 const SETTINGS_KEY = "nota203.settings";
 const CURRENT_KEY = "nota203.current";
 const VISITED_KEY = "nota203.visited";
+/** Маркер «обработка стемов была прервана» (см. `restoreStemSafeMode`). */
+const STEMS_INTERRUPT_KEY = "nota203.stems.interrupted";
 
 /** Скретч «винила»: как часто позиция уходит в аудиодвижок, пока пластинка
  * в руке. На iOS (и в Windows с готовым буфером) звук тянется за рукой
@@ -306,6 +308,9 @@ export class NotaApp {
    * отмены вернуть звук, если транспорт всё ещё Play. */
   private stemPausedDeck = false;
   private stemSaving = false;
+  /** Безопасный режим стемов: CPU-инференс вместо WebGPU на следующий
+   * запуск после того, как iOS убила PWA по лимиту памяти вкладки. */
+  private stemsForceCpu = false;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -631,6 +636,7 @@ export class NotaApp {
       },
     );
     this.restoreSettings();
+    this.restoreStemSafeMode();
     this.engine.setDjVolume(this.djVolume);
     this.engine.setRecordLevels(this.state.recordLevels);
     this.bindUi();
@@ -923,6 +929,50 @@ export class NotaApp {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch {
       // Приватный режим — переживём.
+    }
+  }
+
+  /**
+   * Если прошлая сессия оборвалась во время разделения стемов (в журнале
+   * нет ни «готово», ни «не удалось», ни «запуск» после — приложение убил
+   * iOS по лимиту памяти вкладки), следующий запуск пойдёт в безопасный
+   * режим: CPU-WASM вместо WebGPU. Медленнее, но по данным WebKit на CPU
+   * держится около 1 ГБ и не убивает вкладку. Маркер снимается при любом
+   * нормальном завершении обработки, так что режим живёт один запуск.
+   */
+  private restoreStemSafeMode(): void {
+    try {
+      if (!localStorage.getItem(STEMS_INTERRUPT_KEY)) {
+        return;
+      }
+      localStorage.removeItem(STEMS_INTERRUPT_KEY);
+      this.stemsForceCpu = true;
+      diagLog("info", "стемы: безопасный режим", {
+        reason: "прошлая обработка прервана (вероятно, убита по памяти)",
+      });
+      this.showToast(
+        "Прошлое разделение стемов прервалось — этот запуск пойдёт в безопасном режиме (CPU), медленнее, но надёжнее",
+      );
+    } catch {
+      // Приватный режим: маркер недоступен — работаем как обычно.
+    }
+  }
+
+  /** Обработка началась: запоминаем, что её прервали, если приложение
+   * умрёт раньше любого завершения. */
+  private markStemProcessing(): void {
+    try {
+      localStorage.setItem(STEMS_INTERRUPT_KEY, String(Date.now()));
+    } catch {
+      // Приватный режим — безопасный режим потом не включится, не страшно.
+    }
+  }
+
+  private clearStemInterrupt(): void {
+    try {
+      localStorage.removeItem(STEMS_INTERRUPT_KEY);
+    } catch {
+      // Нечего чистить — и не страшно.
     }
   }
 
@@ -1247,51 +1297,62 @@ export class NotaApp {
       diagLog("info", "стемы: старт", {
         track: track.name,
         seconds: Math.round(buffer.duration * 10) / 10,
+        safeMode: this.stemsForceCpu,
       });
+      this.markStemProcessing();
       let lastMilestone = -1;
-      const rendered = await renderStems(buffer, {
-        onProgress: (fraction, stage, stageFraction) => {
-          if (this.isStemTaskStale(task)) {
-            return;
-          }
-          const previousStage = task.stage;
-          task.progress = fraction;
-          if (stage) {
-            task.stage = stage;
-          }
-          if (stageFraction !== undefined) {
-            task.stageFraction = stageFraction;
-          }
-          if (stage === "separate" && previousStage !== "separate") {
-            diagLog("info", "стемы: обработка", {
-              backend: backend || "?",
-            });
-          }
-          if (stage === "separate" && stageFraction !== undefined) {
-            const milestone = Math.min(3, Math.floor(stageFraction * 4));
-            if (milestone > lastMilestone) {
-              lastMilestone = milestone;
-              diagLog("info", "стемы: прогресс", {
-                percent: Math.round(stageFraction * 100),
+      let rendered: StemPair;
+      try {
+        rendered = await renderStems(buffer, {
+          onProgress: (fraction, stage, stageFraction) => {
+            if (this.isStemTaskStale(task)) {
+              return;
+            }
+            const previousStage = task.stage;
+            task.progress = fraction;
+            if (stage) {
+              task.stage = stage;
+            }
+            if (stageFraction !== undefined) {
+              task.stageFraction = stageFraction;
+            }
+            if (stage === "separate" && previousStage !== "separate") {
+              diagLog("info", "стемы: обработка", {
+                backend: backend || "?",
               });
             }
-          }
-          this.updateStemProgress();
-        },
-        onBackend: (readyBackend, runtime) => {
-          backend = readyBackend;
-          diagLog("info", "стемы: рантайм", {
-            backend: readyBackend,
-            runtime: runtime ?? "?",
-          });
-          if (readyBackend !== "webgpu" && !this.isStemTaskStale(task)) {
-            this.showToast(
-              "WebGPU недоступен: разделение на этом устройстве идёт очень медленно",
-            );
-          }
-        },
-        isCancelled: () => this.isStemTaskStale(task),
-      });
+            if (stage === "separate" && stageFraction !== undefined) {
+              const milestone = Math.min(3, Math.floor(stageFraction * 4));
+              if (milestone > lastMilestone) {
+                lastMilestone = milestone;
+                diagLog("info", "стемы: прогресс", {
+                  percent: Math.round(stageFraction * 100),
+                });
+              }
+            }
+            this.updateStemProgress();
+          },
+          onBackend: (readyBackend, runtime) => {
+            backend = readyBackend;
+            diagLog("info", "стемы: рантайм", {
+              backend: readyBackend,
+              runtime: runtime ?? "?",
+            });
+            if (readyBackend !== "webgpu" && !this.isStemTaskStale(task)) {
+              this.showToast(
+                "WebGPU недоступен: разделение на этом устройстве идёт очень медленно",
+              );
+            }
+          },
+          forceCpu: this.stemsForceCpu,
+          isCancelled: () => this.isStemTaskStale(task),
+        });
+      } finally {
+        // Приложение дожило до конца (успех, ошибка или отмена): маркер
+        // прерывания не нужен, безопасный режим — только на один запуск.
+        this.stemsForceCpu = false;
+        this.clearStemInterrupt();
+      }
       if (this.isStemTaskStale(task)) {
         return null;
       }
@@ -1794,6 +1855,7 @@ export class NotaApp {
     });
     this.vinylRefs.setVolume(this.engine.volume);
     this.vinylRefs.paint(this.vinylMech);
+    // У DJ-вертушки названия на этикетке нет (setTitle для неё no-op).
     this.vinylDjRefs.setTitle(this.vinylTitle());
     this.vinylDjRefs.update({
       powerOn: this.state.powerOn,

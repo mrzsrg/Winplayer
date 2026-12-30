@@ -422,6 +422,8 @@ let stemWorker: Worker | null = null;
 let workerReady = false;
 let workerBackend: string | null = null;
 let workerRuntime: string | null = null;
+/** В каком режиме поднят Worker: безопасный (CPU) или обычный (WebGPU). */
+let workerForceCpu = false;
 let workerInitPromise: Promise<void> | null = null;
 let initSettled: { resolve: () => void; reject: (error: unknown) => void } | null =
   null;
@@ -437,6 +439,7 @@ function terminateWorker(error: unknown): void {
   workerReady = false;
   workerBackend = null;
   workerRuntime = null;
+  workerForceCpu = false;
   workerInitPromise = null;
   const settle = initSettled;
   initSettled = null;
@@ -577,6 +580,7 @@ function ensureNeuralWorker(
       }
       stemWorker = worker;
       workerReady = false;
+      workerForceCpu = hooks.forceCpu === true;
       const ready = new Promise<void>((resolve, reject) => {
         initSettled = { resolve, reject };
       });
@@ -598,11 +602,16 @@ function ensureNeuralWorker(
       // не смог бы поднять модель).
       if (model.transferable) {
         worker.postMessage(
-          { type: "init", model: model.bytes, wasmBase },
+          { type: "init", model: model.bytes, wasmBase, forceCpu: workerForceCpu },
           [model.bytes.buffer as ArrayBuffer],
         );
       } else {
-        worker.postMessage({ type: "init", model: model.bytes, wasmBase });
+        worker.postMessage({
+          type: "init",
+          model: model.bytes,
+          wasmBase,
+          forceCpu: workerForceCpu,
+        });
       }
       await ready;
     })();
@@ -794,8 +803,13 @@ export async function renderStems(
     throw new StemCancelledError();
   }
   const readyNow = stemWorker !== null && workerReady;
+  // Безопасный режим и обычный путь несовместимы внутри одной сессии:
+  // если режим сменился, прежнему Worker'а конец — поднимаем нового.
+  if (readyNow && workerForceCpu !== (hooks.forceCpu === true)) {
+    terminateWorker(new Error("режим инференса стемов сменился"));
+  }
   let base = 0;
-  if (readyNow) {
+  if (stemWorker !== null && workerReady) {
     if (workerBackend) {
       hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
     }

@@ -5,6 +5,8 @@
 //! воспроизведения и переходы в фон — последние записи лежат в localStorage
 //! и открываются кнопкой «Журнал» в шторке ленты, копируются одним нажатием.
 
+import { BUILD_ID } from "./build";
+
 export type DiagLevel = "info" | "warn" | "error";
 
 export interface DiagEntry {
@@ -145,6 +147,7 @@ export function diagBoot(): void {
     // matchMedia вне браузера недоступен — не страшно.
   }
   diagLog("info", "запуск", {
+    build: BUILD_ID,
     online: nav?.onLine,
     standalone,
     ua: nav?.userAgent?.slice(0, 140),

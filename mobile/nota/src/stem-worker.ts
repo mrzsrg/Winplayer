@@ -40,6 +40,8 @@ type IncomingMessage =
       type: "init";
       model: Uint8Array;
       wasmBase: string;
+      /** Безопасный режим: сразу CPU-WASM, без пробы WebGPU. */
+      forceCpu?: boolean;
     }
   | {
       type: "chunk";
@@ -105,6 +107,7 @@ async function loadOrt(runtime: OrtRuntime): Promise<OrtModule> {
 async function initSession(
   model: Uint8Array,
   wasmBase: string,
+  forceCpu: boolean,
 ): Promise<InitResult> {
   const runtime: OrtRuntime = hasJspi() ? "jspi" : "wasm";
   const api = await loadOrt(runtime);
@@ -124,8 +127,10 @@ async function initSession(
   let backend: InitResult["backend"] = "wasm";
   // Нативный WebGPU EP есть только в JSPI-сборке. Сборка `/wasm` умеет
   // только CPU, а JSEP-путь (`/all`) на WebKit/iOS опасен раздуванием
-  // памяти OMG JIT — поэтому его здесь нет вовсе.
-  if (runtime === "jspi" && hasWebGpu()) {
+  // памяти OMG JIT — поэтому его здесь нет вовсе. В безопасном режиме
+  // (`forceCpu`) WebGPU тоже пропускаем: на iOS WebGPU-буферы считаются
+  // в лимит вкладки (~2 ГБ), и пик первого инференса мог его убивать.
+  if (runtime === "jspi" && hasWebGpu() && !forceCpu) {
     try {
       created = await api.InferenceSession.create(model, {
         executionProviders: [
@@ -145,8 +150,14 @@ async function initSession(
         // безымянной размерностью батча и 64 кадрами в модели это снижает
         // пик GPU-буферов до ~0,17 ГБ (лимит вкладки iOS меньше 2 ГБ, без
         // этого iPhone убивает PWA на первом инференсе).
+        //
+        // ConstantFolding выключен: он вычислял бы константы на CPU и
+        // держал их копии и в WASM-куче (которая не сжимается), и на GPU
+        // (microsoft/onnxruntime#33793). Для модели без связанных весов
+        // это дешёвая страховка от лишних копий.
         extra: {
           ep: { webgpuexecutionprovider: { maxNumPendingDispatches: "1" } },
+          "optimization.disable_specified_optimizers": "ConstantFolding",
         },
         graphOptimizationLevel: "all",
       });
@@ -159,6 +170,9 @@ async function initSession(
     created = await api.InferenceSession.create(model, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
+      extra: {
+        "optimization.disable_specified_optimizers": "ConstantFolding",
+      },
     });
   }
   session = created;
@@ -198,6 +212,7 @@ scope.onmessage = (event: MessageEvent) => {
         const { backend, runtime } = await initSession(
           message.model,
           message.wasmBase,
+          message.forceCpu === true,
         );
         // Модель уже скопирована в WASM/WebGPU внутри сессии; отпускаем
         // 64-мегабайтный буфер, чтобы он не висел в Worker'е до конца жизни.
