@@ -1535,13 +1535,13 @@ describe("iOS: скретч «винила» переменной скорост
   });
 });
 
-describe("DJ-«вжух»: отдельный голос мимо общей громкости", () => {
+describe("DJ-вертушка: отдельный голос текущего трека мимо общей громкости", () => {
   it("звучит в обход громкости трека, скорость и громкость независимы", async () => {
     setupIos();
     const engine = new AudioEngine();
     engine.unlock();
     const context = FakeAudioContext.last!;
-    const buffer = { duration: 1.5 } as AudioBuffer;
+    const buffer = { duration: 120 } as AudioBuffer;
     context.decodeHandler = async () => buffer;
     // Гейн создаётся в unlock четвертым: left, right, master, dj.
     const djGain = context.gains[3];
@@ -1553,18 +1553,29 @@ describe("DJ-«вжух»: отдельный голос мимо общей г�
     );
     expect(engine.djVolume).toBeCloseTo(0.7, 10);
 
-    // Общая громкость трека на нуле — DJ-«вжух» от неё не зависит.
+    // Общая громкость трека на нуле — DJ-голос от неё не зависит.
     engine.setVolume(0);
     expect(engine.volume).toBe(0);
-    engine.setDjScratch(true);
+    engine.load("blob:track-1", true);
     await flushMicrotasks();
+    expect(context.bufferSources).toHaveLength(0);
+    foreground(engine).currentTime = 42;
+    const mainBefore = engine.currentTime;
+    expect(mainBefore).toBeCloseTo(42, 10);
+
+    engine.setDjScratch(true, 42);
     expect(context.bufferSources).toHaveLength(1);
     const source = context.bufferSources[0];
     expect(source.buffer).toBe(buffer);
-    expect(source.loop).toBe(true);
-    expect(source.started).toEqual({ when: 0, offset: 0 });
+    expect(source.loop).toBe(false);
+    expect(source.started).toEqual({ when: 0, offset: 42 });
     expect(source.connections[0].destination).toBe(djGain);
-    // До первой команды скорости сэмпл стоит и молчит.
+    // Основной трек не сдвигается и продолжает играть на месте.
+    expect(foreground(engine).paused).toBe(false);
+    expect(foreground(engine).playbackRate).toBe(1);
+    expect(foreground(engine).currentTime).toBeCloseTo(42, 10);
+    expect(engine.currentTime).toBeCloseTo(mainBefore, 10);
+    // До первой команды скорости голос стоит и молчит.
     expect(source.playbackRate.value).toBe(0);
     expect(djGain.gain.value).toBe(0);
 
@@ -1610,13 +1621,14 @@ describe("DJ-«вжух»: отдельный голос мимо общей г�
     engine.setDjScratchRate(3);
     expect(source.playbackRate.value).toBe(0);
 
-    // Следующий захват запускает новый зацикленный источник из кэша.
-    engine.setDjScratch(true);
+    // Следующий захват запускает новый голос с текущей позиции трека.
+    engine.setDjScratch(true, 50);
     expect(context.bufferSources).toHaveLength(2);
-    expect(context.bufferSources[1].loop).toBe(true);
+    expect(context.bufferSources[1].loop).toBe(false);
+    expect(context.bufferSources[1].started?.offset).toBeCloseTo(50, 10);
   });
 
-  it("ждёт декодер и запоминает скорость до старта источника", async () => {
+  it("ждёт декодер трека и запоминает скорость до старта источника", async () => {
     setupIos();
     const engine = new AudioEngine();
     engine.unlock();
@@ -1627,15 +1639,18 @@ describe("DJ-«вжух»: отдельный голос мимо общей г�
         releaseDecode = resolve;
       });
     engine.setDjVolume(0.5);
-    engine.setDjScratch(true);
+    engine.load("blob:track-1", true);
+    engine.setDjScratch(true, 5);
     engine.setDjScratchRate(3);
     await flushMicrotasks();
     expect(context.bufferSources).toHaveLength(0);
 
-    releaseDecode({ duration: 1 } as AudioBuffer);
+    releaseDecode({ duration: 120 } as AudioBuffer);
     await flushMicrotasks();
     expect(context.bufferSources).toHaveLength(1);
     const source = context.bufferSources[0];
+    expect(source.loop).toBe(false);
+    expect(source.started?.offset).toBeCloseTo(5, 10);
     expect(source.playbackRate.value).toBeCloseTo(3, 10);
     expect(context.gains[3].gain.value).toBeCloseTo(0.5, 10);
   });
@@ -1646,24 +1661,26 @@ describe("DJ-«вжух»: отдельный голос мимо общей г�
     engine.unlock();
     const context = FakeAudioContext.last!;
     context.playbackRateMin = 0;
-    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
-    engine.setDjScratch(true);
-    engine.setDjScratchRate(-3);
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
     await flushMicrotasks();
+    engine.setDjScratch(true, 10);
+    engine.setDjScratchRate(-3);
     expect(context.bufferSources).toHaveLength(1);
     expect(context.bufferSources[0].playbackRate.value).toBe(0);
     expect(context.gains[3].gain.value).toBe(0);
   });
 
-  it("без обратной скорости в WebKit назад молчит; пауза глушит «вжух»", async () => {
+  it("без обратной скорости в WebKit назад молчит; пауза глушит голос", async () => {
     setupIos();
     const engine = new AudioEngine();
     engine.unlock();
     const context = FakeAudioContext.last!;
     context.playbackRateMin = 0;
-    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
-    engine.setDjScratch(true);
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
     await flushMicrotasks();
+    engine.setDjScratch(true, 10);
     expect(context.bufferSources).toHaveLength(1);
     const source = context.bufferSources[0];
     engine.setDjScratchRate(-2);
@@ -1677,20 +1694,68 @@ describe("DJ-«вжух»: отдельный голос мимо общей г�
     expect(source.stopped).toBe(true);
     expect(context.gains[3].gain.value).toBe(0);
     expect(engine.djVolume).toBeCloseTo(0.7, 10);
+    expect(foreground(engine).paused).toBe(true);
   });
 
-  it("захват до unlock подхватывается, когда граф создан", async () => {
+  it("у кромок трека душит скорость и не сдвигает основной трек", async () => {
     setupIos();
     const engine = new AudioEngine();
-    engine.setDjScratch(true);
-    engine.setDjScratchRate(2);
     engine.unlock();
     const context = FakeAudioContext.last!;
-    context.decodeHandler = async () => ({ duration: 1 }) as AudioBuffer;
+    context.decodeHandler = async () => ({ duration: 120 }) as AudioBuffer;
+    engine.load("blob:track-1", true);
     await flushMicrotasks();
+    foreground(engine).currentTime = 119.99;
+    const mainBefore = engine.currentTime;
+
+    engine.setDjScratch(true, 119.99);
     expect(context.bufferSources).toHaveLength(1);
-    expect(context.bufferSources[0].playbackRate.value).toBeCloseTo(2, 10);
-    expect(context.gains[3].gain.value).toBeCloseTo(0.7, 10);
+    const source = context.bufferSources[0];
+    // Голос стартует с позиции руки, чуть не доезжая кромки, и не зациклен.
+    expect(source.started?.offset).toBeCloseTo(119.98, 10);
+    expect(source.loop).toBe(false);
+    engine.setDjScratchRate(4);
+    expect(source.playbackRate.value).toBeCloseTo(0.5, 5);
+    expect(context.gains[3].gain.value).toBeCloseTo(0.35, 5);
+    expect(engine.currentTime).toBeCloseTo(mainBefore, 10);
+    expect(foreground(engine).paused).toBe(false);
+    expect(foreground(engine).currentTime).toBeCloseTo(119.99, 10);
+
+    // У начала трека назад скорость тоже душится до нуля.
+    engine.setDjScratch(false);
+    engine.setDjScratch(true, 0);
+    const startSource = context.bufferSources[1];
+    engine.setDjScratchRate(-4);
+    expect(startSource.playbackRate.value).toBe(0);
+    expect(context.gains[3].gain.value).toBe(0);
+  });
+
+  it("смена трека снимает прежний голос и берёт буфер нового", async () => {
+    setupIos();
+    const engine = new AudioEngine();
+    engine.unlock();
+    const context = FakeAudioContext.last!;
+    const first = { duration: 100 } as AudioBuffer;
+    const second = { duration: 80 } as AudioBuffer;
+    let calls = 0;
+    context.decodeHandler = async () => {
+      calls += 1;
+      return calls === 1 ? first : second;
+    };
+    engine.load("blob:track-1", true);
+    await flushMicrotasks();
+    engine.setDjScratch(true, 10);
+    const firstSource = context.bufferSources[0];
+    expect(firstSource.buffer).toBe(first);
+
+    engine.load("blob:track-2", true);
+    expect(firstSource.stopped).toBe(true);
+    await flushMicrotasks();
+    engine.setDjScratch(true, 30);
+    expect(context.bufferSources).toHaveLength(2);
+    const secondSource = context.bufferSources[1];
+    expect(secondSource.buffer).toBe(second);
+    expect(secondSource.started?.offset).toBeCloseTo(30, 10);
   });
 });
 

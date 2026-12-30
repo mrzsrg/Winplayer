@@ -144,7 +144,7 @@ interface Settings {
   speed19: boolean;
   /** Общая громкость: бегунок «винила» управляет и «нотой». */
   volume: number;
-  /** Громкость DJ-«вжуха»: отдельный бегунок DJ-вертушки. */
+  /** Громкость голоса DJ: отдельный бегунок DJ-вертушки. */
   djVolume: number;
 }
 
@@ -207,9 +207,9 @@ interface VinylScratchState {
   lastTickPosition: number;
 }
 
-/** Ручное вращение DJ-пластинки («вжух»): у второго плеера нет позиции
- * трека — только угол диска и зацикленный сэмпл трения. Паритет:
- * `VinylDjScratch` в `crates/wp-app/src/vinyl.rs`. */
+/** Ручное вращение DJ-пластинки: у второго плеера нет своей позиции
+ * трека — только угол диска и отдельный голос скретча текущего трека.
+ * Паритет: `VinylDjScratch` в `crates/wp-app/src/vinyl.rs`. */
 interface VinylDjScratchState {
   lastAngle: number;
   accumulated: number;
@@ -226,11 +226,11 @@ export class NotaApp {
   /** Окно «винил»: DOM-раскладка и ссылки на кнопки. */
   private vinylRefs!: VinylRefs;
   private readonly vinylMech = new VinylMechanics();
-  /** Второе DJ-окно винила: отдельная механика и «вжух» без позиции трека. */
+  /** Второе DJ-окно винила: отдельная механика и голос скретча текущего трека. */
   private vinylDjRefs!: VinylRefs;
   private readonly vinylDjMech = new VinylDjMechanics();
   private vinylDjScratch: VinylDjScratchState | null = null;
-  /** Громкость DJ-«вжуха» (0..1); общий бегунок основного винила её не трогает. */
+  /** Громкость голоса DJ (0..1); общий бегунок основного винила её не трогает. */
   private djVolume = 0.7;
   /** Карусель окон: свайп «нота» ↔ «винил». */
   private carousel!: WindowCarousel;
@@ -596,7 +596,7 @@ export class NotaApp {
       onScratchEnd: () => this.onVinylScratchEnd(true),
     });
     // Второе DJ-окно винила: своя раскладка и спрайты, общий транспорт и
-    // строуб, но независимые громкость «вжуха» и угол диска.
+    // строуб, но независимые громкость голоса скретча и угол диска.
     this.vinylDjRefs = buildVinyl(
       must("vinyl-dj"),
       {
@@ -2199,10 +2199,11 @@ export class NotaApp {
     }
   }
 
-  // ── DJ-«вжух»: ручное вращение второго диска ──────────────────────────
+  // ── DJ-вертушка: ручное вращение второго диска ─────────────────────────
 
   /** Палец берёт DJ-пластинку: угол диска идёт за рукой, звучит отдельный
-   * сэмпл «вжуха», позиция и скорость основного трека не меняются.
+   * голос скретча текущего трека с текущей позиции, а позиция, скорость и
+   * состояние основного плеера не меняются.
    * Паритет: `start_vinyl_dj_scratch` в `crates/wp-app/src/vinyl.rs`. */
   private onVinylDjScratchBegin(angle: number): boolean {
     if (
@@ -2217,6 +2218,7 @@ export class NotaApp {
     if (!this.vinylDjMech.scratchBegin()) {
       return false;
     }
+    const position = this.engine.currentTime;
     const now = performance.now();
     this.vinylDjScratch = {
       lastAngle: angle,
@@ -2227,7 +2229,7 @@ export class NotaApp {
       lastTickAngle: 0,
     };
     this.engine.unlock();
-    this.engine.setDjScratch(true);
+    this.engine.setDjScratch(true, position);
     this.kick();
     return true;
   }
@@ -2252,7 +2254,7 @@ export class NotaApp {
     this.kick();
   }
 
-  /** Отпускание DJ-пластинки: «вжух» коротко затухает, диск остаётся под
+  /** Отпускание DJ-пластинки: её голос коротко затухает, диск остаётся под
    * последним углом (мотора у DJ-вертушки нет). */
   private onVinylDjScratchEnd(): void {
     if (this.vinylDjScratch === null) {
@@ -2264,8 +2266,8 @@ export class NotaApp {
     this.kick();
   }
 
-  /** Тик DJ-скретча (из кадра): скорость руки ведёт громкость и тон «вжуха»;
-   * потеря питания/трека/иглы отпускает пластинку. */
+  /** Тик DJ-скретча (из кадра): скорость руки ведёт громкость и тон голоса
+   * текущего трека; потеря питания/трека/иглы отпускает пластинку. */
   private tickVinylDjScratch(now: number): void {
     const scratch = this.vinylDjScratch;
     if (scratch === null) {
@@ -2346,7 +2348,7 @@ export class NotaApp {
     }
   }
 
-  /** Бегунок DJ-винила: только громкость «вжуха», независимая от трека. */
+  /** Бегунок DJ-винила: только громкость голоса DJ, независимая от трека. */
   private onVinylDjVolume(level: number, live: boolean): void {
     const value = clamp(level, 0, 1);
     this.djVolume = value;
