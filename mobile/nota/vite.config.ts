@@ -17,11 +17,51 @@ import { join, relative, resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
+import { undefineModelBatchDimension } from "./src/model-shape";
+
 /** Модель UVR MDX-Net лежит в assets/models (не хранится в Git). */
 const MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
-const MODEL_BYTES = 66_762_490;
-const MODEL_SHA256 =
+/** Исходный файл с Hugging Face: проверяется до преобразования. */
+const SOURCE_MODEL_BYTES = 66_762_490;
+const SOURCE_MODEL_SHA256 =
   "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
+/**
+ * Файл, который уходит в `dist/models`: у размерности батча входа/выхода
+ * убрано имя `batch_size` (см. `src/model-shape.ts`), чтобы ONNX Runtime не
+ * держал все промежуточные буферы WebGPU живыми до конца `run`.
+ * Размер и SHA-256 должны совпадать с `STEM_MODEL_BYTES`/`STEM_MODEL_SHA256`
+ * в `src/stem-core.ts`.
+ */
+const MODEL_BYTES = 66_762_466;
+const MODEL_SHA256 =
+  "cb4e79e285d37c1dcb500fa05906b426365960853bdeff5cb5199496fe8e85ac";
+
+function preparePatchedModel(source: Uint8Array): Buffer {
+  if (source.byteLength !== SOURCE_MODEL_BYTES) {
+    throw new Error(
+      `[nota] модель ${MODEL_FILE}: ${source.byteLength} байт вместо ${SOURCE_MODEL_BYTES}`,
+    );
+  }
+  const sourceDigest = createHash("sha256").update(source).digest("hex");
+  if (sourceDigest !== SOURCE_MODEL_SHA256) {
+    throw new Error(
+      `[nota] модель ${MODEL_FILE} повреждена: SHA-256 ${sourceDigest}`,
+    );
+  }
+  const patched = undefineModelBatchDimension(source);
+  if (patched.byteLength !== MODEL_BYTES) {
+    throw new Error(
+      `[nota] преобразованная модель ${MODEL_FILE}: ${patched.byteLength} байт вместо ${MODEL_BYTES}`,
+    );
+  }
+  const digest = createHash("sha256").update(patched).digest("hex");
+  if (digest !== MODEL_SHA256) {
+    throw new Error(
+      `[nota] преобразованная модель ${MODEL_FILE} не совпала по SHA-256: ${digest}`,
+    );
+  }
+  return Buffer.from(patched);
+}
 
 /**
  * Файлы ONNX Runtime Web для двух сборок Worker'а:
@@ -69,6 +109,18 @@ function neuralAssets(): Plugin {
       ortSource = resolve(root, "node_modules/onnxruntime-web/dist");
     },
     configureServer(server) {
+      let patchedModel: Buffer | null = null;
+      const loadPatchedModel = async (): Promise<Buffer> => {
+        if (!patchedModel) {
+          if (!existsSync(modelSource)) {
+            throw new Error(
+              `[nota] нет модели ${modelSource}; положите ${MODEL_FILE} в assets/models`,
+            );
+          }
+          patchedModel = preparePatchedModel(await readFile(modelSource));
+        }
+        return patchedModel;
+      };
       server.middlewares.use((req, res, next) => {
         if (!req.url) {
           next();
@@ -77,11 +129,24 @@ function neuralAssets(): Plugin {
         const pathname = decodeURIComponent(
           req.url.split("?")[0] ?? "",
         );
+        if (pathname === `/models/${MODEL_FILE}`) {
+          void loadPatchedModel()
+            .then((body) => {
+              res.statusCode = 200;
+              res.setHeader("Content-Type", "application/octet-stream");
+              res.setHeader("Content-Length", String(body.byteLength));
+              res.setHeader("Cache-Control", "no-cache");
+              res.end(body);
+            })
+            .catch((error) => {
+              res.statusCode = 500;
+              res.end(error instanceof Error ? error.message : String(error));
+            });
+          return;
+        }
         let file: string | null = null;
         let contentType = "application/octet-stream";
-        if (pathname === `/models/${MODEL_FILE}`) {
-          file = modelSource;
-        } else if (pathname.startsWith(`/ort-${ortVersion}/`)) {
+        if (pathname.startsWith(`/ort-${ortVersion}/`)) {
           const name = pathname.slice(`/ort-${ortVersion}/`.length);
           if (Object.prototype.hasOwnProperty.call(ORT_FILES, name)) {
             file = join(ortSource, name);
@@ -115,21 +180,10 @@ function neuralAssets(): Plugin {
           `[nota] нет модели ${modelSource}; положите ${MODEL_FILE} в assets/models`,
         );
       }
-      const model = await readFile(modelSource);
-      if (model.byteLength !== MODEL_BYTES) {
-        throw new Error(
-          `[nota] модель ${MODEL_FILE}: ${model.byteLength} байт вместо ${MODEL_BYTES}`,
-        );
-      }
-      const digest = createHash("sha256").update(model).digest("hex");
-      if (digest !== MODEL_SHA256) {
-        throw new Error(
-          `[nota] модель ${MODEL_FILE} повреждена: SHA-256 ${digest}`,
-        );
-      }
+      const model = preparePatchedModel(await readFile(modelSource));
       const dist = resolve(root, outDir);
       await mkdir(join(dist, "models"), { recursive: true });
-      await copyFile(modelSource, join(dist, "models", MODEL_FILE));
+      await writeFile(join(dist, "models", MODEL_FILE), model);
       const ortDir = join(dist, `ort-${ortVersion}`);
       await mkdir(ortDir, { recursive: true });
       for (const name of Object.keys(ORT_FILES)) {

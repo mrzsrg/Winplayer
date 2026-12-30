@@ -40,12 +40,22 @@ export const STEM_STEP = Math.floor((1 - STEM_OVERLAP) * STEM_CHUNK_SIZE);
 /** Компенсация громкости вокала (как в эталонном `stem.rs`). */
 export const STEM_COMPENSATE = 1.021;
 
-/** Файл модели в `dist/models` (и в `assets/models` исходников). */
+/**
+ * Файл модели в `dist/models`; исходник лежит в `assets/models`.
+ * При сборке/раздаче из него убирается имя размерности батча
+ * (`src/model-shape.ts`), иначе ONNX Runtime держит все буферы WebGPU
+ * живыми до конца `run` и iPhone убивает вкладку.
+ */
 export const STEM_MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
-export const STEM_MODEL_BYTES = 66_762_490;
-/** SHA-256 файла `UVR-MDX-NET-Voc_FT.onnx` (aaatmy/uvr-mdx-net-onnx, MIT). */
+export const STEM_MODEL_BYTES = 66_762_466;
+/**
+ * SHA-256 файла `UVR-MDX-NET-Voc_FT.onnx` после преобразования
+ * (`undefineModelBatchDimension`). Исходник с Hugging Face
+ * (aaatmy/uvr-mdx-net-onnx, MIT) — 66 762 490 байт, SHA-256
+ * `534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111`.
+ */
 export const STEM_MODEL_SHA256 =
-  "534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111";
+  "cb4e79e285d37c1dcb500fa05906b426365960853bdeff5cb5199496fe8e85ac";
 
 const TAU = Math.PI * 2;
 const N_FFT = STEM_FFT_SIZE;

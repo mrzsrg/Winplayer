@@ -1,6 +1,7 @@
 //! Нейросетевое разделение трека на вокал и инструментал в PWA.
 //!
-//! Модель UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (66,8 МБ, MIT) и ONNX
+//! Модель UVR MDX-Net `UVR-MDX-NET-Voc_FT.onnx` (66,8 МБ, MIT; собирается
+//! из исходника без имени размерности батча — см. `model-shape.ts`) и ONNX
 //! Runtime Web загружаются один раз, проверяются по SHA-256 и кэшируются в
 //! Cache Storage; дальше разделение идёт на телефоне офлайн в Worker'е.
 //! Инференс выполняется через нативный WebGPU EP (JSPI-сборка), если браузер
@@ -66,8 +67,12 @@ export type {
 export const STEM_ORT_VERSION = "1.31.1";
 const STEM_ORT_DIR = `ort-${STEM_ORT_VERSION}`;
 
-/** Общий с service worker постоянный Cache Storage для модели и WASM. */
-export const STEM_MODEL_CACHE = "nota203-neural-v2";
+/**
+ * Общий с service worker постоянный Cache Storage для модели и WASM.
+ * Версия поднята до v3: в v2 лежала исходная модель с именованной
+ * размерностью батча, а с v3 — преобразованная (меньше пик GPU-памяти).
+ */
+export const STEM_MODEL_CACHE = "nota203-neural-v3";
 
 /** Доля общего прогресса, отведённая загрузке/проверке модели. */
 const MODEL_SHARE = 0.15;

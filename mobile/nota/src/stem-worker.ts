@@ -128,7 +128,23 @@ async function initSession(
   if (runtime === "jspi" && hasWebGpu()) {
     try {
       created = await api.InferenceSession.create(model, {
-        executionProviders: ["webgpu"],
+        executionProviders: [
+          {
+            name: "webgpu",
+            // Буферы активаций освобождаются в конце каждого куска, а не
+            // копятся между запусками (по умолчанию — bucket-кэш).
+            storageBufferCacheMode: "lazyRelease",
+            defaultBufferCacheMode: "lazyRelease",
+          },
+        ],
+        // По одной отправке в очередь: ORT успевает освобождать буферы
+        // предыдущих узлов, не дожидаясь конца всего графа. Вместе с
+        // безымянной размерностью батча в модели это снижает пик
+        // GPU-буферов с ~1,35–1,74 ГБ до ~0,65 ГБ (лимит вкладки iOS
+        // меньше 2 ГБ, без этого iPhone убивает PWA на первом инференсе).
+        extra: {
+          ep: { webgpuexecutionprovider: { maxNumPendingDispatches: "1" } },
+        },
         graphOptimizationLevel: "all",
       });
       backend = "webgpu";

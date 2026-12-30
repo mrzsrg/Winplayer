@@ -10,8 +10,10 @@
 
 const CACHE = "nota203-__CACHE_VERSION__";
 // Модель и рантайм ONNX Runtime переживают обновление приложения: это ~92 МиБ,
-// которые не хочется качать заново после каждого деплоя.
-const NEURAL_CACHE = "nota203-neural-v2";
+// которые не хочется качать заново после каждого деплоя. Версия v3 — модель
+// без имени у размерности батча (см. src/model-shape.ts); старый v2 с исходной
+// моделью удалится при активации нового service worker'а.
+const NEURAL_CACHE = "nota203-neural-v3";
 const PRECACHE = /*__PRECACHE__*/["./"];
 
 self.addEventListener("install", (event) => {
