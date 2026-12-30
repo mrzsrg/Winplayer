@@ -78,6 +78,7 @@ import {
   renderStems,
   stemExportBaseName,
   type StemPair,
+  type StemStage,
 } from "./stems";
 
 /** NOTA_REWIND_SPEED в wp-app: перемотка в 16 раз быстрее воспроизведения. */
@@ -155,6 +156,8 @@ interface StemTask {
   trackId: string;
   generation: number;
   progress: number;
+  stage: StemStage;
+  stageFraction: number;
   cancelled: boolean;
   promise: Promise<StemPair | null>;
 }
@@ -1035,6 +1038,8 @@ export class NotaApp {
       trackId: track.id,
       generation,
       progress: 0,
+      stage: "model",
+      stageFraction: 0,
       cancelled: false,
       promise: Promise.resolve(null),
     };
@@ -1073,11 +1078,17 @@ export class NotaApp {
         throw new Error("трек длиннее 10 минут — разделение недоступно");
       }
       const rendered = await renderStems(buffer, {
-        onProgress: (fraction) => {
+        onProgress: (fraction, stage, stageFraction) => {
           if (this.isStemTaskStale(task)) {
             return;
           }
           task.progress = fraction;
+          if (stage) {
+            task.stage = stage;
+          }
+          if (stageFraction !== undefined) {
+            task.stageFraction = stageFraction;
+          }
           this.updateStemProgress();
         },
         isCancelled: () => this.isStemTaskStale(task),
@@ -3131,6 +3142,13 @@ export class NotaApp {
       return "НОТА → добавить музыку";
     }
     if (this.stemTask) {
+      if (this.stemTask.stage === "model") {
+        const percent = Math.round(this.stemTask.stageFraction * 100);
+        return `Загрузка модели… ${percent}%`;
+      }
+      if (this.stemTask.stage === "init") {
+        return "Подготовка нейросети…";
+      }
       const percent = Math.round(this.stemTask.progress * 100);
       return `Обработка… ${percent}%`;
     }

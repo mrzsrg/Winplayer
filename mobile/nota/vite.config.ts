@@ -1,9 +1,144 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  createReadStream,
+  existsSync,
+  readFileSync,
+} from "node:fs";
+import {
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
+
+/** Модель UMX-HQ лежит в assets/models (не хранится в Git LFS/репозитории). */
+const MODEL_FILE = "umx-hq-vocals.onnx";
+const MODEL_BYTES = 17_820_856;
+const MODEL_SHA256 =
+  "3d05709ff7197bbd4a33aee759e4e82002acb491f41c94770227ab57507b6ccb";
+
+/**
+ * Файлы ONNX Runtime Web для сборки `onnxruntime-web/wasm`. JS-обвязка
+ * попадает в бандл Worker'а из node_modules, а WASM и его загрузчик
+ * копируются в `dist/ort-<версия>/` и раздаются тем же origin, чтобы
+ * приложение работало офлайн без CDN.
+ */
+const ORT_FILES: Record<string, string> = {
+  "ort-wasm-simd-threaded.wasm": "application/wasm",
+  "ort-wasm-simd-threaded.mjs": "text/javascript; charset=utf-8",
+};
+
+/**
+ * Раздаёт модель и WASM ONNX Runtime в `vite dev` и копирует их в `dist`
+ * при сборке. В precache service worker они не попадают (см. ниже):
+ * модель скачивается по требованию при первом нажатии «1-4»/«3-2» и
+ * проверяется по SHA-256, а WASM кэшируется после первого запуска.
+ */
+function neuralAssets(): Plugin {
+  let root = process.cwd();
+  let outDir = "dist";
+  let ortVersion = "";
+  let modelSource = "";
+  let ortSource = "";
+
+  return {
+    name: "nota-neural-assets",
+    configResolved(config) {
+      root = config.root;
+      outDir = config.build.outDir;
+      const pkg = JSON.parse(
+        readFileSync(
+          resolve(root, "node_modules/onnxruntime-web/package.json"),
+          "utf8",
+        ),
+      ) as { version: string };
+      ortVersion = pkg.version;
+      modelSource = resolve(root, "../../assets/models", MODEL_FILE);
+      ortSource = resolve(root, "node_modules/onnxruntime-web/dist");
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!req.url) {
+          next();
+          return;
+        }
+        const pathname = decodeURIComponent(
+          req.url.split("?")[0] ?? "",
+        );
+        let file: string | null = null;
+        let contentType = "application/octet-stream";
+        if (pathname === `/models/${MODEL_FILE}`) {
+          file = modelSource;
+        } else if (pathname.startsWith(`/ort-${ortVersion}/`)) {
+          const name = pathname.slice(`/ort-${ortVersion}/`.length);
+          if (Object.prototype.hasOwnProperty.call(ORT_FILES, name)) {
+            file = join(ortSource, name);
+            contentType = ORT_FILES[name];
+          }
+        }
+        if (!file) {
+          next();
+          return;
+        }
+        if (!existsSync(file)) {
+          res.statusCode = 404;
+          res.end("not found");
+          return;
+        }
+        const target = file;
+        void stat(target)
+          .then((info) => {
+            res.statusCode = 200;
+            res.setHeader("Content-Type", contentType);
+            res.setHeader("Content-Length", String(info.size));
+            res.setHeader("Cache-Control", "no-cache");
+            createReadStream(target).pipe(res);
+          })
+          .catch(next);
+      });
+    },
+    async writeBundle() {
+      if (!existsSync(modelSource)) {
+        throw new Error(
+          `[nota] нет модели ${modelSource}; положите ${MODEL_FILE} в assets/models`,
+        );
+      }
+      const model = await readFile(modelSource);
+      if (model.byteLength !== MODEL_BYTES) {
+        throw new Error(
+          `[nota] модель ${MODEL_FILE}: ${model.byteLength} байт вместо ${MODEL_BYTES}`,
+        );
+      }
+      const digest = createHash("sha256").update(model).digest("hex");
+      if (digest !== MODEL_SHA256) {
+        throw new Error(
+          `[nota] модель ${MODEL_FILE} повреждена: SHA-256 ${digest}`,
+        );
+      }
+      const dist = resolve(root, outDir);
+      await mkdir(join(dist, "models"), { recursive: true });
+      await copyFile(modelSource, join(dist, "models", MODEL_FILE));
+      const ortDir = join(dist, `ort-${ortVersion}`);
+      await mkdir(ortDir, { recursive: true });
+      for (const name of Object.keys(ORT_FILES)) {
+        const source = join(ortSource, name);
+        if (!existsSync(source)) {
+          throw new Error(`[nota] нет файла ONNX Runtime: ${source}`);
+        }
+        await copyFile(source, join(ortDir, name));
+      }
+      console.log(
+        `[nota] нейросеть: ${MODEL_FILE} (${(MODEL_BYTES / 1048576).toFixed(1)} МиБ) и ONNX Runtime ${ortVersion}`,
+      );
+    },
+  };
+}
 
 /**
  * Вписывает в service worker список всех файлов сборки.
@@ -14,6 +149,10 @@ import type { Plugin } from "vite";
  * не успеть закэшироваться. Здесь после сборки в `sw.js` подставляется
  * полный список, а версия кэша считается по содержимому файлов: изменился
  * любой спрайт — старый кэш заменяется.
+ *
+ * Модель и WASM ONNX Runtime в этот список не входят: это ~30 МиБ,
+ * которые нельзя тянуть при установке PWA. Они кэшируются отдельно и
+ * только при первом запуске разделения на стемы.
  */
 function offlinePrecache(): Plugin {
   let outDir = "dist";
@@ -40,7 +179,12 @@ function offlinePrecache(): Plugin {
           const path = relative(dist, full).split("\\").join("/");
           // Сам service worker не кэшируем: браузер должен видеть его
           // обновления, иначе приложение застрянет на старой версии.
-          if (path === "sw.js") {
+          // Нейросеть и рантайм — по требованию, см. neuralAssets().
+          if (
+            path === "sw.js" ||
+            path.startsWith("models/") ||
+            path.startsWith("ort-")
+          ) {
             continue;
           }
           files.push(path);
@@ -79,7 +223,18 @@ function offlinePrecache(): Plugin {
 // где сайт живёт в подпапке, поэтому все ссылки относительные.
 export default defineConfig({
   base: "./",
-  plugins: [offlinePrecache()],
+  plugins: [neuralAssets(), offlinePrecache()],
+  resolve: {
+    alias: {
+      // Внешняя сборка ONNX Runtime Web (без вшитого загрузчика WASM):
+      // иначе Vite видит статический `new URL("ort-wasm-*.wasm")` внутри
+      // bundle-варианта и кладёт вторую копию 15-МиБ WASM в assets/.
+      "onnxruntime-web/wasm": resolve(
+        process.cwd(),
+        "node_modules/onnxruntime-web/dist/ort.wasm.min.mjs",
+      ),
+    },
+  },
   build: {
     target: "es2022",
     assetsInlineLimit: 0,

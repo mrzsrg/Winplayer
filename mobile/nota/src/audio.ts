@@ -32,6 +32,7 @@
 //! зажимается в 0), а без готового буфера остаётся прежний seek по позиции.
 
 import { describeError, diagLog } from "./diag";
+import { STEM_SAMPLE_RATE } from "./stem-core";
 import { VINYL_SCRATCH_RATE_MAX } from "./vinyl";
 
 export type EffectName =
@@ -850,12 +851,25 @@ export class AudioEngine {
    */
   async decodeForStems(bytes: ArrayBuffer): Promise<AudioBuffer> {
     this.unlock();
-    const context = this.context;
-    if (!context) {
-      throw new Error("Web Audio недоступен — разделение на стемы невозможно");
-    }
     if (bytes.byteLength > BUFFER_MAX_BYTES) {
       throw new Error("трек слишком большой для разделения на стемы");
+    }
+    // Декодируем сразу на 44,1 кГц — частоте модели: так не нужно держать
+    // в памяти ещё одну копию трека для передискретизации (на iPhone
+    // AudioContext обычно работает на 48 кГц).
+    let context: BaseAudioContext | null = null;
+    if (typeof OfflineAudioContext !== "undefined") {
+      try {
+        context = new OfflineAudioContext(2, 1, STEM_SAMPLE_RATE);
+      } catch {
+        context = null;
+      }
+    }
+    if (!context) {
+      context = this.context;
+    }
+    if (!context) {
+      throw new Error("Web Audio недоступен — разделение на стемы невозможно");
     }
     return context.decodeAudioData(bytes.slice(0));
   }
