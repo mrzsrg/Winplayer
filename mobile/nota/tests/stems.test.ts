@@ -37,8 +37,8 @@ async function readPcm(blob: Blob): Promise<{ header: DataView; data: Int16Array
 }
 
 describe("разделение на стемы", () => {
-  it("сумма вокала и инструментала совпадает с исходным миксом", async () => {
-    const length = 4096;
+  it("вокал остаётся моно, а инструментал сохраняет стерео", async () => {
+    const length = STEM_FFT_SIZE * 10;
     const left = new Float32Array(length);
     const right = new Float32Array(length);
     const sampleRate = 44100;
@@ -59,25 +59,78 @@ describe("разделение на стемы", () => {
 
     expect(vocals.data.length).toBe(length * 2);
     expect(inst.data.length).toBe(length * 2);
-    for (let i = 0; i < length * 2; i += 1) {
-      const sum = (vocals.data[i] + inst.data[i]) / 32768;
-      expect(Math.abs(sum)).toBeLessThan(0.95);
+    let stereoDiff = 0;
+    const from = STEM_FFT_SIZE * 2;
+    const to = length - STEM_FFT_SIZE * 2;
+    for (let frame = from; frame < to; frame += 1) {
+      const vL = vocals.data[frame * 2];
+      const vR = vocals.data[frame * 2 + 1];
+      // Вокал — моно: оба канала совпадают.
+      expect(vL).toBe(vR);
+      const iL = inst.data[frame * 2] / 32768;
+      const iR = inst.data[frame * 2 + 1] / 32768;
+      stereoDiff += Math.abs(iL - iR);
     }
+    // Инструментал не схлопнут в моно: боковые инструменты на месте.
+    expect(stereoDiff / (to - from)).toBeGreaterThan(0.1);
+  });
 
-    // Сумма в цифровом виде восстанавливает оригинал с точностью округления:
-    // проверяем не пики, а среднюю ошибку по всему буферу.
-    let error = 0;
-    let energy = 0;
-    for (let frame = 0; frame < length; frame += 1) {
-      for (let channel = 0; channel < 2; channel += 1) {
-        const original = channel === 0 ? left[frame] : right[frame];
-        const v = vocals.data[frame * 2 + channel] / 32768;
-        const in_ = inst.data[frame * 2 + channel] / 32768;
-        error += (v + in_ - original) ** 2;
-        energy += original ** 2;
+  it("перкуссию по центру оставляет в инструментале, а гармонику — в вокале", async () => {
+    const length = STEM_FFT_SIZE * 24;
+    const sampleRate = 44100;
+    const left = new Float32Array(length);
+    const right = new Float32Array(length);
+    const toneHz = (47 * sampleRate) / STEM_FFT_SIZE;
+    let seed = 123456789;
+    const noise = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return (seed / 0x7fffffff) * 2 - 1;
+    };
+    for (let i = 0; i < length; i += 1) {
+      const tone = 0.25 * Math.sin((2 * Math.PI * toneHz * i) / sampleRate);
+      left[i] = tone;
+      right[i] = tone;
+    }
+    // Короткие шумовые всплески строго по центру — как бочка/снейр.
+    for (const start of [9000, 18000, 27000, 36000]) {
+      for (let i = 0; i < 512; i += 1) {
+        const burst = 0.4 * noise();
+        left[start + i] += burst;
+        right[start + i] += burst;
       }
     }
-    expect(Math.sqrt(error / energy)).toBeLessThan(0.01);
+
+    const pair = await renderStems(makeSource(left, right));
+    const vocals = await readPcm(pair.vocals);
+    const inst = await readPcm(pair.instrumental);
+    const rms = (
+      data: Int16Array,
+      from: number,
+      to: number,
+      channel: number,
+    ): number => {
+      let sum = 0;
+      for (let frame = from; frame < to; frame += 1) {
+        const value = data[frame * 2 + channel] / 32768;
+        sum += value * value;
+      }
+      return Math.sqrt(sum / (to - from));
+    };
+
+    // Окно всплеска против окна чистого тона между всплесками.
+    const burstFrom = 18000;
+    const burstTo = 18512;
+    const quietFrom = 15000;
+    const quietTo = 15512;
+    const vocalBurst = rms(vocals.data, burstFrom, burstTo, 0);
+    const vocalQuiet = rms(vocals.data, quietFrom, quietTo, 0);
+    const instBurst = rms(inst.data, burstFrom, burstTo, 0);
+    const instQuiet = rms(inst.data, quietFrom, quietTo, 0);
+    // Гармонический тон остался в вокале, всплеск почти не пролез.
+    expect(vocalBurst / vocalQuiet).toBeLessThan(1.3);
+    // Всплеск остался в инструментале и заметно громче остатка тона.
+    expect(instBurst).toBeGreaterThan(0.08);
+    expect(instBurst / (instQuiet + 1e-6)).toBeGreaterThan(4);
   });
 
   it("забирает центральный тон в вокал, а боковые — в инструментал", async () => {
