@@ -120,43 +120,22 @@ html.deck-zoomed body {
   height: 100%;
 }
 
-/* Точки переключения окон под сценой. */
-#window-dots {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-/* Увеличенное окно выходит за сцену и перекрывает точки, но `#stage-track`
-   создаёт свой контекст наложения (`will-change`), поэтому точки, лежащие
-   после сцены в DOM, иначе рисовались бы поверх окна. Пока идёт зум, прячем
-   их совсем — свайп окон в этом режиме всё равно выключен. */
-#app.deck-zoomed #window-dots {
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.window-dot {
-  width: 8px;
-  height: 8px;
-  border: 0;
-  border-radius: 50%;
-  padding: 0;
-  background: rgba(255, 255, 255, 0.22);
-  transition: background 0.2s ease, transform 0.2s ease;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.window-dot.is-active {
-  background: #d8b06a;
-  transform: scale(1.3);
-}
-
 /* ── Дека ─────────────────────────────────────────────────────────────── */
 
+#page-nota {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
 #deck {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  inset: auto;
+  flex: 0 0 auto;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  aspect-ratio: 2564 / 2656;
   isolation: isolate;
   filter: drop-shadow(0 22px 34px rgba(0, 0, 0, 0.5));
   /* Щипок по деке обрабатывает pinch.ts; браузеру здесь делать нечего. */
@@ -193,7 +172,7 @@ html.deck-zoomed body {
    ориентации — рядом (см. медиа-запрос ниже). Каждый слот держит пропорцию
    полотна 2338×1940, окно заполняет слот целиком. */
 .vinyl-pair {
-  --vinyl-gap: clamp(2px, 1.2vh, 10px);
+  --vinyl-gap: 2px;
   position: absolute;
   inset: 0;
   display: flex;
@@ -1948,6 +1927,24 @@ html.deck-zoomed body {
   color: #e07a6a;
 }
 
+/* ── Портретная ориентация ───────────────────────────────────────────────
+   Два винила стоят друг под другом почти во всю ширину экрана; высота
+   ограничена и шириной пары, и свободным местом над табличкой ленты. */
+@media (orientation: portrait) {
+  #app:not(.sudoku-open):not(.cards-open) #stage {
+    --stage-w: min(100vw, 620px);
+    width: var(--stage-w);
+    height: min(
+      calc((var(--stage-w) - 4px) * 1.65954 + 2px),
+      calc(
+        100dvh - env(safe-area-inset-top, 0px) -
+          env(safe-area-inset-bottom, 0px) - 122px
+      )
+    );
+    aspect-ratio: auto;
+  }
+}
+
 /* ── Альбомная ориентация ────────────────────────────────────────────────
    Сцена ограничена высотой экрана: дека «Ноты» сохраняет пропорции полотна
    и центрируется, два винила встают рядом, а игры занимают правую часть
@@ -1959,13 +1956,13 @@ html.deck-zoomed body {
       calc(env(safe-area-inset-bottom, 0px) + 6px);
   }
 
-  /* Сцена забирает всю высоту, кроме точек и компактной таблички. */
+  /* Сцена забирает всю высоту, кроме компактной таблички. */
   #stage {
     --stage-w: min(100vw, 1100px);
     width: var(--stage-w);
     height: calc(
       100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) -
-        66px
+        52px
     );
     aspect-ratio: auto;
   }
@@ -2024,7 +2021,7 @@ html.deck-zoomed body {
   }
 
   .vinyl-pair .vinyl-slot {
-    height: min(100%, calc((var(--stage-w) - 24px) * 0.4148));
+    height: min(100%, calc((var(--stage-w) - 6px) * 0.41488));
     width: auto;
     max-width: none;
   }
@@ -2040,13 +2037,6 @@ html.deck-zoomed body {
       calc(env(safe-area-inset-bottom, 0px) + 6px)
       calc(env(safe-area-inset-left, 0px) + 10px);
     overflow: hidden;
-  }
-
-  /* В строке игры точки окон не должны вставать третьей колонкой между
-     сценой и панелью: свайп по сцене продолжает работать. */
-  #app.sudoku-open #window-dots,
-  #app.cards-open #window-dots {
-    display: none;
   }
 
   #app.sudoku-open #stage,

@@ -580,7 +580,7 @@ export class NotaApp {
       onLogo: () => this.toggleSheet(),
     });
     // Второе окно плеера — виниловый проигрыватель; переключение — свайпом
-    // по сцене или точками под ней.
+    // по сцене.
     this.vinylRefs = buildVinyl(must("vinyl"), {
       onAction: (action) => this.onVinylAction(action),
       onButtonSound: () => {
@@ -629,12 +629,6 @@ export class NotaApp {
           (this.vinylPinch?.scale ?? 1) > 1.0001 ||
           (this.vinylDjPinch?.scale ?? 1) > 1.0001,
       },
-    );
-    must("dot-nota").addEventListener("click", () =>
-      this.carousel.show(0, "dots"),
-    );
-    must("dot-vinyl").addEventListener("click", () =>
-      this.carousel.show(1, "dots"),
     );
     this.restoreSettings();
     this.engine.setDjVolume(this.djVolume);
@@ -1718,13 +1712,12 @@ export class NotaApp {
 
   // ── Винил ────────────────────────────────────────────────────────────────
 
-  /** Переключение окон: «нота» ↔ «винил» (свайп, точки или код). */
+  /** Переключение окон: «нота» ↔ «винил» (свайп или код). */
   private onWindowChange(next: "nota" | "vinyl"): void {
     if (next === this.activeWindow) {
       return;
     }
     this.activeWindow = next;
-    this.updateWindowDots();
     // Уходящее окно возвращаем к 1:1: иначе его зум и класс deck-zoomed
     // «залипают» и мешают соседнему окну (скрытая страница остаётся в DOM).
     if (next === "vinyl") {
@@ -1747,12 +1740,6 @@ export class NotaApp {
     }
     this.refreshVinyl();
     this.kick();
-  }
-
-  private updateWindowDots(): void {
-    const vinyl = this.activeWindow === "vinyl";
-    must("dot-nota").classList.toggle("is-active", !vinyl);
-    must("dot-vinyl").classList.toggle("is-active", vinyl);
   }
 
   /** Состояние транспорта для механики «винила». */
