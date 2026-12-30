@@ -74,6 +74,7 @@ import { SudokuUI } from "./sudoku-ui";
 import { CardsUI } from "./cards-ui";
 import { attachPinchZoom, type PinchZoom } from "./pinch";
 import { describeError, diagClear, diagFormat, diagLog } from "./diag";
+import { BUILD_ID } from "./build";
 import { singleFlight } from "./single-flight";
 import {
   STEM_MAX_SECONDS,
@@ -786,6 +787,9 @@ export class NotaApp {
       this.renderDiag();
       this.showToast("Журнал очищен");
     });
+    must("diag-gpu-reset").addEventListener("click", () => {
+      this.resetStemSafeMode();
+    });
     document.addEventListener("keydown", (event) => this.onKey(event));
   }
 
@@ -933,36 +937,42 @@ export class NotaApp {
   }
 
   /**
-   * Если прошлая сессия оборвалась во время разделения стемов (в журнале
-   * нет ни «готово», ни «не удалось», ни «запуск» после — приложение убил
-   * iOS по лимиту памяти вкладки), следующий запуск пойдёт в безопасный
-   * режим: CPU-WASM вместо WebGPU. Медленнее, но по данным WebKit на CPU
-   * держится около 1 ГБ и не убивает вкладку. Маркер снимается при любом
-   * нормальном завершении обработки, так что режим живёт один запуск.
+   * Если WebGPU-инференс стемов убивал приложение по лимиту памяти
+   * вкладки, безопасный режим (CPU-WASM) держится для всей сборки: на
+   * iPhone 15 Pro WebGPU-путь MDX-сети падал при каждом запуске, и
+   * пробовать его снова в той же сборке — только тратить время. Маркер
+   * в localStorage хранит BUILD_ID прервавшейся сборки; при смене
+   * BUILD_ID (новая публикация с фиксами) WebGPU получает ещё одну
+   * попытку. Ручной сброс — кнопка в «Журнале».
    */
   private restoreStemSafeMode(): void {
     try {
-      if (!localStorage.getItem(STEMS_INTERRUPT_KEY)) {
+      const marked = localStorage.getItem(STEMS_INTERRUPT_KEY);
+      if (!marked) {
         return;
       }
-      localStorage.removeItem(STEMS_INTERRUPT_KEY);
+      if (marked !== BUILD_ID) {
+        // Прерывание было на прежней сборке: новую пробуем на WebGPU.
+        localStorage.removeItem(STEMS_INTERRUPT_KEY);
+        return;
+      }
       this.stemsForceCpu = true;
       diagLog("info", "стемы: безопасный режим", {
-        reason: "прошлая обработка прервана (вероятно, убита по памяти)",
+        reason: "WebGPU этой сборки убивался по памяти — инференс на CPU",
       });
       this.showToast(
-        "Прошлое разделение стемов прервалось — этот запуск пойдёт в безопасном режиме (CPU), медленнее, но надёжнее",
+        "Безопасный режим стемов (CPU): WebGPU этой сборки убивался по памяти. Сброс — в «Журнале»",
       );
     } catch {
       // Приватный режим: маркер недоступен — работаем как обычно.
     }
   }
 
-  /** Обработка началась: запоминаем, что её прервали, если приложение
-   * умрёт раньше любого завершения. */
+  /** Обработка началась: запоминаем BUILD_ID, чтобы при обрыве приложения
+   * следующая сессия знала, какая сборка убивалась. */
   private markStemProcessing(): void {
     try {
-      localStorage.setItem(STEMS_INTERRUPT_KEY, String(Date.now()));
+      localStorage.setItem(STEMS_INTERRUPT_KEY, BUILD_ID);
     } catch {
       // Приватный режим — безопасный режим потом не включится, не страшно.
     }
@@ -974,6 +984,16 @@ export class NotaApp {
     } catch {
       // Нечего чистить — и не страшно.
     }
+  }
+
+  /** Ручной сброс безопасного режима: следующая попытка — снова WebGPU. */
+  private resetStemSafeMode(): void {
+    this.stemsForceCpu = false;
+    this.clearStemInterrupt();
+    diagLog("info", "стемы: безопасный режим сброшен", { next: "webgpu" });
+    this.showToast(
+      "Безопасный режим сброшен — следующий запуск пойдёт на WebGPU",
+    );
   }
 
   // ── Механика ───────────────────────────────────────────────────────────
@@ -1348,10 +1368,16 @@ export class NotaApp {
           isCancelled: () => this.isStemTaskStale(task),
         });
       } finally {
-        // Приложение дожило до конца (успех, ошибка или отмена): маркер
-        // прерывания не нужен, безопасный режим — только на один запуск.
+        const usedSafeMode = this.stemsForceCpu;
         this.stemsForceCpu = false;
-        this.clearStemInterrupt();
+        if (!usedSafeMode) {
+          // WebGPU-путь дожил до конца (успех или ошибка, но приложение
+          // живо): эта сборка не убивается — безопасный режим не нужен.
+          this.clearStemInterrupt();
+        }
+        // В безопасном режиме маркер остаётся: для этой сборки WebGPU
+        // считается фатальным, пока не приедет новый BUILD_ID или пока
+        // пользователь не сбросит режим в «Журнале».
       }
       if (this.isStemTaskStale(task)) {
         return null;
