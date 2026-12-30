@@ -108,15 +108,20 @@ export interface StemRenderHooks {
   ) => void;
   /**
    * Исполнитель инференса, когда Worker готов: `"webgpu"` или `"wasm"`,
-   * и сборка рантайма: `"jspi"` или `"wasm"`.
+   * сборка рантайма: `"jspi"` или `"wasm"`, и фактическое число потоков WASM.
    */
-  onBackend?: (backend: string, runtime?: string) => void;
+  onBackend?: (backend: string, runtime?: string, threads?: number) => void;
   /**
    * Принудительно CPU-инференс (WASM) вместо WebGPU. Безопасный режим
    * для устройств, которые iOS убивала по лимиту памяти вкладки: WebKit
    * на CPU держит около 1 ГБ, WebGPU-пик выше и может не влезть.
    */
   forceCpu?: boolean;
+  /**
+   * Потолок потоков WASM для CPU-инференса (1 — один поток). Worker
+   * дополнительно срезает его по crossOriginIsolated и ядрам устройства.
+   */
+  maxThreads?: number;
   isCancelled?: () => boolean;
 }
 

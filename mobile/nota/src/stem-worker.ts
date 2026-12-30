@@ -14,8 +14,14 @@
 //!   нескольких гигабайт и iOS убивает вкладку/ PWA (issues #26827, #33516);
 //!   JSPI-сборка этим не страдает.
 //! - `onnxruntime-web/wasm` (обычный WASM без Asyncify и JSEP): запасной
-//!   путь, если JSPI нет или WebGPU не завёлся. На GitHub Pages нет
-//!   SharedArrayBuffer, поэтому один поток — это медленно, но стабильно.
+//!   путь, если JSPI нет или WebGPU не завёлся.
+//!
+//! Многопоточность WASM выключена: для SharedArrayBuffer нужны COOP/COEP-
+//! заголовки (GitHub Pages их не задаёт, их добавляет service worker), но
+//! изолированный контекст + pthread-сборка ORT жёстко роняют Worker ещё и
+//! в однопоточном режиме, а проверить путь на iOS Safari нельзя. Поэтому
+//! инференс всегда однопоточный; механизм потоков (maxThreads, фолбэки)
+//! оставлен в коде на будущее.
 //!
 //! Путь к файлам рантайма передаёт основной поток, потому что сайт живёт в
 //! подпапке GitHub Pages.
@@ -42,6 +48,11 @@ type IncomingMessage =
       wasmBase: string;
       /** Безопасный режим: сразу CPU-WASM, без пробы WebGPU. */
       forceCpu?: boolean;
+      /**
+       * Потолок потоков WASM (главный поток считает его по ядрам и флагам
+       * безопасного режима). Worker срезает его по crossOriginIsolated.
+       */
+      maxThreads?: number;
     }
   | {
       type: "chunk";
@@ -58,9 +69,36 @@ interface WorkerScope {
 interface InitResult {
   backend: "webgpu" | "wasm";
   runtime: OrtRuntime;
+  /** Сколько потоков WASM реально работает (1 — однопоточно). */
+  threads: number;
 }
 
 const scope = self as unknown as WorkerScope;
+
+// Непойманные ошибки и unhandled rejection внутри Worker'а до main потока
+// не видны (worker.onerror приходит с пустым сообщением). Пересылаем
+// подробности, чтобы причина попала в журнал диагностики.
+const errorBridge = self as unknown as {
+  addEventListener(type: string, listener: (event: ErrorEvent) => void): void;
+};
+for (const type of ["error", "unhandledrejection"] as const) {
+  errorBridge.addEventListener(type, (event) => {
+    const e = event as unknown as {
+      error?: unknown;
+      reason?: unknown;
+      message?: string;
+    };
+    const reason = e.error ?? e.reason ?? e.message;
+    scope.postMessage({
+      type: "worker-error",
+      message:
+        reason instanceof Error
+          ? reason.message
+          : String(reason || "неизвестная ошибка worker'а"),
+      stack: reason instanceof Error ? reason.stack : undefined,
+    });
+  });
+}
 
 let ort: OrtModule | null = null;
 let session: OrtSession | null = null;
@@ -69,6 +107,30 @@ let outputName = "output";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Многопоточный WASM работает только в crossOriginIsolated-документе
+ * (нужен SharedArrayBuffer → COOP/COEP-заголовки). Сейчас service worker
+ * их не добавляет (изолированный контекст ронял ORT-воркер), поэтому
+ * изоляции нет и поток всегда один. Запасной путь на случай включения.
+ */
+function effectiveThreads(requested: number): number {
+  if (!Number.isFinite(requested) || requested <= 1) {
+    return 1;
+  }
+  const isolated =
+    typeof self !== "undefined" &&
+    (self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated ===
+      true;
+  if (!isolated) {
+    return 1;
+  }
+  const cores =
+    typeof navigator !== "undefined"
+      ? navigator.hardwareConcurrency || requested
+      : requested;
+  return Math.max(1, Math.min(requested, 4, cores));
 }
 
 /** Есть ли в движке WebAssembly JSPI (`Suspending` + `promising`). */
@@ -108,12 +170,16 @@ async function initSession(
   model: Uint8Array,
   wasmBase: string,
   forceCpu: boolean,
+  requestedThreads: number,
 ): Promise<InitResult> {
   const runtime: OrtRuntime = hasJspi() ? "jspi" : "wasm";
   const api = await loadOrt(runtime);
   ort = api;
   api.env.logLevel = "error";
-  api.env.wasm.numThreads = 1;
+  // numThreads читается при первой инициализации WASM (внутри первого
+  // InferenceSession.create), так что выставить его здесь — вовремя.
+  const threadsNow = effectiveThreads(requestedThreads);
+  api.env.wasm.numThreads = threadsNow;
   api.env.wasm.proxy = false;
   const file =
     runtime === "jspi"
@@ -167,18 +233,34 @@ async function initSession(
     }
   }
   if (!created) {
-    created = await api.InferenceSession.create(model, {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-      extra: {
-        "optimization.disable_specified_optimizers": "ConstantFolding",
-      },
-    });
+    const createWasm = () =>
+      api.InferenceSession.create(model, {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+        extra: {
+          "optimization.disable_specified_optimizers": "ConstantFolding",
+        },
+      });
+    try {
+      created = await createWasm();
+    } catch (error) {
+      // Многопоточный WASM может не собраться под этим рантаймом (JSPI +
+      // pthread'ы) — не падая, повторяем в один поток.
+      if (threadsNow <= 1) {
+        throw error;
+      }
+      console.warn("stems worker: WASM-сессия без многопоточности", error);
+      api.env.wasm.numThreads = 1;
+      created = await createWasm();
+    }
   }
   session = created;
   inputName = created.inputNames[0] ?? inputName;
   outputName = created.outputNames[0] ?? outputName;
-  return { backend, runtime };
+  // ORT мог сам занизить numThreads (нет SharedArrayBuffer и т.п.) —
+  // читаем фактическое значение, чтобы журнал показывал правду.
+  const actualThreads = api.env.wasm.numThreads ?? 1;
+  return { backend, runtime, threads: actualThreads };
 }
 
 const infer: StemInference = async (spectrum) => {
@@ -209,15 +291,16 @@ scope.onmessage = (event: MessageEvent) => {
   if (message.type === "init") {
     void (async () => {
       try {
-        const { backend, runtime } = await initSession(
+        const { backend, runtime, threads } = await initSession(
           message.model,
           message.wasmBase,
           message.forceCpu === true,
+          typeof message.maxThreads === "number" ? message.maxThreads : 1,
         );
         // Модель уже скопирована в WASM/WebGPU внутри сессии; отпускаем
         // 64-мегабайтный буфер, чтобы он не висел в Worker'е до конца жизни.
         message.model = new Uint8Array(0);
-        scope.postMessage({ type: "ready", backend, runtime });
+        scope.postMessage({ type: "ready", backend, runtime, threads });
       } catch (error) {
         console.error("stems worker init", error);
         scope.postMessage({ type: "init-error", message: errorMessage(error) });

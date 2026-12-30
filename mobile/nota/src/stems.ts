@@ -406,8 +406,9 @@ interface PendingChunk {
 }
 
 type WorkerReply =
-  | { type: "ready"; backend?: string; runtime?: string }
+  | { type: "ready"; backend?: string; runtime?: string; threads?: number }
   | { type: "init-error"; message: string }
+  | { type: "worker-error"; message: string; stack?: string }
   | { type: "chunk-progress"; id: number; fraction: number }
   | {
       type: "chunk-done";
@@ -422,6 +423,8 @@ let stemWorker: Worker | null = null;
 let workerReady = false;
 let workerBackend: string | null = null;
 let workerRuntime: string | null = null;
+/** Сколько потоков WASM реально работает (null — ещё неизвестно). */
+let workerThreads: number | null = null;
 /** В каком режиме поднят Worker: безопасный (CPU) или обычный (WebGPU). */
 let workerForceCpu = false;
 let workerInitPromise: Promise<void> | null = null;
@@ -439,6 +442,7 @@ function terminateWorker(error: unknown): void {
   workerReady = false;
   workerBackend = null;
   workerRuntime = null;
+  workerThreads = null;
   workerForceCpu = false;
   workerInitPromise = null;
   const settle = initSettled;
@@ -465,6 +469,7 @@ function handleWorkerMessage(event: MessageEvent): void {
     workerReady = true;
     workerBackend = message.backend ?? null;
     workerRuntime = message.runtime ?? null;
+    workerThreads = message.threads ?? null;
     if (message.backend && message.backend !== "webgpu") {
       console.warn(
         "stems: WebGPU недоступен, разделение идёт на медленном WASM",
@@ -478,6 +483,13 @@ function handleWorkerMessage(event: MessageEvent): void {
   if (message.type === "init-error") {
     terminateWorker(
       new Error(`не удалось загрузить модель разделения: ${message.message}`),
+    );
+    return;
+  }
+  if (message.type === "worker-error") {
+    console.error("stems: ошибка worker'а", message.message, message.stack);
+    terminateWorker(
+      new Error(`сбой потока нейросети: ${message.message}`),
     );
     return;
   }
@@ -602,7 +614,13 @@ function ensureNeuralWorker(
       // не смог бы поднять модель).
       if (model.transferable) {
         worker.postMessage(
-          { type: "init", model: model.bytes, wasmBase, forceCpu: workerForceCpu },
+          {
+            type: "init",
+            model: model.bytes,
+            wasmBase,
+            forceCpu: workerForceCpu,
+            maxThreads: hooks.maxThreads ?? 1,
+          },
           [model.bytes.buffer as ArrayBuffer],
         );
       } else {
@@ -611,6 +629,7 @@ function ensureNeuralWorker(
           model: model.bytes,
           wasmBase,
           forceCpu: workerForceCpu,
+          maxThreads: hooks.maxThreads ?? 1,
         });
       }
       await ready;
@@ -811,7 +830,11 @@ export async function renderStems(
   let base = 0;
   if (stemWorker !== null && workerReady) {
     if (workerBackend) {
-      hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
+      hooks.onBackend?.(
+        workerBackend,
+        workerRuntime ?? undefined,
+        workerThreads ?? undefined,
+      );
     }
     hooks.onProgress?.(0, "separate", 0);
   } else {
@@ -834,7 +857,11 @@ export async function renderStems(
     hooks.onProgress?.(base, "init", 0);
     await ensureNeuralWorker(model, hooks);
     if (workerBackend) {
-      hooks.onBackend?.(workerBackend, workerRuntime ?? undefined);
+      hooks.onBackend?.(
+        workerBackend,
+        workerRuntime ?? undefined,
+        workerThreads ?? undefined,
+      );
     }
     hooks.onProgress?.(base, "separate", 0);
   }

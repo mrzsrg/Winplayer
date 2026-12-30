@@ -996,6 +996,18 @@ export class NotaApp {
     );
   }
 
+  /**
+   * Потолок потоков WASM для CPU-инференса. Сейчас всегда 1: многопоточность
+   * выключена до проверки на живом устройстве — в Chromium (в т.ч. headless)
+   * ORT с numThreads>1 жёстко роняет Worker, а на iOS Safari проверить нельзя.
+   * Однопоточный CPU-путь доказанно стабилен на iPhone. Механизм потоков
+   * (maxThreads в worker'е, фолбэк на один поток) сохранён — вернуть
+   * min(4, hardwareConcurrency) можно после проверки на реальном устройстве.
+   */
+  private stemMaxThreads(): number {
+    return 1;
+  }
+
   // ── Механика ───────────────────────────────────────────────────────────
 
   private onAction(action: NotaAction, playSound = true): void {
@@ -1352,11 +1364,12 @@ export class NotaApp {
             }
             this.updateStemProgress();
           },
-          onBackend: (readyBackend, runtime) => {
+          onBackend: (readyBackend, runtime, threads) => {
             backend = readyBackend;
             diagLog("info", "стемы: рантайм", {
               backend: readyBackend,
               runtime: runtime ?? "?",
+              threads: threads ?? "?",
             });
             if (readyBackend !== "webgpu" && !this.isStemTaskStale(task)) {
               this.showToast(
@@ -1365,6 +1378,7 @@ export class NotaApp {
             }
           },
           forceCpu: this.stemsForceCpu,
+          maxThreads: this.stemMaxThreads(),
           isCancelled: () => this.isStemTaskStale(task),
         });
       } finally {
