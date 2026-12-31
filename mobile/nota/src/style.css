@@ -123,9 +123,53 @@ html.deck-zoomed body {
 /* ── Дека ─────────────────────────────────────────────────────────────── */
 
 #page-nota {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* Тонкая полоса прогресса разделения стемов над декой: видна, пока задача
+   жива, на каком бы треке ни был выбор — табличка ленты может уплывать,
+   а обработка остаётся видимой. */
+.stem-line {
+  position: absolute;
+  top: 10px;
+  left: 16px;
+  right: 16px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+}
+
+.stem-line--hidden {
+  opacity: 0;
+}
+
+.stem-line-label {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--accent-hot);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.6);
+}
+
+.stem-line-track {
+  height: 3px;
+  border-radius: 2px;
+  background: rgb(255 255 255 / 0.14);
+  overflow: hidden;
+}
+
+.stem-line-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #b9763b, var(--accent-hot));
+  transition: width 0.3s ease;
 }
 
 #deck {
