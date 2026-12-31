@@ -92,30 +92,29 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (request.mode === "navigate") {
-    // Сеть запускаем сразу, но ответ не ждём: сначала отдаём оболочку из
-    // кэша, а свежий index.html кладём на следующий запуск.
-    const network = fetch(request)
-      .then(async (response) => {
-        if (
-          response.ok &&
-          response.headers.get("content-type")?.includes("text/html")
-        ) {
-          const cache = await caches.open(CACHE);
-          await cache.put("./", response.clone());
-        }
-        return response;
-      })
-      .catch(() => undefined);
-    event.waitUntil(network);
-
+    // HTML — network-first: оболочка всегда свежая, кэш только как офлайн-
+    // фолбэк. Cache-first для index.html застревал на старой версии, пока
+    // service worker сам не обновится (на iOS это происходит ненадёжно).
     event.respondWith(
       (async () => {
-        const cached =
-          (await caches.match(request, {
-            ignoreSearch: true,
-            ignoreVary: true,
-          })) || (await caches.match("./", { ignoreVary: true }));
-        return cached || (await network) || Response.error();
+        try {
+          const response = await fetch(request);
+          if (
+            response.ok &&
+            response.headers.get("content-type")?.includes("text/html")
+          ) {
+            const cache = await caches.open(CACHE);
+            await cache.put("./", response.clone());
+          }
+          return response;
+        } catch {
+          const cached =
+            (await caches.match(request, {
+              ignoreSearch: true,
+              ignoreVary: true,
+            })) || (await caches.match("./", { ignoreVary: true }));
+          return cached || Response.error();
+        }
       })(),
     );
     return;
