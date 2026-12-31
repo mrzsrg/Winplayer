@@ -794,7 +794,12 @@ export class NotaApp {
       this.renderDiag();
       this.showToast("Журнал очищен");
     });
-    must("diag-gpu-reset").addEventListener("click", () => {
+    const gpuReset = must("diag-gpu-reset");
+    if (__NOTA_LITE__) {
+      // Лёгкая сборка без нейросети: сброс WebGPU-режима не имеет смысла.
+      gpuReset.hidden = true;
+    }
+    gpuReset.addEventListener("click", () => {
       this.resetStemSafeMode();
     });
     document.addEventListener("keydown", (event) => this.onKey(event));
@@ -953,6 +958,11 @@ export class NotaApp {
    * попытку. Ручной сброс — кнопка в «Журнале».
    */
   private restoreStemSafeMode(): void {
+    if (__NOTA_LITE__) {
+      // Лёгкая сборка: инференс не нейросетевой, WebGPU не используется —
+      // предупреждение и маркер безопасного режима не нужны.
+      return;
+    }
     try {
       const marked = localStorage.getItem(STEMS_INTERRUPT_KEY);
       if (!marked) {
@@ -978,6 +988,9 @@ export class NotaApp {
   /** Обработка началась: запоминаем BUILD_ID, чтобы при обрыве приложения
    * следующая сессия знала, какая сборка убивалась. */
   private markStemProcessing(): void {
+    if (__NOTA_LITE__) {
+      return;
+    }
     try {
       localStorage.setItem(STEMS_INTERRUPT_KEY, BUILD_ID);
     } catch {
