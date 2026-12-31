@@ -51,15 +51,27 @@ const BAND: Float32Array = (() => {
  * инструментале (после instrumental = mix − vocals). */
 const SIDE_LEAK = 0.55;
 
+/** Экспериментальный гармонический гейт: вокал — тянущийся по времени
+ * источник, перкуссия (снэр, щечки) — всплески. Бины с высокой временнóй
+ * вариабельностью энергии гасятся, чтобы барабаны меньше протекали в вокал.
+ * Мягкий порог: сильно не душит sustained-вокал. */
+const HARM_WIN = 5;
+const HARM_LOW = 0.35;
+const HARM_HIGH = 0.9;
+
 /**
  * «Модель» из маски: на вход спектр микса, на выход — спектр центрованно-
  * го вокала (записан в оба канала: вокал считается моно-центровым).
  */
 export const dspInfer: StemInference = async (spectrum) => {
   const out = new Float32Array(spectrum.length);
+  const half = (HARM_WIN - 1) >> 1;
+  // Проход 1: центр/сторона и magnitude mid — кладём в буферы, чтобы потом
+  // посчитать временнóю вариабельность (гармонический гейт).
+  const midMag = new Float32Array(BINS * FRAMES);
+  const centered = new Float32Array(BINS * FRAMES);
   for (let k = 3; k < BINS; k += 1) {
-    const band = BAND[k];
-    if (band <= 0) {
+    if (BAND[k] <= 0) {
       continue;
     }
     const base = k * FRAMES;
@@ -75,20 +87,49 @@ export const dspInfer: StemInference = async (spectrum) => {
       const dI = li - ri;
       const sideMag = Math.sqrt(dR * dR + dI * dI);
       const centerMag = (aL + aR) / 2;
-      const centered = 1 - sideMag / (centerMag + 1e-9);
-      if (centered <= 0) {
+      centered[i] = 1 - sideMag / (centerMag + 1e-9);
+      midMag[i] = (aL + aR) / 4 + sideMag / 4;
+    }
+  }
+  // Проход 2: маска = полоса × центрованность × гармоничность.
+  for (let k = 3; k < BINS; k += 1) {
+    const band = BAND[k];
+    if (band <= 0) {
+      continue;
+    }
+    const base = k * FRAMES;
+    for (let t = 0; t < FRAMES; t += 1) {
+      const i = base + t;
+      const c = centered[i];
+      if (c <= 0) {
         continue;
       }
-      // Плавный порог вместо квадрата: слабо центрированное (панорами-\n      // рованные инструменты) уходит в ноль, уверенно центрированное (вокал)
-      // — в единицу; середина гасится, чтобы не тащить инструменты в вокал.
-      const g = smoothstep(0.45, 0.9, centered);
+      // Временнáя вариабельность magnitude в окне: всплеск (перкуссия) даёт
+      // большое std/mean, тянущийся тон (вокал) — малое.
+      let sum = 0;
+      let sum2 = 0;
+      let n = 0;
+      const t0 = Math.max(0, t - half);
+      const t1 = Math.min(FRAMES - 1, t + half);
+      for (let w = t0; w <= t1; w += 1) {
+        const v = midMag[base + w];
+        sum += v;
+        sum2 += v * v;
+        n += 1;
+      }
+      const mean = sum / n;
+      const std = Math.sqrt(Math.max(0, sum2 / n - mean * mean));
+      const harm = 1 - smoothstep(HARM_LOW, HARM_HIGH, mean > 1e-9 ? std / mean : 0);
+      const g = smoothstep(0.45, 0.9, c) * harm;
       const m = band * g;
-      // Вокал собирается как mono-центр + доля ширины (SIDE_LEAK), чтобы
-      // реверб/дубль не оставались в инструментале.
+      const lr = spectrum[i];
+      const li = spectrum[CH + i];
+      const rr = spectrum[2 * CH + i];
+      const ri = spectrum[3 * CH + i];
       const midR = 0.5 * (lr + rr);
       const midI = 0.5 * (li + ri);
-      const sideR = 0.5 * dR;
-      const sideI = 0.5 * dI;
+      const sideR = 0.5 * (lr - rr);
+      const sideI = 0.5 * (li - ri);
       out[i] = (midR + SIDE_LEAK * sideR) * m;
       out[CH + i] = (midI + SIDE_LEAK * sideI) * m;
       out[2 * CH + i] = (midR - SIDE_LEAK * sideR) * m;
