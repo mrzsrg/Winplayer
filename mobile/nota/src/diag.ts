@@ -150,6 +150,11 @@ export function diagBoot(): void {
     build: BUILD_ID,
     online: nav?.onLine,
     standalone,
+    // COOP/COEP-заголовки (тестовая сборка Cloudflare Pages): только в
+    // изолированном контексте доступны SharedArrayBuffer и потоки WASM.
+    isolated:
+      (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated ===
+      true,
     ua: nav?.userAgent?.slice(0, 140),
   });
 }

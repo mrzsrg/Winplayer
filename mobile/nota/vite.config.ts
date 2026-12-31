@@ -20,6 +20,14 @@ import type { Plugin } from "vite";
 import { patchStemModel } from "./src/model-shape";
 import { STEM_FRAMES } from "./src/stem-core";
 
+/**
+ * Тестовая сборка Cloudflare Pages (`NOTA_CF_TEST=1`, `npm run build:cf`):
+ * в `dist-cf` кладётся файл `_headers` (COOP/COEP → crossOriginIsolated →
+ * SharedArrayBuffer), а в приложении включаются потоки WASM (под флагом
+ * `__NOTA_CF_TEST__`). Обычные сборки (`npm run build`) не затрагиваются.
+ */
+const cfTest = process.env.NOTA_CF_TEST === "1";
+
 /** Модель UVR MDX-Net лежит в assets/models (не хранится в Git). */
 const MODEL_FILE = "UVR-MDX-NET-Voc_FT.onnx";
 /** Исходный файл с Hugging Face: проверяется до преобразования. */
@@ -195,6 +203,14 @@ function neuralAssets(): Plugin {
         }
         await copyFile(source, join(ortDir, name));
       }
+      if (cfTest) {
+        const headersSource = resolve(root, "_headers");
+        if (!existsSync(headersSource)) {
+          throw new Error(`[nota] тестовая сборка: нет файла _headers (${headersSource})`);
+        }
+        await copyFile(headersSource, join(dist, "_headers"));
+        console.log("[nota] тестовая сборка Cloudflare: _headers (COOP/COEP)");
+      }
       console.log(
         `[nota] нейросеть: ${MODEL_FILE} (${(MODEL_BYTES / 1048576).toFixed(1)} МиБ, ${STEM_FRAMES} кадров) и ONNX Runtime ${ortVersion}`,
       );
@@ -285,6 +301,11 @@ function offlinePrecache(): Plugin {
 // где сайт живёт в подпапке, поэтому все ссылки относительные.
 export default defineConfig({
   base: "./",
+  define: {
+    // Флаг тестовой сборки (см. `cfTest` выше). В продакшен-сборках и
+    // тестах — false: минификатор вырезает мёртвые ветки.
+    __NOTA_CF_TEST__: JSON.stringify(cfTest),
+  },
   plugins: [neuralAssets(), offlinePrecache()],
   resolve: {
     alias: {

@@ -311,7 +311,10 @@ export class NotaApp {
   private stemSaving = false;
   /** Безопасный режим стемов: CPU-инференс вместо WebGPU на следующий
    * запуск после того, как iOS убила PWA по лимиту памяти вкладки. */
-  private stemsForceCpu = false;
+  // В тестовой сборке Cloudflare Pages (`__NOTA_CF_TEST__`) CPU включён с
+  // первого запуска: эксперимент — потоки в изолированном контексте, а
+  // WebGPU-путь на iOS и так убивался по памяти.
+  private stemsForceCpu = __NOTA_CF_TEST__;
 
   private readonly appEl: HTMLElement;
   private readonly deck: HTMLElement;
@@ -997,15 +1000,26 @@ export class NotaApp {
   }
 
   /**
-   * Потолок потоков WASM для CPU-инференса. Сейчас всегда 1: многопоточность
+   * Потолок потоков WASM для CPU-инференса. Обычно всегда 1: многопоточность
    * выключена до проверки на живом устройстве — в Chromium (в т.ч. headless)
    * ORT с numThreads>1 жёстко роняет Worker, а на iOS Safari проверить нельзя.
    * Однопоточный CPU-путь доказанно стабилен на iPhone. Механизм потоков
-   * (maxThreads в worker'е, фолбэк на один поток) сохранён — вернуть
-   * min(4, hardwareConcurrency) можно после проверки на реальном устройстве.
+   * (maxThreads в worker'е, фолбэк на один поток) сохранён.
+   *
+   * Исключение — тестовая сборка Cloudflare Pages (`__NOTA_CF_TEST__`): там
+   * страница отдаётся с COOP/COEP-заголовками (crossOriginIsolated →
+   * SharedArrayBuffer), и проверяем, сможет ли iOS Safari крутить ORT в
+   * 2 потока. Воркер срезает поток по crossOriginIsolated и имеет фолбэк.
    */
   private stemMaxThreads(): number {
-    return 1;
+    if (!__NOTA_CF_TEST__) {
+      return 1;
+    }
+    const cores =
+      typeof navigator !== "undefined"
+        ? navigator.hardwareConcurrency || 2
+        : 2;
+    return Math.min(2, cores);
   }
 
   // ── Механика ───────────────────────────────────────────────────────────
@@ -1383,7 +1397,8 @@ export class NotaApp {
         });
       } finally {
         const usedSafeMode = this.stemsForceCpu;
-        this.stemsForceCpu = false;
+        // В тестовой сборке CPU принудительный для каждого запуска.
+        this.stemsForceCpu = __NOTA_CF_TEST__;
         if (!usedSafeMode) {
           // WebGPU-путь дожил до конца (успех или ошибка, но приложение
           // живо): эта сборка не убивается — безопасный режим не нужен.
