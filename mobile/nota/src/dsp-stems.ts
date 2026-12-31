@@ -41,10 +41,15 @@ const BAND: Float32Array = (() => {
   const mask = new Float32Array(BINS);
   for (let k = 0; k < BINS; k += 1) {
     const hz = k * HZ_PER_BIN;
-    mask[k] = smoothstep(120, 220, hz) * (1 - smoothstep(9000, 11000, hz));
+    mask[k] = smoothstep(140, 240, hz) * (1 - smoothstep(9500, 12000, hz));
   }
   return mask;
 })();
+
+/** Доля стерео-ширины, забираемая в вокал: у широкого/ревербованного вокала
+ * часть энергии живёт в side, и если её не забрать, она останется в
+ * инструментале (после instrumental = mix − vocals). */
+const SIDE_LEAK = 0.35;
 
 /**
  * «Модель» из маски: на вход спектр микса, на выход — спектр центрованно-
@@ -70,20 +75,24 @@ export const dspInfer: StemInference = async (spectrum) => {
       const dI = li - ri;
       const sideMag = Math.sqrt(dR * dR + dI * dI);
       const centerMag = (aL + aR) / 2;
-      let centered = 1 - sideMag / (centerMag + 1e-9);
+      const centered = 1 - sideMag / (centerMag + 1e-9);
       if (centered <= 0) {
         continue;
       }
-      // Резкость маски: панорамированные инструменты (большой side)
-      // уходят в инструментал целиком, центр — в вокал.
-      centered *= centered;
-      const m = band * centered;
-      const vr = 0.5 * (lr + rr) * m;
-      const vi = 0.5 * (li + ri) * m;
-      out[i] = vr;
-      out[CH + i] = vi;
-      out[2 * CH + i] = vr;
-      out[3 * CH + i] = vi;
+      // Плавный порог вместо квадрата: слабо центрированное (панорами-\n      // рованные инструменты) уходит в ноль, уверенно центрированное (вокал)
+      // — в единицу; середина гасится, чтобы не тащить инструменты в вокал.
+      const g = smoothstep(0.3, 0.8, centered);
+      const m = band * g;
+      // Вокал собирается как mono-центр + доля ширины (SIDE_LEAK), чтобы
+      // реверб/дубль не оставались в инструментале.
+      const midR = 0.5 * (lr + rr);
+      const midI = 0.5 * (li + ri);
+      const sideR = 0.5 * dR;
+      const sideI = 0.5 * dI;
+      out[i] = (midR + SIDE_LEAK * sideR) * m;
+      out[CH + i] = (midI + SIDE_LEAK * sideI) * m;
+      out[2 * CH + i] = (midR - SIDE_LEAK * sideR) * m;
+      out[3 * CH + i] = (midI - SIDE_LEAK * sideI) * m;
     }
   }
   return out;
