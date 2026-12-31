@@ -23,6 +23,7 @@
 import {
   STEM_MODEL_BYTES,
   STEM_MODEL_FILE,
+  STEM_MODEL_PART_BYTES,
   STEM_MODEL_SHA256,
   STEM_SAMPLE_RATE,
   StemCancelledError,
@@ -106,6 +107,24 @@ function modelUrl(): string {
   return resolveAsset(
     `models/${STEM_MODEL_FILE}?v=${STEM_MODEL_SHA256.slice(0, 8)}`,
   );
+}
+
+/**
+ * Cloudflare Pages держит не файл тяжелее 25 МиБ, поэтому тестовая сборка
+ * разложила модель на части (`models/<файл>.part<i>`). Кэш и SHA-256
+ * остаются на цельный буфер — части нужны только первому скачиванию.
+ */
+function modelPartUrls(): string[] {
+  const count = Math.ceil(STEM_MODEL_BYTES / STEM_MODEL_PART_BYTES);
+  const urls: string[] = [];
+  for (let part = 0; part < count; part += 1) {
+    urls.push(
+      resolveAsset(
+        `models/${STEM_MODEL_FILE}.part${part}?v=${STEM_MODEL_SHA256.slice(0, 8)}`,
+      ),
+    );
+  }
+  return urls;
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
@@ -332,6 +351,118 @@ async function downloadModel(
   }
 }
 
+/**
+ * Скачивание модели по частям (тестовая сборка Cloudflare): те же отмена,
+ * прогресс и ошибки, что и у цельного `downloadModel`, но буфер собирается
+ * из последовательных ответов.
+ */
+async function downloadModelParts(
+  urls: string[],
+  hooks: StemRenderHooks,
+): Promise<Uint8Array> {
+  const controller = new AbortController();
+  let cancelled = false;
+  const cancelTimer = hooks.isCancelled
+    ? setInterval(() => {
+        if (!cancelled && hooks.isCancelled?.()) {
+          cancelled = true;
+          controller.abort();
+        }
+      }, 120)
+    : null;
+  const checkCancelled = (): void => {
+    if (cancelled || hooks.isCancelled?.()) {
+      cancelled = true;
+      controller.abort();
+      throw new StemCancelledError();
+    }
+  };
+  const report = (fraction: number): void => {
+    hooks.onProgress?.(fraction * MODEL_SHARE, "model", fraction);
+  };
+  const target = new Uint8Array(STEM_MODEL_BYTES);
+  let loaded = 0;
+  let lastReport = -1;
+  try {
+    for (const url of urls) {
+      checkCancelled();
+      let response: Response;
+      try {
+        response = await fetch(url, { signal: controller.signal });
+      } catch (error) {
+        if (cancelled || hooks.isCancelled?.()) {
+          throw new StemCancelledError();
+        }
+        throw new Error(
+          "не удалось скачать модель разделения — проверьте интернет",
+          { cause: error },
+        );
+      }
+      checkCancelled();
+      if (!response.ok) {
+        throw new Error(
+          `не удалось скачать часть модели (HTTP ${response.status})`,
+        );
+      }
+      const body = response.body;
+      if (!body) {
+        const part = new Uint8Array(await response.arrayBuffer());
+        checkCancelled();
+        if (loaded + part.length > target.length) {
+          throw new Error("файл модели разделения больше ожидаемого");
+        }
+        target.set(part, loaded);
+        loaded += part.length;
+        report(Math.min(1, loaded / STEM_MODEL_BYTES));
+        continue;
+      }
+      const reader = body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          checkCancelled();
+          if (!value || value.length === 0) {
+            continue;
+          }
+          if (loaded + value.length > target.length) {
+            throw new Error("файл модели разделения больше ожидаемого");
+          }
+          target.set(value, loaded);
+          loaded += value.length;
+          const fraction = Math.min(1, loaded / STEM_MODEL_BYTES);
+          if (fraction - lastReport >= PROGRESS_STEP || fraction >= 1) {
+            lastReport = fraction;
+            report(fraction);
+          }
+        }
+      } catch (error) {
+        try {
+          await reader.cancel();
+        } catch {
+          // поток уже закрыт
+        }
+        if (cancelled || hooks.isCancelled?.()) {
+          throw new StemCancelledError();
+        }
+        throw error;
+      }
+    }
+    checkCancelled();
+    if (loaded !== STEM_MODEL_BYTES) {
+      throw new Error("файл модели разделения неполный");
+    }
+    report(1);
+    return target;
+  } finally {
+    if (cancelTimer !== null) {
+      clearInterval(cancelTimer);
+    }
+  }
+}
+
 interface ModelPayload {
   bytes: Uint8Array;
   /** Можно ли отдать буфер Worker'у с transfer, не оставляя копию в памяти. */
@@ -356,7 +487,9 @@ async function loadModelBytes(
   let bytes = await readCachedModel(url);
   let transferable = true;
   if (!bytes) {
-    bytes = await downloadModel(url, hooks);
+    bytes = __NOTA_CF_TEST__
+      ? await downloadModelParts(modelPartUrls(), hooks)
+      : await downloadModel(url, hooks);
     if (hooks.isCancelled?.()) {
       throw new StemCancelledError();
     }

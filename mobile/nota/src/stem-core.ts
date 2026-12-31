@@ -64,6 +64,13 @@ export const STEM_MODEL_BYTES = 66_762_464;
  */
 export const STEM_MODEL_SHA256 =
   "34a4111bcddc5605eb50897aeb3c3b8c2ae476c8a6b9c9a009caae858297e5dc";
+/**
+ * Cloudflare Pages ограничивает размер одного файла 25 МиБ, поэтому в
+ * тестовой сборке (`NOTA_CF_TEST=1`) модель дробится на части этого размера
+ * (`vite.config.ts` пишет `models/<файл>.part<i>`, `stems.ts` склеивает).
+ * 66 762 464 байта → 3 части по ~21,2 МиБ.
+ */
+export const STEM_MODEL_PART_BYTES = 22_254_155;
 
 const TAU = Math.PI * 2;
 const N_FFT = STEM_FFT_SIZE;

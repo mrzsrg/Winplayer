@@ -18,7 +18,7 @@ import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
 import { patchStemModel } from "./src/model-shape";
-import { STEM_FRAMES } from "./src/stem-core";
+import { STEM_FRAMES, STEM_MODEL_PART_BYTES } from "./src/stem-core";
 
 /**
  * Тестовая сборка Cloudflare Pages (`NOTA_CF_TEST=1`, `npm run build:cf`):
@@ -193,7 +193,28 @@ function neuralAssets(): Plugin {
       const model = preparePatchedModel(await readFile(modelSource));
       const dist = resolve(root, outDir);
       await mkdir(join(dist, "models"), { recursive: true });
-      await writeFile(join(dist, "models", MODEL_FILE), model);
+      if (cfTest) {
+        // Cloudflare Pages держит не файл тяжелее 25 МиБ — в тестовой
+        // сборке модель разложена на части, приложение склеивает их обратно.
+        const partCount = Math.ceil(MODEL_BYTES / STEM_MODEL_PART_BYTES);
+        for (let part = 0; part < partCount; part += 1) {
+          const bytes = model.subarray(
+            part * STEM_MODEL_PART_BYTES,
+            Math.min(model.byteLength, (part + 1) * STEM_MODEL_PART_BYTES),
+          );
+          if (bytes.byteLength > 25 * 1024 * 1024) {
+            throw new Error(
+              `[nota] тестовая сборка: часть модели ${part} тяжелее 25 МиБ`,
+            );
+          }
+          await writeFile(join(dist, "models", `${MODEL_FILE}.part${part}`), bytes);
+        }
+        console.log(
+          `[nota] тестовая сборка: модель разложена на ${partCount} частей ≤ 25 МиБ (Cloudflare Pages)`,
+        );
+      } else {
+        await writeFile(join(dist, "models", MODEL_FILE), model);
+      }
       const ortDir = join(dist, `ort-${ortVersion}`);
       await mkdir(ortDir, { recursive: true });
       for (const name of Object.keys(ORT_FILES)) {
