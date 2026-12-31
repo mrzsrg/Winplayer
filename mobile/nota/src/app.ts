@@ -1300,7 +1300,12 @@ export class NotaApp {
               runtime: runtime ?? "?",
               threads: threads ?? "?",
             });
-            if (readyBackend !== "webgpu" && !this.isStemTaskStale(task)) {
+            // Тост только про медленный нейросетевой WASM; лёгкая маска
+            // («dsp») быстрая, предупреждать не о чем.
+            if (
+              readyBackend === "wasm" &&
+              !this.isStemTaskStale(task)
+            ) {
               this.showToast(
                 "WebGPU недоступен: разделение на этом устройстве идёт очень медленно",
               );

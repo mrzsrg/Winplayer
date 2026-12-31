@@ -560,6 +560,9 @@ let workerRuntime: string | null = null;
 let workerThreads: number | null = null;
 /** В каком режиме поднят Worker: безопасный (CPU) или обычный (WebGPU). */
 let workerForceCpu = false;
+/** Лёгкая сборка (GitHub): Worker'а поднимаем с `lite`-инитом — без модели
+ * и без ONNX, «модель» заменяет маска из `dsp-stems`. */
+let workerLite = false;
 let workerInitPromise: Promise<void> | null = null;
 let initSettled: { resolve: () => void; reject: (error: unknown) => void } | null =
   null;
@@ -603,7 +606,7 @@ function handleWorkerMessage(event: MessageEvent): void {
     workerBackend = message.backend ?? null;
     workerRuntime = message.runtime ?? null;
     workerThreads = message.threads ?? null;
-    if (message.backend && message.backend !== "webgpu") {
+    if (message.backend === "wasm") {
       console.warn(
         "stems: WebGPU недоступен, разделение идёт на медленном WASM",
       );
@@ -694,7 +697,7 @@ function ensureNeuralWorker(
     const startup = (async () => {
       const generation = workerGeneration;
       let model = initialModel;
-      if (!model) {
+      if (!workerLite && !model) {
         model = await obtainModelForWorker();
         // Пока читали модель из кэша, запуск могли отменить (или остановить
         // прежний Worker) — тогда новый поднимать уже не нужно.
@@ -745,7 +748,10 @@ function ensureNeuralWorker(
       // сессии отпускает и свою. Если кэш недоступен, буфер остаётся в
       // основном потоке и клонируется (иначе перезапуск Worker'а без сети
       // не смог бы поднять модель).
-      if (model.transferable) {
+      if (workerLite) {
+        // Лёгкая сборка: модель не нужна, Worker'а поднимаем на маске.
+        worker.postMessage({ type: "init", lite: true });
+      } else if (model && model.transferable) {
         worker.postMessage(
           {
             type: "init",
@@ -756,7 +762,7 @@ function ensureNeuralWorker(
           },
           [model.bytes.buffer as ArrayBuffer],
         );
-      } else {
+      } else if (model) {
         worker.postMessage({
           type: "init",
           model: model.bytes,
@@ -764,6 +770,10 @@ function ensureNeuralWorker(
           forceCpu: workerForceCpu,
           maxThreads: hooks.maxThreads ?? 1,
         });
+      } else {
+        throw new Error(
+          "модель разделения не найдена в кэше — запустите разделение ещё раз",
+        );
       }
       await ready;
     })();
@@ -953,6 +963,24 @@ export async function renderStems(
   validateStereoSource(source);
   if (hooks.isCancelled?.()) {
     throw new StemCancelledError();
+  }
+  workerLite = __NOTA_LITE__;
+  if (__NOTA_LITE__) {
+    // Лёгкая сборка GitHub: кнопки «1-4»/«3-2» дают черновой разрез за
+    // секунды без модели и без ONNX — нейросеть остаётся только в CF-сборке.
+    hooks.onBackend?.("dsp", undefined, 1);
+    hooks.onProgress?.(0, "separate", 0);
+    try {
+      return await renderStemsWith(source, createWorkerProcessor(hooks), {
+        onProgress: (fraction) =>
+          hooks.onProgress?.(fraction, "separate", fraction),
+        isCancelled: hooks.isCancelled,
+      });
+    } finally {
+      if (stemWorker) {
+        terminateWorker(new Error("лёгкое разделение завершено"));
+      }
+    }
   }
   const readyNow = stemWorker !== null && workerReady;
   // Безопасный режим и обычный путь несовместимы внутри одной сессии:

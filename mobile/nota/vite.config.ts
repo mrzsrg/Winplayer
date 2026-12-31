@@ -326,6 +326,9 @@ export default defineConfig({
     // Флаг тестовой сборки (см. `cfTest` выше). В продакшен-сборках и
     // тестах — false: минификатор вырезает мёртвые ветки.
     __NOTA_CF_TEST__: JSON.stringify(cfTest),
+    // Лёгкая сборка GitHub: кнопки стемов работают на быстрой маске из
+    // `dsp-stems`, нейросеть (CF) выключена. В CF-сборке — false.
+    __NOTA_LITE__: JSON.stringify(!cfTest),
   },
   plugins: [neuralAssets(), offlinePrecache()],
   resolve: {

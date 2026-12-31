@@ -34,6 +34,7 @@ import {
   separateChunk,
   type StemInference,
 } from "./stem-core";
+import { dspInfer } from "./dsp-stems";
 
 type OrtModule = typeof import("onnxruntime-web/jspi");
 type OrtSession = Awaited<
@@ -42,6 +43,9 @@ type OrtSession = Awaited<
 type OrtRuntime = "jspi" | "wasm";
 
 type IncomingMessage =
+  /** Лёгкая сборка (GitHub): модель не передаётся, «модель» — маска из
+   * `dsp-stems`, ONNX Runtime не загружается вовсе. */
+  | { type: "init"; lite: true }
   | {
       type: "init";
       model: Uint8Array;
@@ -263,7 +267,7 @@ async function initSession(
   return { backend, runtime, threads: actualThreads };
 }
 
-const infer: StemInference = async (spectrum) => {
+const neuralInfer: StemInference = async (spectrum) => {
   const active = session;
   const api = ort;
   if (!active || !api) {
@@ -283,12 +287,20 @@ const infer: StemInference = async (spectrum) => {
   return estimate.data;
 };
 
+/** Текущий исполнитель: нейросеть или маска лёгкой сборки. */
+let activeInfer: StemInference = neuralInfer;
+
 scope.onmessage = (event: MessageEvent) => {
   const message = event.data as IncomingMessage;
   if (!message || typeof message !== "object") {
     return;
   }
   if (message.type === "init") {
+    if ("lite" in message) {
+      activeInfer = dspInfer;
+      scope.postMessage({ type: "ready", backend: "dsp", threads: 1 });
+      return;
+    }
     void (async () => {
       try {
         const { backend, runtime, threads } = await initSession(
@@ -323,7 +335,7 @@ scope.onmessage = (event: MessageEvent) => {
     }
     void (async () => {
       try {
-        const result = await separateChunk(message.left, message.right, infer, {
+        const result = await separateChunk(message.left, message.right, activeInfer, {
           onProgress: (fraction) => {
             scope.postMessage({ type: "chunk-progress", id, fraction });
           },
